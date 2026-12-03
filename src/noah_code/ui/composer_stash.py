@@ -320,11 +320,12 @@ class PromptStashStore:
         raw = str(index_or_id or "").strip()
         if not raw:
             return 0
-        if raw.isdigit():
-            idx = int(raw)
-            return idx if 0 <= idx < len(entries) else None
         for idx, entry in enumerate(entries):
             if entry.stash_id == raw:
+                return idx
+        if raw.isdigit():
+            idx = int(raw)
+            if 0 <= idx < len(entries):
                 return idx
         matches = [idx for idx, entry in enumerate(entries) if entry.stash_id.startswith(raw)]
         if len(matches) == 1:

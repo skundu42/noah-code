@@ -3515,7 +3515,7 @@ class NoahCodeApp(App[None]):
                 if item_diff.strip():
                     edit_diffs_list.append(
                         (
-                            str(item.get("diff_path") or diff_path or "file"),
+                            str(item.get("path") or item.get("diff_path") or diff_path or "file"),
                             item_diff,
                             int(item.get("added_lines", 0) or 0),
                             int(item.get("removed_lines", 0) or 0),
@@ -7250,14 +7250,16 @@ class NoahCodeApp(App[None]):
             self._show_notice(f"Stash failed: {exc}", kind="error", temporary=True)
 
     def action_submit(self) -> None:
+        if isinstance(self.screen, (ApprovalModal, QuestionModal)):
+            return
         composer = self.query_one("#composer", ComposerTextArea)
         raw_composer_text = composer.text
+        if not raw_composer_text.strip():
+            return
         text = self._paste_chips.expand_and_clear(raw_composer_text).strip()
         if self._input_context_signature is not None:
             self._update_input_context()
         if not text:
-            return
-        if isinstance(self.screen, (ApprovalModal, QuestionModal)):
             return
         self._history_index = None
         self._history_prompts = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,47 @@ def test_prompt_stash_store_persistence_lifo_apply_drop_and_bounds(tmp_path: Pat
     assert custom_store.list() == []
     custom_store.push("recovered draft")
     assert [item.text for item in custom_store.list()] == ["recovered draft"]
+
+    # Deterministic check: all-digit hex stash_id must resolve by exact ID & prefix, not fail as out-of-range index.
+    digit_path = tmp_path / "digit_stash.json"
+    digit_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "items": [
+                    {
+                        "stash_id": "01234567",
+                        "text": "all-digit id top",
+                        "label": "",
+                        "created_at": 1.0,
+                        "line_count": 1,
+                        "char_count": 16,
+                        "preview": "all-digit id top",
+                    },
+                    {
+                        "stash_id": "89012345",
+                        "text": "all-digit id second",
+                        "label": "",
+                        "created_at": 1.0,
+                        "line_count": 1,
+                        "char_count": 19,
+                        "preview": "all-digit id second",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    digit_store = PromptStashStore(tmp_path, state_path=digit_path)
+    assert digit_store.apply("89012345") is not None
+    assert digit_store.apply("89012345").text == "all-digit id second"
+    assert digit_store.apply("8901") is not None
+    assert digit_store.apply("8901").stash_id == "89012345"
+    assert digit_store.apply("0") is not None
+    assert digit_store.apply("0").stash_id == "01234567"
+    dropped_digit = digit_store.drop("89012345")
+    assert dropped_digit is not None and dropped_digit.stash_id == "89012345"
+    assert [item.stash_id for item in digit_store.list()] == ["01234567"]
 
 
 # ---------------------------------------------------------------------------

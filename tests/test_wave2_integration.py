@@ -458,6 +458,44 @@ async def test_rich_transcript_inline_diffs_reasoning_code_headers_find_and_acti
         assert "+1 -1" in transcript_text
         assert "new_val = 2" in transcript_text
 
+        # Multi-file edit_diffs using event_bridge's "path" key preserves each file label & recent files
+        ui.render(HostEvent(HostEventKind.TOOL_START, "Patching 2 files", meta={"activity_id": "act-3", "tool": "apply_patch"}))
+        ui.render(
+            HostEvent(
+                HostEventKind.TOOL_FINISH,
+                "patched 2 files",
+                meta={
+                    "activity_id": "act-3",
+                    "tool": "apply_patch",
+                    "diff_path": "src/first.py",
+                    "edit_diff": "@@ -1 +1 @@\n-a\n+b\n",
+                    "added_lines": 2,
+                    "removed_lines": 2,
+                    "edit_diffs": [
+                        {
+                            "path": "src/first.py",
+                            "edit_diff": "@@ -1 +1 @@\n-first_old = 1\n+first_new = 2\n",
+                            "added_lines": 1,
+                            "removed_lines": 1,
+                        },
+                        {
+                            "path": "src/second.py",
+                            "edit_diff": "@@ -1 +1 @@\n-second_old = 3\n+second_new = 4\n",
+                            "added_lines": 1,
+                            "removed_lines": 1,
+                        },
+                    ],
+                },
+            )
+        )
+        await pilot.pause()
+        multi_text = _log_text(conv)
+        assert "src/first.py" in multi_text
+        assert "src/second.py" in multi_text
+        assert "second_new = 4" in multi_text
+        assert "src/first.py" in app._recent_touched_files
+        assert "src/second.py" in app._recent_touched_files
+
         # Verify ACTIVITY entry carries click target with activity_id
         act_entry = next(e for e in app._transcript_entries if e.activity_id == "act-2")
         act_group = _role_renderable(act_entry, app.theme_palette)
@@ -563,6 +601,29 @@ async def test_composer_paste_chips_expand_on_submit_and_persistent_stash(
         await pilot.pause()
         assert "[Pasted text #1 · 9 lines]" in composer.text
         assert "PASTED" in _rendered_text(app.query_one("#input-context", Static).content)
+
+        # Triggering action_submit while ApprovalModal is active must NOT wipe paste chips!
+        modal_req = ApprovalRequest(
+            id="req-keep-chips",
+            decision=PermissionDecision(
+                category="shell",
+                target="pytest",
+                action="ask",
+                matching_rule=None,
+                reason="confirm",
+                remember_pattern="pytest",
+            ),
+            created_at=time.time(),
+            future=asyncio.get_running_loop().create_future(),
+        )
+        await app.push_screen(ApprovalModal(modal_req))
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert len(app._paste_chips) == 1
+        assert host.handle_line.await_count == 0
+        await pilot.press("escape")
+        await pilot.pause()
 
         # Submitting expands the paste chip losslessly
         composer.insert("Explain:\n")
