@@ -1533,3 +1533,145 @@ async def test_search_runs_truly_in_parallel_and_supports_filters_and_python_fal
         assert "a.py" in r1.stdout and "a.py" in r2.stdout
     finally:
         await ws.close()
+
+
+def test_workspace_tools_uses_public_bash_session_import() -> None:
+    from nooa.tools import BashSession as PublicBashSession
+
+    from noah_code.tools import workspace_tools
+
+    assert workspace_tools.BashSession is PublicBashSession
+
+
+@pytest.mark.asyncio
+async def test_cell_deadline_hands_over_long_command_to_process_tools(tmp_path: Path) -> None:
+    from nooa.runtime.cell_deadline import run_with_deadline
+
+    from noah_code.tools.process_tools import ProcessTools
+
+    ws = _make_ws(tmp_path, auto=True)
+    processes = ProcessTools(ws)
+    handovers: list[dict[str, object]] = []
+    ws.set_process_tools(processes)
+    ws.set_deadline_handover_handler(lambda info: handovers.append(dict(info)))
+
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            await run_with_deadline(ws.run("sleep 30"), timeout=0.25)
+
+        message = str(exc_info.value)
+        assert len(handovers) == 1
+        job_id = str(handovers[0]["job_id"])
+        assert job_id in message
+        assert "self.processes.status" in message
+        assert handovers[0]["reason"] == "cell_deadline"
+        assert handovers[0]["command"] == "sleep 30"
+
+        # Background job is live in ProcessTools and persistent shell recovered cleanly.
+        status_text = await processes.status(job_id)
+        assert job_id in status_text
+        assert processes.has_running() is True
+
+        recovered = await ws.run("echo shell-recovered")
+        assert recovered.returncode == 0
+        assert recovered.stdout.strip() == "shell-recovered"
+    finally:
+        await processes.close()
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_non_deadline_cancellation_does_not_hand_over_command(tmp_path: Path) -> None:
+    from noah_code.tools.process_tools import ProcessTools
+
+    ws = _make_ws(tmp_path, auto=True)
+    processes = ProcessTools(ws)
+    handovers: list[dict[str, object]] = []
+    ws.set_process_tools(processes)
+    ws.set_deadline_handover_handler(lambda info: handovers.append(dict(info)))
+
+    try:
+        task = asyncio.create_task(ws.run("sleep 30"))
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert handovers == []
+        assert processes.has_running() is False
+    finally:
+        await processes.close()
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_configured_cell_timeout_triggers_deadline_handover_without_outer_deadline(
+    tmp_path: Path,
+) -> None:
+    from noah_code.tools.process_tools import ProcessTools
+
+    ws = _make_ws(tmp_path, auto=True)
+    processes = ProcessTools(ws)
+    handovers: list[dict[str, object]] = []
+    ws.set_process_tools(processes)
+    ws.set_cell_timeout(0.25)
+    ws.set_deadline_handover_handler(lambda info: handovers.append(dict(info)))
+
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            await ws.run("sleep 30", timeout=10.0)
+        assert len(handovers) == 1
+        assert str(handovers[0]["job_id"]) in str(exc_info.value)
+        assert processes.has_running() is True
+    finally:
+        await processes.close()
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_edit_diagnostics_surface_whitespace_column_and_closest_region_hints(
+    tmp_path: Path,
+) -> None:
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        # 1. Tab vs spaces mismatch + non-matching body line surfaces indentation & tab hints.
+        tab_file = tmp_path / "tabs.py"
+        tab_file.write_text("def run():\n\tvalue = compute_real()\n\treturn value\n")
+        with pytest.raises(ValueError) as tab_exc:
+            await ws.edit(
+                "tabs.py",
+                "    value = compute_real()\n    return totally_different_symbol()",
+                "    return 0",
+            )
+        tab_msg = str(tab_exc.value)
+        assert "not found" in tab_msg
+        assert "1 tab(s)" in tab_msg
+        assert "\\tvalue = compute_real()" in tab_msg
+        assert "Closest region: lines" in tab_msg
+
+        # 2. Long line failure produces bounded column-clipped excerpt.
+        long_file = tmp_path / "long.py"
+        long_line = "prefix_" + ("x" * 240) + "_suffix"
+        long_file.write_text(f"{long_line}\n")
+        with pytest.raises(ValueError) as long_exc:
+            await ws.edit("long.py", "prefix_" + ("y" * 240) + "_other", "z")
+        assert "clipped" in str(long_exc.value)
+        assert "columns" in str(long_exc.value)
+
+        # 3. Already-applied replacement text hint & apply_patch preserves found 0 + hints.
+        applied_file = tmp_path / "applied.py"
+        applied_file.write_text("def greet():\n    return 'already_applied_value'\n")
+        with pytest.raises(ValueError) as patch_exc:
+            await ws.apply_patch(
+                [
+                    {
+                        "path": "applied.py",
+                        "old": "    return 'never_present_old_value'",
+                        "new": "    return 'already_applied_value'",
+                    }
+                ]
+            )
+        patch_msg = str(patch_exc.value)
+        assert "found 0" in patch_msg
+        assert "already appears in the file" in patch_msg
+    finally:
+        await ws.close()

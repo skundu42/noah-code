@@ -106,3 +106,29 @@ async def test_spawned_macos_worker_preserves_literal_bytes():
         assert again.returned_value == "first\n    second\ntail"
     finally:
         await executor.aclose()
+
+
+async def test_inprocess_execution_namespace_persists_multiline_locals_across_cells():
+    from nooa.runtime.execution_namespace import ExecutionNamespace
+
+    runtime = ActorRuntime(Agent(llm=FakeLLMClient([])))
+    namespace = ExecutionNamespace(reserved=frozenset())
+    with namespace.enter({}):
+        first = await runtime.execute_code(
+            "note = '''line1\n    indented\n'''\nnote",
+            validate=False,
+            wrap_in_function=True,
+            execution_namespace=namespace,
+        )
+        assert first.error is None
+        assert first.returned_value == "line1\n    indented\n"
+        assert first.wrapper_line_offset == 0
+
+        second = await runtime.execute_code(
+            "note += 'tail'\nnote",
+            validate=False,
+            wrap_in_function=True,
+            execution_namespace=namespace,
+        )
+        assert second.error is None
+        assert second.returned_value == "line1\n    indented\ntail"

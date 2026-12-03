@@ -25,7 +25,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from nooa import Skill, hidden, spec
-from nooa.tools._bash_session import BashSession
+from nooa.runtime.cell_deadline import CellDeadline, deadline_cancel, run_with_deadline
+from nooa.tools import BashSession
 from nooa.tools.shell_tools import (
     FileWrite,
     Match,
@@ -288,16 +289,48 @@ def _reindent_new_lines(
     return reindented
 
 
+def _format_edit_excerpt(text: str, *, limit: int = 160) -> str:
+    """Return a bounded, escaped single-line excerpt with column markers when clipped."""
+    try:
+        from nooa.tools import shell_tools as _shell_tools
+
+        excerpt_fn = getattr(_shell_tools, "_replace_diagnostic_excerpt", None)
+        if callable(excerpt_fn):
+            return str(excerpt_fn(text, 0, len(text), 0, limit))
+    except Exception:  # noqa: BLE001 - diagnostic helper must never fail
+        pass
+    escaped = "".join(
+        ch if ch.isprintable() and ch != "\\" else repr(ch)[1:-1] for ch in text
+    )
+    if len(escaped) <= limit:
+        return escaped
+    return f"[columns 1-{limit}; clipped] {escaped[: max(1, limit - 30)]} ..."
+
+
+def _describe_leading_whitespace(line: str) -> str:
+    indent = line[: len(line) - len(line.lstrip())]
+    if not indent:
+        return "no indentation"
+    tabs, spaces = indent.count("\t"), indent.count(" ")
+    parts = [f"{tabs} tab(s)"] if tabs else []
+    if spaces:
+        parts.append(f"{spaces} space(s)")
+    other = len(indent) - tabs - spaces
+    if other:
+        parts.append(f"{other} other whitespace char(s)")
+    return " + ".join(parts)
+
+
 def _format_ambiguity_candidates(
     lines: list[str], spans: list[tuple[int, int]], *, max_items: int = 5
 ) -> str:
     rendered: list[str] = []
     for start_line, end_line in spans[:max_items]:
-        snippet = lines[start_line - 1].strip() if 1 <= start_line <= len(lines) else ""
-        if len(snippet) > 80:
-            snippet = snippet[:79] + "…"
+        raw_line = lines[start_line - 1] if 1 <= start_line <= len(lines) else ""
+        excerpt = _format_edit_excerpt(raw_line, limit=120)
+        indent_note = _describe_leading_whitespace(raw_line)
         loc = f"L{start_line}" if start_line == end_line else f"L{start_line}-{end_line}"
-        rendered.append(f"  - {loc}: {snippet!r}")
+        rendered.append(f"  - {loc} ({indent_note}): '{excerpt}'")
     if len(spans) > max_items:
         rendered.append(f"  - ... and {len(spans) - max_items} more")
     return "\n".join(rendered)
@@ -327,12 +360,54 @@ def _nearest_line_hint(raw_bodies: list[str], old_lines: list[str]) -> str:
     return f"\nNearest matching anchor lines:\n{formatted}"
 
 
+def _format_not_found_diagnostic(
+    text: str,
+    old: str,
+    new: str,
+    path_display: str,
+    raw_bodies: list[str],
+    old_lines: list[str],
+    *,
+    resolved: Path | None = None,
+    for_patch: bool = False,
+) -> str:
+    """Build bounded whitespace/column diagnostic text for a failed edit preimage."""
+    nooa_message = ""
+    try:
+        from nooa.tools import shell_tools as _shell_tools
+
+        msg_fn = getattr(_shell_tools, "_not_found_replace_message", None)
+        if callable(msg_fn):
+            nooa_message = str(
+                msg_fn(path_display, resolved or Path(path_display), text, old, new)
+            )
+    except Exception:  # noqa: BLE001 - fall back to local anchor hint
+        nooa_message = ""
+
+    if nooa_message:
+        if not for_patch:
+            return nooa_message
+        detail_lines = nooa_message.splitlines()[2:]
+        details = "\n".join(detail_lines)
+        prefix = f"update preimage must match exactly once in {path_display} (found 0)"
+        return f"{prefix}\n{details}" if details else prefix
+
+    hint = _nearest_line_hint(raw_bodies, old_lines)
+    if for_patch:
+        return f"update preimage must match exactly once in {path_display} (found 0){hint}"
+    return (
+        f"old text not found in {path_display}. "
+        f"It must match exactly once — check whitespace and indentation.{hint}"
+    )
+
+
 def _apply_unique_replacement(
     text: str,
     old: str,
     new: str,
     path_display: str,
     *,
+    resolved: Path | None = None,
     for_patch: bool = False,
 ) -> tuple[str, str]:
     """Apply a unique string edit via a 5-stage fuzzy recovery cascade.
@@ -533,14 +608,17 @@ def _apply_unique_replacement(
                 start, end, _ratio = anchor_candidates[0]
                 return _splice_lines(start, end + 1, reindent=True), "block_anchor"
 
-    hint = _nearest_line_hint(raw_bodies, old_lines)
-    if for_patch:
-        raise ValueError(
-            f"update preimage must match exactly once in {path_display} (found 0){hint}"
-        )
     raise ValueError(
-        f"old text not found in {path_display}. "
-        f"It must match exactly once — check whitespace and indentation.{hint}"
+        _format_not_found_diagnostic(
+            text,
+            old,
+            new,
+            path_display,
+            raw_bodies,
+            old_lines,
+            resolved=resolved,
+            for_patch=for_patch,
+        )
     )
 
 
@@ -645,6 +723,9 @@ class WorkspaceTools(Skill):
         verification_source: str = "main",
         output_store_root: Path | None = None,
         output_store_max_bytes: int = 2_000_000_000,
+        process_tools: Any = None,
+        on_deadline_handover: Callable[[dict[str, Any]], Any] | None = None,
+        cell_timeout: float | None = None,
     ) -> None:
         super().__init__()
         self._workspace = workspace
@@ -664,6 +745,11 @@ class WorkspaceTools(Skill):
         )
         self._default_timeout = default_timeout
         self._on_shell_chunk: Any = None
+        self._process_tools: Any = process_tools
+        self._on_deadline_handover: Callable[[dict[str, Any]], Any] | None = on_deadline_handover
+        self._cell_timeout: float | None = (
+            cell_timeout if (cell_timeout is not None and cell_timeout > 0) else None
+        )
         self._lsp = lsp
         self._runtime = runtime
         self._coordinator = coordinator or WorkspaceMutationCoordinator()
@@ -715,6 +801,23 @@ class WorkspaceTools(Skill):
     def set_shell_chunk_handler(self, handler: Any) -> None:
         """Optional callback(stream: str, text: str) for UI streaming."""
         self._on_shell_chunk = handler
+
+    @hidden
+    def set_process_tools(self, process_tools: Any) -> None:
+        """Attach ProcessTools for automatic background handover on CodeAct cell deadline."""
+        self._process_tools = process_tools
+
+    @hidden
+    def set_deadline_handover_handler(
+        self, handler: Callable[[dict[str, Any]], Any] | None
+    ) -> None:
+        """Install an optional callback(job_info: dict[str, Any]) for cell-deadline handover."""
+        self._on_deadline_handover = handler
+
+    @hidden
+    def set_cell_timeout(self, timeout: float | None) -> None:
+        """Record the active CodeAct cell timeout budget for deadline-aware handover."""
+        self._cell_timeout = timeout if (timeout is not None and timeout > 0) else None
 
     def set_mutation_checkpoint_handler(self, handler: Any) -> None:
         """Install an async host callback used before untracked shell effects."""
@@ -1634,7 +1737,7 @@ class WorkspaceTools(Skill):
                     state["current"] = new
                 else:
                     updated_text, _stage = _apply_unique_replacement(
-                        current_text, old, new, path_label, for_patch=True
+                        current_text, old, new, path_label, resolved=target, for_patch=True
                     )
                     state["current"] = updated_text
 
@@ -1929,6 +2032,127 @@ class WorkspaceTools(Skill):
             and "run_stream" not in shell_dict
         )
 
+    @staticmethod
+    def _active_cell_deadline() -> CellDeadline | None:
+        import nooa.runtime.cell_deadline as _cell_deadline
+
+        current_var = getattr(_cell_deadline, "_current", None)
+        if current_var is None:
+            return None
+        state = current_var.get()
+        if state is None or state.finished:
+            return None
+        return cast(CellDeadline, state)
+
+    def _can_handover_to_background(self, *, stdin: str | None) -> bool:
+        return self._process_tools is not None and stdin is None
+
+    async def _recover_cancelled_shell(self, stream_iter: Any = None) -> None:
+        if stream_iter is not None and hasattr(stream_iter, "aclose"):
+            with contextlib.suppress(Exception):
+                await stream_iter.aclose()
+        session = getattr(self._shell, "session", None)
+        if isinstance(session, BashSession) and getattr(session, "_started", False):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(session.close(), timeout=3.0)
+
+    async def _launch_handover_job(
+        self,
+        processes: Any,
+        command: str,
+        *,
+        session_cwd: Any,
+        mutating: bool,
+    ) -> tuple[str, str]:
+        parts = command.split()
+        job_name = (parts[0] if parts else "command")[:60]
+        launch = getattr(processes, "_launch", None)
+        if callable(launch):
+            if mutating:
+                self._journal.mark_shell_bypass()
+            effective_cmd = command
+            if isinstance(session_cwd, Path):
+                resolved_cwd = session_cwd.resolve()
+                if resolved_cwd != self._workspace.root.resolve():
+                    effective_cmd = f"cd -- {shlex.quote(str(resolved_cwd))} && {command}"
+            if os.name == "nt":
+                argv: tuple[str, ...] = ("cmd.exe", "/d", "/s", "/c", effective_cmd)
+            else:
+                argv = (os.environ.get("SHELL") or "/bin/sh", "-lc", effective_cmd)
+            max_runtime = float(getattr(processes, "_max_runtime", 86_400.0))
+            job = await launch(
+                argv,
+                command=command,
+                name=job_name,
+                runtime=max_runtime,
+            )
+            return str(job.id), str(job.name)
+
+        start = getattr(processes, "start", None)
+        if not callable(start):
+            raise RuntimeError("attached process manager has neither _launch nor start")
+        started = await start(command, name=job_name)
+        text = str(started or "")
+        match = re.search(r"\bjob\s+([A-Za-z0-9_-]+)", text)
+        job_id = match.group(1) if match else uuid.uuid4().hex[:8]
+        return job_id, job_name
+
+    async def _emit_deadline_handover(self, info: dict[str, Any]) -> None:
+        handler = self._on_deadline_handover
+        if handler is None:
+            return
+        with contextlib.suppress(Exception):
+            outcome = handler(info)
+            if asyncio.iscoroutine(outcome) or asyncio.isfuture(outcome):
+                await outcome
+
+    async def _handover_command_on_deadline(
+        self,
+        command: str,
+        *,
+        deadline: CellDeadline,
+        session_cwd: Any,
+        mutating: bool,
+    ) -> dict[str, Any] | None:
+        processes = self._process_tools
+        clean_cmd = command.strip()
+        if processes is None or not clean_cmd:
+            return None
+        try:
+            job_id, job_name = await self._launch_handover_job(
+                processes,
+                clean_cmd,
+                session_cwd=session_cwd,
+                mutating=mutating,
+            )
+        except Exception as exc:  # noqa: BLE001 - handover failure must not mask timeout
+            deadline.note(f"Automatic background handover failed: {exc}.")
+            return None
+
+        note = (
+            f"Handed off to background job {job_id} ({job_name}); "
+            f"inspect with self.processes.status({job_id!r}) or "
+            f"self.processes.logs({job_id!r}), or stop with "
+            f"self.processes.stop({job_id!r})."
+        )
+        deadline.note(note)
+        info: dict[str, Any] = {
+            "job_id": job_id,
+            "name": job_name,
+            "command": clean_cmd,
+            "reason": "cell_deadline",
+            "timeout": deadline.timeout,
+            "summary": note,
+        }
+        if self._on_shell_chunk is not None:
+            with contextlib.suppress(Exception):
+                self._on_shell_chunk(
+                    "status",
+                    f"[handed off to background job {job_id} ({job_name}) — open /work]\n",
+                )
+        await self._emit_deadline_handover(info)
+        return info
+
     async def _run_authorized(
         self, command: str, *, stdin: str | None = None,
         timeout: float | None = None, before_run: Any = None,
@@ -1942,96 +2166,123 @@ class WorkspaceTools(Skill):
                 self._on_shell_chunk("status", f"$ {command}\n")
         effective_timeout = timeout or self._default_timeout
         streamed_live = False
-        async with self._mutation_guard(mutating), self._file_op_lock:
-            await self._ensure_shell_started()
-            if before_run is not None:
-                await before_run()
-            session_cwd = getattr(
-                getattr(self._shell, "session", None), "cwd", self._workspace.root
-            )
-            check = await self._verification.begin(
-                command, source=self._verification_source, cwd=session_cwd
-            )
-            result: ShellResult | None = None
-            returncode: int | None = None
-            try:
-                stream_iter = (
-                    self._shell.run_stream(command, timeout=effective_timeout)
-                    if stdin is None and self._can_stream_shell()
-                    else None
+
+        async def _execute_shell() -> ShellResult:
+            nonlocal streamed_live
+            async with self._mutation_guard(mutating), self._file_op_lock:
+                await self._ensure_shell_started()
+                if before_run is not None:
+                    await before_run()
+                session_cwd = getattr(
+                    getattr(self._shell, "session", None), "cwd", self._workspace.root
                 )
-                if stream_iter is not None and hasattr(stream_iter, "__aiter__"):
-                    streamed_live = True
-                    stdout_parts: list[str] = []
-                    stderr_parts: list[str] = []
-                    stdout_chars = 0
-                    stderr_chars = 0
-                    timed_out = False
-                    async for event in stream_iter:
-                        if isinstance(event, StreamDone) or getattr(event, "kind", "") == "done":
-                            returncode = int(event.returncode)
-                            timed_out = bool(getattr(event, "timed_out", False))
-                            continue
-                        kind = getattr(event, "kind", "stdout")
-                        text = getattr(event, "text", "")
-                        if kind == "stderr":
-                            if stderr_chars < _MAX_STREAM_CAPTURE_CHARS:
-                                piece = text[: _MAX_STREAM_CAPTURE_CHARS - stderr_chars]
-                                stderr_parts.append(piece)
-                                stderr_chars += len(piece)
-                        elif stdout_chars < _MAX_STREAM_CAPTURE_CHARS:
-                            piece = text[: _MAX_STREAM_CAPTURE_CHARS - stdout_chars]
-                            stdout_parts.append(piece)
-                            stdout_chars += len(piece)
-                        if self._on_shell_chunk is not None and text:
-                            with contextlib.suppress(Exception):
-                                self._on_shell_chunk(kind, text)
+                check = await self._verification.begin(
+                    command, source=self._verification_source, cwd=session_cwd
+                )
+                result: ShellResult | None = None
+                returncode: int | None = None
+                stream_iter: Any = None
+                try:
+                    stream_iter = (
+                        self._shell.run_stream(command, timeout=effective_timeout)
+                        if stdin is None and self._can_stream_shell()
+                        else None
+                    )
+                    if stream_iter is not None and hasattr(stream_iter, "__aiter__"):
+                        streamed_live = True
+                        stdout_parts: list[str] = []
+                        stderr_parts: list[str] = []
+                        stdout_chars = 0
+                        stderr_chars = 0
+                        timed_out = False
+                        async for event in stream_iter:
+                            if isinstance(event, StreamDone) or getattr(event, "kind", "") == "done":
+                                returncode = int(event.returncode)
+                                timed_out = bool(getattr(event, "timed_out", False))
+                                continue
+                            kind = getattr(event, "kind", "stdout")
+                            text = getattr(event, "text", "")
+                            if kind == "stderr":
+                                if stderr_chars < _MAX_STREAM_CAPTURE_CHARS:
+                                    piece = text[: _MAX_STREAM_CAPTURE_CHARS - stderr_chars]
+                                    stderr_parts.append(piece)
+                                    stderr_chars += len(piece)
+                            elif stdout_chars < _MAX_STREAM_CAPTURE_CHARS:
+                                piece = text[: _MAX_STREAM_CAPTURE_CHARS - stdout_chars]
+                                stdout_parts.append(piece)
+                                stdout_chars += len(piece)
+                            if self._on_shell_chunk is not None and text:
+                                with contextlib.suppress(Exception):
+                                    self._on_shell_chunk(kind, text)
+                        if hasattr(self._shell, "session") and isinstance(
+                            getattr(self._shell.session, "cwd", None), Path
+                        ):
+                            self._shell.cwd = self._shell.session.cwd.resolve()
+                        stdout_text = "".join(stdout_parts).strip()
+                        stderr_text = "".join(stderr_parts).strip()
+                        matches = None
+                        if is_pure_search_command(command) and hasattr(
+                            self._shell, "_harvest_matches"
+                        ):
+                            matches = await self._shell._harvest_matches(command, stdout_text)
+                        if returncode is None:
+                            returncode = 0
+                        result = ShellResult(
+                            stdout=stdout_text,
+                            stderr=stderr_text,
+                            returncode=returncode,
+                            matches=matches,
+                            timed_out=timed_out,
+                            timeout_seconds=effective_timeout,
+                        )
+                    else:
+                        result = await self._shell.run(
+                            command,
+                            stdin=stdin,
+                            timeout=effective_timeout,
+                        )
+                        returncode = result.returncode
+                except asyncio.CancelledError:
+                    await self._recover_cancelled_shell(stream_iter)
+                    deadline = deadline_cancel()
+                    if deadline is not None and self._can_handover_to_background(stdin=stdin):
+                        await self._handover_command_on_deadline(
+                            command,
+                            deadline=deadline,
+                            session_cwd=session_cwd,
+                            mutating=mutating,
+                        )
+                    raise
+                finally:
+                    await self._verification.finish(
+                        check, result.returncode if result is not None else returncode
+                    )
                     if hasattr(self._shell, "session") and isinstance(
                         getattr(self._shell.session, "cwd", None), Path
                     ):
                         self._shell.cwd = self._shell.session.cwd.resolve()
-                    stdout_text = "".join(stdout_parts).strip()
-                    stderr_text = "".join(stderr_parts).strip()
-                    matches = None
-                    if is_pure_search_command(command) and hasattr(
-                        self._shell, "_harvest_matches"
-                    ):
-                        matches = await self._shell._harvest_matches(command, stdout_text)
-                    if returncode is None:
-                        returncode = 0
-                    result = ShellResult(
-                        stdout=stdout_text,
-                        stderr=stderr_text,
-                        returncode=returncode,
-                        matches=matches,
-                        timed_out=timed_out,
-                        timeout_seconds=effective_timeout,
+                    clean_verification = (
+                        check is not None
+                        and check.returncode is not None
+                        and check.start_revision is not None
+                        and check.end_revision == check.start_revision
                     )
-                else:
-                    result = await self._shell.run(
-                        command,
-                        stdin=stdin,
-                        timeout=effective_timeout,
-                    )
-                    returncode = result.returncode
-            finally:
-                await self._verification.finish(
-                    check, result.returncode if result is not None else returncode
-                )
-                if hasattr(self._shell, "session") and isinstance(
-                    getattr(self._shell.session, "cwd", None), Path
-                ):
-                    self._shell.cwd = self._shell.session.cwd.resolve()
-                clean_verification = (
-                    check is not None
-                    and check.returncode is not None
-                    and check.start_revision is not None
-                    and check.end_revision == check.start_revision
-                )
-                if mutating and not clean_verification:
-                    self._journal.mark_shell_bypass()
-                    self._read_fingerprints.clear()
-            self._absolutize_harvested_matches(result)
+                    if mutating and not clean_verification:
+                        self._journal.mark_shell_bypass()
+                        self._read_fingerprints.clear()
+                self._absolutize_harvested_matches(result)
+                return result
+
+        if (
+            self._active_cell_deadline() is None
+            and self._cell_timeout is not None
+            and self._can_handover_to_background(stdin=stdin)
+            and effective_timeout > self._cell_timeout
+        ):
+            result = await run_with_deadline(_execute_shell(), self._cell_timeout)
+        else:
+            result = await _execute_shell()
+
         if self._on_shell_chunk is not None:
             with contextlib.suppress(Exception):
                 if not streamed_live:
@@ -2164,10 +2415,35 @@ class WorkspaceTools(Skill):
             raise PermissionError(f"trusted command is not read-only: {command}") from exc
         if any(is_secret_path(token) or is_secret_path(Path(token).name) for token in tokens):
             raise PermissionError(f"trusted command targets a secret path: {command}")
-        async with self._pinned_shell_cwd():
-            result = await self._shell.run(
-                command, stdin=stdin, timeout=self._default_timeout if timeout is None else timeout
-            )
+        effective_timeout = self._default_timeout if timeout is None else timeout
+
+        async def _execute_readonly() -> ShellResult:
+            async with self._pinned_shell_cwd():
+                try:
+                    return await self._shell.run(
+                        command, stdin=stdin, timeout=effective_timeout
+                    )
+                except asyncio.CancelledError:
+                    await self._recover_cancelled_shell()
+                    deadline = deadline_cancel()
+                    if deadline is not None and self._can_handover_to_background(stdin=stdin):
+                        await self._handover_command_on_deadline(
+                            command,
+                            deadline=deadline,
+                            session_cwd=self._workspace.root,
+                            mutating=False,
+                        )
+                    raise
+
+        if (
+            self._active_cell_deadline() is None
+            and self._cell_timeout is not None
+            and self._can_handover_to_background(stdin=stdin)
+            and effective_timeout > self._cell_timeout
+        ):
+            result = await run_with_deadline(_execute_readonly(), self._cell_timeout)
+        else:
+            result = await _execute_readonly()
         return self._cap_shell_result(result)
 
     async def checks(self) -> str:
@@ -2340,7 +2616,7 @@ class WorkspaceTools(Skill):
             codec = "latin-1"  # byte-lossless fallback for legacy encodings
             text = data.decode(codec)
         new_content, _stage = _apply_unique_replacement(
-            text, old, new, path_display, for_patch=False
+            text, old, new, path_display, resolved=resolved, for_patch=False
         )
         mode = resolved.stat().st_mode & 0o7777
         result = FileWrite(

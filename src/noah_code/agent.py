@@ -22,6 +22,7 @@ from nooa import Agent, Context, hidden, strategy
 from nooa.config import CodeActConfig, LoopGuardConfig, PredictConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.context_blocks.formatter import MarkdownBlockFormatter
+from nooa.errors.hints import RUN_COMMAND, register_hint
 from nooa.interactive import Done, InteractiveAgent, NeedInput, Waiting
 from nooa.runtime.channels import Channel
 from nooa.runtime.restrictions import RESTRICTED_MODULES, RestrictionsConfig
@@ -184,6 +185,18 @@ def _is_small_or_local_model(config: NoahCodeConfig, llm: Any) -> bool:
     return cw is not None and cw <= _SMALL_CONTEXT_THRESHOLD
 
 
+SANDBOX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "PYTHONUTF8",
+    "NO_COLOR",
+)
+
+
 def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
     unsafe = config.unsafe_inprocess_code_execution
     restricted_imports = RESTRICTED_MODULES | frozenset({"nooa", "nooa_cli", "noah_code"})
@@ -197,6 +210,7 @@ def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
         # None = no iteration cap; budgets (tokens/cost/time) remain the brakes.
         max_iterations=config.max_iterations,
         max_retries=6 if small_or_local else 3,
+        max_result_retries=3,
         cell_timeout=config.cell_timeout,
         translate_tool_calls=True,
         loop_guard=loop_guard,
@@ -208,6 +222,7 @@ def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
             allow=_interpreter_read_rules(),
             system_paths=False,
             network=False,
+            env_allowlist=SANDBOX_ENV_ALLOWLIST,
             max_memory_mb=512,
             max_cpu_seconds=max(1, int(config.cell_timeout)),
             require=True,
@@ -217,6 +232,8 @@ def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
 
 class _PermissionSandboxedExecutor(SandboxedExecutor):
     """Broker only permission-gated agent capabilities back into the parent."""
+
+    _max_media: int = 100
 
     _EXACT_PATHS = frozenset(
         {
@@ -548,6 +565,7 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
         restrictions: Any = None,
         max_error: int | None = None,
         error_tail: int | None = None,
+        max_media_attachments: int | None = None,
     ) -> None:
         # NOOA probes specifically for Linux Landlock/seccomp. Preserve
         # its worker and broker implementation, but install equivalent native
@@ -556,6 +574,7 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
             update={
                 "filesystem": False,
                 "network": True,
+                "env_allowlist": config.env_allowlist,
                 "max_memory_mb": 0,
                 "max_cpu_seconds": 0,
             }
@@ -567,6 +586,7 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
         self._restrictions = restrictions
         self._max_error = effective_error_limit(max_error)
         self._error_tail = error_tail
+        self._max_media = max_media_attachments if max_media_attachments is not None else 100
         self._spec = resolve_spec(worker_config)
         self._codec = wire.Codec(wire.agent_types(agent))
         self._degraded: list[str] = []
@@ -614,6 +634,7 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
                     "spec": self._spec,
                     "max_error": self._max_error,
                     "error_tail": self._error_tail,
+                    "max_media": self._max_media,
                 }
             )
         except Exception:
@@ -999,6 +1020,11 @@ class _PermissionCodeActStrategy(CodeActStrategy):
 
     def _create_sandbox_executor(self, runtime: Any, call: Any, builtins: dict[str, Any]) -> Any:
         framework_builtins = {**builtins, "_call": call}
+        max_media = getattr(
+            getattr(runtime.truncation_config, "media_capture", None),
+            "max_attachments_per_execution",
+            None,
+        )
         executor_type = (
             _MacOSPermissionSandboxedExecutor
             if platform.system() == "Darwin"
@@ -1012,6 +1038,7 @@ class _PermissionCodeActStrategy(CodeActStrategy):
             restrictions=self.config.restrictions,
             max_error=runtime.truncation_config.capture.max_error,
             error_tail=runtime.truncation_config.capture.tail,
+            max_media_attachments=max_media,
         )
 
 
@@ -1215,6 +1242,8 @@ class CodingAgent(InteractiveAgent):
             stop_grace_seconds=config.processes.stop_grace_seconds,
             runtime=runtime,
         )
+        self.ws.set_process_tools(self.processes)
+        self.ws.set_cell_timeout(config.cell_timeout)
         self.todos = TodoManager()
         self.git = GitTools(self.ws)
         self.github = GithubTools(
@@ -1724,6 +1753,35 @@ class CodingAgent(InteractiveAgent):
         return None
 
     @hidden
+    def sandbox_isolation_status(self) -> dict[str, Any]:
+        """Read-only summary of CodeAct sandbox and env-scrubbing posture for host/UI status."""
+        cfg = _codeact_config(self._config, llm=getattr(self, "_llm", None))
+        sandbox = cfg.sandbox
+        env_allowlist = (
+            tuple(sandbox.env_allowlist) if sandbox.env_allowlist is not None else None
+        )
+        enabled = cfg.execution_backend == "sandbox"
+        if not enabled:
+            mode = "inprocess (unsafe)"
+        elif platform.system() == "Darwin":
+            mode = "macos-seatbelt"
+        else:
+            mode = "linux-landlock"
+        return {
+            "enabled": enabled,
+            "execution_backend": cfg.execution_backend,
+            "mode": mode,
+            "require": bool(sandbox.require),
+            "filesystem": bool(sandbox.filesystem),
+            "network": bool(sandbox.network),
+            "env_scrubbing": bool(enabled and env_allowlist is not None),
+            "env_allowlist": list(env_allowlist) if env_allowlist is not None else [],
+            "max_memory_mb": int(sandbox.max_memory_mb),
+            "max_cpu_seconds": int(sandbox.max_cpu_seconds),
+            "max_result_retries": cfg.max_result_retries,
+        }
+
+    @hidden
     def set_mode(self, mode: Literal["build", "plan"]) -> None:
         if self._readonly and mode != "plan":
             raise PermissionError("read-only subagents cannot switch to build mode")
@@ -1768,3 +1826,6 @@ class CodingAgent(InteractiveAgent):
                     if callable(close_mcp):
                         coros.append(close_mcp(self))
                 await asyncio.gather(*coros, return_exceptions=True)
+
+
+register_hint(RUN_COMMAND, "use `await self.ws.run(cmd)`", owner=CodingAgent)

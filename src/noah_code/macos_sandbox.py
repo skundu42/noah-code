@@ -279,6 +279,18 @@ def _ensure_return_result(init: dict[str, Any]) -> None:
     builtins["return_result"] = return_result
 
 
+def _apply_env_allowlist(init: dict[str, Any]) -> None:
+    """Scrub inherited process environment variables according to ``init['spec']``."""
+
+    spec = init.get("spec")
+    env_allowlist = getattr(spec, "env_allowlist", None)
+    if env_allowlist is None:
+        return
+    from nooa.runtime.sandbox.guards import apply_env_allowlist
+
+    apply_env_allowlist(tuple(env_allowlist))
+
+
 def macos_worker_main(
     conn: Connection,
     profile: str,
@@ -299,6 +311,7 @@ def macos_worker_main(
             max_cpu_seconds=max_cpu_seconds,
         )
         _install_native_sandbox(profile)
+        _apply_env_allowlist(init)
     except BaseException as exc:  # noqa: BLE001 - child must fail closed
         with contextlib.suppress(Exception):
             from nooa.runtime.sandbox import wire

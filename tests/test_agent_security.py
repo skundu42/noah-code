@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from nooa.interactive import AgentVars
+from nooa.errors.hints import RUN_COMMAND, lookup_hint
 from nooa.runtime.restrictions import RestrictionsConfig
 from nooa.runtime.sandbox.config import SandboxConfig
 from nooa.runtime.sandbox.errors import SandboxExecutionError
@@ -19,9 +19,12 @@ from nooa.storage.snapshot_vars import SnapshotVars
 from nooa.tools import TodoManager
 
 from noah_code.agent import (
+    SANDBOX_ENV_ALLOWLIST,
+    CodingAgent,
     _codeact_config,
     _interpreter_read_rules,
     _MacOSPermissionSandboxedExecutor,
+    _PermissionCodeActStrategy,
     _PermissionSandboxedExecutor,
     _spawn_safe_framework_builtins,
     _spawn_safe_local_agent,
@@ -38,11 +41,13 @@ def test_code_execution_is_sandboxed_by_default(tmp_path: Path) -> None:
     strategy = _codeact_config(config)
 
     assert strategy.execution_backend == "sandbox"
+    assert strategy.max_result_retries == 3
     assert strategy.sandbox.require is True
     assert strategy.sandbox.filesystem is True
     assert strategy.sandbox.workspace is None
     assert strategy.sandbox.network is False
     assert strategy.sandbox.system_paths is False
+    assert strategy.sandbox.env_allowlist == SANDBOX_ENV_ALLOWLIST
 
 
 def test_inprocess_execution_requires_explicit_unsafe_setting(tmp_path: Path) -> None:
@@ -171,7 +176,7 @@ async def test_sandbox_broker_authorizes_operations_and_full_targets() -> None:
         approved=SimpleNamespace(read=read),
         _sandbox_approved_roots={"approved"},
     )
-    agent.v = AgentVars(agent)
+    agent.v = agent.vars
     executor = object.__new__(_PermissionSandboxedExecutor)
     executor._agent = agent
     executor._max_error = effective_error_limit(None)
@@ -548,3 +553,222 @@ async def test_sandbox_broker_gates_skill_activation_and_readonly_task_mutations
     assert allowed["ok"] is True
     assert ("skill", "safe-skill") in checked
     assert activated == [["safe-skill"]]
+
+
+def test_codeact_config_sets_max_result_retries_and_env_allowlist(tmp_path: Path) -> None:
+    frontier_cfg = _codeact_config(load_config(tmp_path))
+    assert frontier_cfg.max_retries == 3
+    assert frontier_cfg.max_result_retries == 3
+    assert frontier_cfg.sandbox.env_allowlist == SANDBOX_ENV_ALLOWLIST
+
+    local_cfg = _codeact_config(
+        load_config(tmp_path, cli_overrides={"model": "ollama/qwen2.5-coder:7b"})
+    )
+    assert local_cfg.max_retries == 6
+    assert local_cfg.max_result_retries == 3
+    assert local_cfg.sandbox.env_allowlist == SANDBOX_ENV_ALLOWLIST
+
+
+@pytest.mark.asyncio
+async def test_coding_agent_sandbox_isolation_status(tmp_path: Path) -> None:
+    from nooa.unifiedllm import FakeLLMClient
+
+    from noah_code.config import NoahCodeConfig
+    from noah_code.workspace import Workspace
+
+    sandboxed = CodingAgent(
+        Workspace(root=tmp_path),
+        NoahCodeConfig(session_dir=tmp_path / "sessions"),
+        llm=FakeLLMClient(),
+    )
+    unsafe = CodingAgent(
+        Workspace(root=tmp_path),
+        NoahCodeConfig(
+            session_dir=tmp_path / "sessions2",
+            unsafe_inprocess_code_execution=True,
+        ),
+        llm=FakeLLMClient(),
+    )
+    try:
+        sb_status = sandboxed.sandbox_isolation_status()
+        assert sb_status["enabled"] is True
+        assert sb_status["execution_backend"] == "sandbox"
+        assert sb_status["env_scrubbing"] is True
+        assert tuple(sb_status["env_allowlist"]) == SANDBOX_ENV_ALLOWLIST
+        assert sb_status["max_result_retries"] == 3
+        expected_mode = "macos-seatbelt" if platform.system() == "Darwin" else "linux-landlock"
+        assert sb_status["mode"] == expected_mode
+
+        unsafe_status = unsafe.sandbox_isolation_status()
+        assert unsafe_status["enabled"] is False
+        assert unsafe_status["execution_backend"] == "inprocess"
+        assert unsafe_status["env_scrubbing"] is False
+        assert unsafe_status["mode"] == "inprocess (unsafe)"
+    finally:
+        await sandboxed.close_tools()
+        await unsafe.close_tools()
+
+
+def test_coding_agent_registers_run_command_validator_hint(tmp_path: Path) -> None:
+    import os
+
+    from nooa.errors import RestrictedCodeError
+    from nooa.runtime.code_validator import UnifiedCodeValidator, ValidationContext, validate_code
+
+    assert lookup_hint(RUN_COMMAND, CodingAgent) == "use `await self.ws.run(cmd)`"
+
+    cfg = _codeact_config(load_config(tmp_path))
+    stub_agent = object.__new__(CodingAgent)
+
+    for snippet in ("import subprocess\nsubprocess.run(['ls'])", "import urllib.request"):
+        with pytest.raises(RestrictedCodeError) as exc_info:
+            validate_code(
+                snippet,
+                agent_class=CodingAgent,
+                agent=stub_agent,
+                restricted_imports=cfg.restrictions.restricted_imports,
+                blocked_modules=cfg.restrictions.blocked_modules,
+            )
+        error_text = str(exc_info.value)
+        assert "await self.ws.run(cmd)" in error_text
+        assert "self.shell.run" not in error_text
+
+    # Also verify BlockingCallValidator points os.system() at Noah's ws.run() API.
+    with pytest.raises(RestrictedCodeError) as os_exc:
+        UnifiedCodeValidator(restrictions=cfg.restrictions).validate(
+            "os.system('ls')",
+            ValidationContext(
+                code="os.system('ls')",
+                agent_class=CodingAgent,
+                agent=stub_agent,
+                exec_globals={"os": os},
+                restricted_imports=cfg.restrictions.restricted_imports,
+                blocked_modules=cfg.restrictions.blocked_modules,
+            ),
+        )
+    assert "await self.ws.run(cmd)" in str(os_exc.value)
+    assert "self.shell.run" not in str(os_exc.value)
+
+
+def test_sandbox_executor_forwards_max_media_attachments_and_env_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _codeact_config(load_config(tmp_path))
+    strat = _PermissionCodeActStrategy(config=cfg)
+    runtime = SimpleNamespace(
+        agent=SimpleNamespace(),
+        truncation_config=SimpleNamespace(
+            capture=SimpleNamespace(max_error=4000, tail=800),
+            media_capture=SimpleNamespace(max_attachments_per_execution=7),
+        ),
+    )
+
+    captured: list[dict[str, object]] = []
+
+    class _FakeExec:
+        def __init__(self, agent: object, sandbox_cfg: object, **kwargs: object) -> None:
+            captured.append({"agent": agent, "sandbox_cfg": sandbox_cfg, **kwargs})
+
+    monkeypatch.setattr("noah_code.agent._MacOSPermissionSandboxedExecutor", _FakeExec)
+    monkeypatch.setattr("noah_code.agent._PermissionSandboxedExecutor", _FakeExec)
+
+    for sys_name in ("Darwin", "Linux"):
+        monkeypatch.setattr("noah_code.agent.platform.system", lambda s=sys_name: s)
+        strat._create_sandbox_executor(runtime, SimpleNamespace(), {})
+
+    assert len(captured) == 2
+    for call in captured:
+        assert call["max_media_attachments"] == 7
+        sb = call["sandbox_cfg"]
+        assert isinstance(sb, SandboxConfig)
+        assert sb.env_allowlist == SANDBOX_ENV_ALLOWLIST
+
+    macos_exec = _MacOSPermissionSandboxedExecutor(
+        SimpleNamespace(),
+        cfg.sandbox,
+        cell_timeout=15.0,
+        max_media_attachments=5,
+    )
+    assert macos_exec._max_media == 5
+    assert macos_exec._config.env_allowlist == SANDBOX_ENV_ALLOWLIST
+    assert macos_exec._spec.env_allowlist == SANDBOX_ENV_ALLOWLIST
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="requires native macOS sandbox")
+@pytest.mark.asyncio
+async def test_macos_sandbox_scrubs_secrets_and_captures_media(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nooa.media import Image
+    from nooa.runtime.media_capture import show
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy-openai-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy-secret")
+    monkeypatch.setenv("NOAH_CODE_SERVER_TOKEN", "noah-dummy-token")
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    png_url = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII="
+    )
+
+    def emit_brokered_image() -> str:
+        show(Image(png_url, "image/png"))
+        return "emitted"
+
+    agent = SimpleNamespace(
+        custom=SimpleNamespace(emit=emit_brokered_image),
+        _sandbox_approved_roots={"custom"},
+    )
+    executor = _MacOSPermissionSandboxedExecutor(
+        agent,
+        SandboxConfig(
+            filesystem=True,
+            allow=_interpreter_read_rules(),
+            system_paths=False,
+            network=False,
+            env_allowlist=SANDBOX_ENV_ALLOWLIST,
+            max_cpu_seconds=10,
+            require=True,
+        ),
+        cell_timeout=_MACOS_SANDBOX_TEST_TIMEOUT,
+        restrictions=RestrictionsConfig(),
+        max_media_attachments=1,
+    )
+    try:
+        env_check = await executor.run_cell(
+            "import os\n"
+            "res = {\n"
+            "  'openai': os.environ.get('OPENAI_API_KEY'),\n"
+            "  'anthropic': os.environ.get('ANTHROPIC_API_KEY'),\n"
+            "  'server': os.environ.get('NOAH_CODE_SERVER_TOKEN'),\n"
+            "  'no_color': os.environ.get('NO_COLOR'),\n"
+            "  'has_path': bool(os.environ.get('PATH')),\n"
+            "}\n"
+            "res"
+        )
+        direct_media = await executor.run_cell(
+            f"img = Image({png_url!r}, 'image/png')\n"
+            "show(img)\n"
+            "show(img)\n"
+            "'done'"
+        )
+        brokered_media = await executor.run_cell("self.custom.emit()")
+    finally:
+        await executor.aclose()
+
+    assert env_check.error is None, env_check.error
+    assert env_check.returned_value == {
+        "openai": None,
+        "anthropic": None,
+        "server": None,
+        "no_color": "1",
+        "has_path": True,
+    }
+    assert direct_media.error is None, direct_media.error
+    assert len(direct_media.images) == 1
+    assert "limit reached (1)" in direct_media.stdout
+
+    assert brokered_media.error is None, brokered_media.error
+    assert brokered_media.returned_value == "emitted"
+    assert len(brokered_media.images) == 1

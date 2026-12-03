@@ -47,6 +47,110 @@ class SkillInfo:
         }
 
 
+@dataclass(frozen=True)
+class SkillConflict:
+    """Display-safe metadata for a skill skipped due to a name/attribute conflict."""
+
+    registry_name: str
+    name: str
+    message: str
+    source: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "registry_name": self.registry_name,
+            "name": self.name,
+            "message": self.message,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class SkillDiagnostics:
+    """Aggregated SkillRegistry conflicts and status notices for host/UI inspection."""
+
+    conflicts: tuple[SkillConflict, ...] = ()
+    notices: tuple[str, ...] = ()
+
+    @property
+    def has_issues(self) -> bool:
+        return bool(self.conflicts or self.notices)
+
+    @property
+    def conflict_count(self) -> int:
+        return len(self.conflicts)
+
+    @property
+    def notice_count(self) -> int:
+        return len(self.notices)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conflicts": [item.to_dict() for item in self.conflicts],
+            "notices": list(self.notices),
+            "conflict_count": self.conflict_count,
+            "notice_count": self.notice_count,
+            "has_issues": self.has_issues,
+        }
+
+
+def skill_diagnostics(registry: Any) -> SkillDiagnostics:
+    """Collect SkillRegistry name conflicts and notices with optional source paths."""
+
+    if registry is None:
+        return SkillDiagnostics()
+
+    conflicts: list[SkillConflict] = []
+    conflict_sources = getattr(registry, "_conflict_sources", None)
+    sources_map = conflict_sources if isinstance(conflict_sources, dict) else {}
+    raw_map = getattr(registry, "_name_conflicts", None)
+    if isinstance(raw_map, dict) and raw_map:
+        for reg_name in sorted(raw_map):
+            reg_str = str(reg_name)
+            if _is_unsupported_builtin_skill(reg_str):
+                continue
+            message = str(raw_map[reg_name])
+            display_name = reg_str.split(".", 1)[-1] if "." in reg_str else reg_str
+            source = str(sources_map.get(reg_str, "") or "")
+            conflicts.append(
+                SkillConflict(
+                    registry_name=reg_str,
+                    name=display_name,
+                    message=message,
+                    source=source,
+                )
+            )
+    else:
+        name_conflicts_fn = getattr(registry, "name_conflicts", None)
+        if callable(name_conflicts_fn):
+            with contextlib.suppress(Exception):
+                for line in name_conflicts_fn() or ():
+                    text = str(line).strip()
+                    if not text:
+                        continue
+                    match = re.search(r"skill\s+['\"]([^'\"]+)['\"]", text)
+                    name = match.group(1) if match else text
+                    conflicts.append(
+                        SkillConflict(
+                            registry_name=name,
+                            name=name,
+                            message=text,
+                            source=str(sources_map.get(name, "") or ""),
+                        )
+                    )
+
+    notices: list[str] = []
+    notices_fn = getattr(registry, "notices", None)
+    if callable(notices_fn):
+        with contextlib.suppress(Exception):
+            for line in notices_fn() or ():
+                text = str(line).strip()
+                if text and text not in notices:
+                    notices.append(text)
+
+    return SkillDiagnostics(conflicts=tuple(conflicts), notices=tuple(notices))
+
+
 def _default_user_home() -> Path:
     return Path.home().expanduser()
 
@@ -169,7 +273,8 @@ def format_skills(registry: Any) -> str:
     """Render skill metadata as a narrow, readable terminal list."""
 
     rows = list_skills(registry)
-    if not rows:
+    diag = skill_diagnostics(registry)
+    if not rows and not diag.has_issues:
         return "No skills discovered. Add one with: /skills add PATH"
     rendered = [
         "Skills",
@@ -186,6 +291,16 @@ def format_skills(registry: Any) -> str:
                 f"    {info.source}",
             ]
         )
+    if diag.conflicts:
+        rendered.extend(["", "Conflicts"])
+        for conflict in diag.conflicts:
+            rendered.append(f"  ! {conflict.name}: {conflict.message}")
+            if conflict.source:
+                rendered.append(f"    {conflict.source}")
+    if diag.notices:
+        rendered.extend(["", "Notices"])
+        for notice in diag.notices:
+            rendered.append(f"  - {notice}")
     return "\n".join(rendered)
 
 
@@ -429,6 +544,18 @@ def _discover_workspace_text_skills(
             reg_name = f"cmd.{skill_name}"
             if reg_name in loaded or reg_name in set(registry.discovered()):
                 continue
+            attr_taken = getattr(registry, "_attr_taken", None)
+            if callable(attr_taken) and attr_taken(reg_name):
+                note_conflict = getattr(registry, "_note_name_conflict", None)
+                if callable(note_conflict):
+                    note_conflict(reg_name)
+                conflict_sources = getattr(registry, "_conflict_sources", None)
+                if isinstance(conflict_sources, dict):
+                    conflict_sources[reg_name] = str(entry.resolve())
+                sync_context = getattr(registry, "_sync_context", None)
+                if callable(sync_context):
+                    sync_context()
+                continue
             try:
                 skill: Any = TextSkill(path=entry, id=skill_name)
             except Exception:  # noqa: BLE001 - fallback for Claude frontmatter-optional SKILL.md
@@ -444,6 +571,17 @@ def _discover_workspace_text_skills(
             try:
                 registry.register(reg_name, skill)
                 loaded.add(reg_name)
+            except ValueError as exc:
+                raw_conflicts = getattr(registry, "_name_conflicts", None)
+                if isinstance(raw_conflicts, dict) and reg_name not in raw_conflicts:
+                    raw_conflicts[reg_name] = str(exc)
+                    conflict_sources = getattr(registry, "_conflict_sources", None)
+                    if isinstance(conflict_sources, dict):
+                        conflict_sources[reg_name] = str(entry.resolve())
+                    sync_context = getattr(registry, "_sync_context", None)
+                    if callable(sync_context):
+                        sync_context()
+                continue
             except Exception:  # noqa: BLE001
                 continue
 
@@ -469,6 +607,7 @@ def _build_noah_skill_registry(agent: Any, *, workspace: Path | None = None) -> 
         context_block = None
 
         def __init__(self, target_agent: Any) -> None:
+            self._conflict_sources: dict[str, str] = {}
             super().__init__(target_agent)
             self._sync_context()
 
@@ -477,6 +616,32 @@ def _build_noah_skill_registry(agent: Any, *, workspace: Path | None = None) -> 
             if context is not None:
                 with contextlib.suppress(Exception):
                     context["skills"] = Context(self.status(), prefix=True)
+
+        def _register_text_skill(self, entry: Path) -> None:
+            before = set(self._name_conflicts)
+            super()._register_text_skill(entry)
+            added = set(self._name_conflicts) - before
+            for name in added:
+                self._conflict_sources[name] = str(entry.resolve())
+            if added:
+                self._sync_context()
+
+        def _register_python_skill(self, entry: Path) -> None:
+            before = set(self._name_conflicts)
+            super()._register_python_skill(entry)
+            added = set(self._name_conflicts) - before
+            for name in added:
+                self._conflict_sources[name] = str(entry.resolve())
+            if added:
+                self._sync_context()
+
+        def add_notice(self, line: str) -> None:
+            super().add_notice(line)
+            self._sync_context()
+
+        def diagnostics(self) -> dict[str, Any]:
+            """Return picklable SkillRegistry conflict and notice diagnostics."""
+            return skill_diagnostics(self).to_dict()
 
         def discover_skills_dirs(self, *args: Any, **kwargs: Any) -> Any:
             result = super().discover_skills_dirs(*args, **kwargs)
@@ -493,6 +658,7 @@ def _build_noah_skill_registry(agent: Any, *, workspace: Path | None = None) -> 
             if _is_unsupported_builtin_skill(name):
                 raise ValueError(f"Built-in skill {name!r} is not supported in Noah Code")
             super().register(name, skill_or_cls, **kwargs)
+            self._conflict_sources.pop(name, None)
             if name not in self._activated:
                 self._hide_skill(name)
             self._sync_context()
@@ -636,6 +802,13 @@ def _build_noah_skill_registry(agent: Any, *, workspace: Path | None = None) -> 
                 if remaining > 0:
                     lines.append(f"  ... (+{remaining} more; call self.skills.list_skills())")
 
+            diag = skill_diagnostics(self)
+            diag_lines = [*(c.message for c in diag.conflicts), *diag.notices]
+            if diag_lines:
+                if lines:
+                    lines.append("")
+                lines.extend(diag_lines)
+
             return "\n".join(lines)
 
     return NoahSkillRegistry(agent)
@@ -653,6 +826,16 @@ def install_skills(
         from nooa.agentdoc import spec
     except ImportError:
         return "SkillRegistry unavailable"
+
+    previous = getattr(agent, "skills", None)
+    if previous is not None:
+        prev_attr_map = getattr(previous, "_attr_map", None)
+        if isinstance(prev_attr_map, dict):
+            agent_dict = getattr(agent, "__dict__", {})
+            for attr in list(prev_attr_map.values()):
+                if attr in agent_dict:
+                    with contextlib.suppress(AttributeError):
+                        delattr(agent, attr)
 
     try:
         registry = _build_noah_skill_registry(agent, workspace=workspace)
