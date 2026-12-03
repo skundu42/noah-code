@@ -1,13 +1,15 @@
-"""Command completions render as menu rows, not hyperlinks."""
+"""Command and mention completions render with pills, hints, match highlights, and cell alignment."""
 
 from pathlib import Path
 
+from rich.style import Style
 from rich.text import Text
 
 from noah_code.commands import CommandSuggestion
+from noah_code.composer import MentionSuggestion
 from noah_code.themes import THEMES
 from noah_code.ui import textual_app as tui
-from noah_code.ui.command_menu import command_menu_renderable
+from noah_code.ui.command_menu import MenuItem, command_menu_renderable, menu_items_from_mentions
 from test_textual_tui import (
     _disable_live_update_checks as _disable_live_update_checks,
 )
@@ -62,6 +64,105 @@ def test_menu_columns_use_terminal_cells_and_keep_literal_unicode():
     first = Text(rows[1].plain.split("First description")[0]).cell_len
     second = Text(rows[2].plain.split("Second description")[0]).cell_len
     assert first == second
+
+
+def test_menu_renders_category_pills_right_aligned_hints_and_matched_highlights():
+    palette = THEMES["tokyo-night"]
+    mentions = [
+        MentionSuggestion(
+            kind="file",
+            insertion="@src/ui/textual_app.py",
+            label="src/ui/textual_app.py",
+            description="Attach workspace file",
+            matched_indices=(9, 17, 18, 19),
+            hint="modified",
+        ),
+        MentionSuggestion(
+            kind="agent",
+            insertion="@reviewer",
+            label="reviewer",
+            description="Code review specialist",
+            matched_indices=(1, 2, 3),
+            hint="agent",
+        ),
+        MentionSuggestion(
+            kind="symbol",
+            insertion="@sym:ThemePickerModal",
+            label="ThemePickerModal",
+            description="class · theme_picker.py:71",
+            matched_indices=(5, 6, 7, 8, 9),
+            hint="theme_picker.py:71",
+        ),
+    ]
+    items = [
+        *menu_items_from_mentions(mentions),
+        MenuItem(
+            invocation="/diff",
+            description="Review git diff",
+            kind="cmd",
+            hint="Ctrl+X d",
+            matched_indices=(1, 2, 3, 4),
+        ),
+    ]
+
+    rows = list(
+        command_menu_renderable(
+            items,
+            0,
+            width=90,
+            window_size=6,
+            palette=palette,
+        ).renderables
+    )
+    assert len(rows) == 5
+    for row in rows[1:]:
+        assert row.cell_len == 90
+
+    # Category pills & right-aligned hints appear flush on the right side.
+    assert "file" in rows[1].plain and "modified" in rows[1].plain
+    assert rows[1].plain.rstrip().endswith("file")
+    assert "agent" in rows[2].plain and rows[2].plain.rstrip().endswith("agent")
+    assert "symbol" in rows[3].plain and "theme_picker.py:71" in rows[3].plain
+    assert "cmd" in rows[4].plain and "Ctrl+X d" in rows[4].plain
+
+    # Matched characters carry bold + accent spans.
+    accent_bold_spans = [
+        span
+        for span in rows[1].spans
+        if isinstance(span.style, Style)
+        and span.style.bold is True
+        and span.style.color is not None
+        and span.style.color.name == palette.accent
+    ]
+    assert accent_bold_spans
+
+
+def test_menu_computes_highlights_from_query_for_plain_command_suggestions():
+    palette = THEMES["atom-one-dark"]
+    matches = [CommandSuggestion("/theme [NAME]", "Switch interface theme", "Settings")]
+    rows = list(
+        command_menu_renderable(
+            matches,
+            0,
+            width=72,
+            window_size=5,
+            palette=palette,
+            query="/thm",
+        ).renderables
+    )
+    assert rows[1].cell_len == 72
+    assert "cmd" in rows[1].plain
+    matched_chars = [
+        rows[1].plain[span.start : span.end]
+        for span in rows[1].spans
+        if isinstance(span.style, Style)
+        and span.style.bold is True
+        and span.style.color is not None
+        and span.style.color.name == palette.accent
+        and span.start >= 2
+        and span.end <= 10
+    ]
+    assert "".join(matched_chars) == "thm"
 
 
 async def test_clicking_padded_row_runs_command_once(tmp_path: Path):
