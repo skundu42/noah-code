@@ -1291,8 +1291,14 @@ class AgentHost(HostCommandsMixin):
             raise
         return f"undid turn {undone.turn_id[:8]} ({len(undone.mutations)} files)"
 
-    async def undo_last_turn_async(self, *, use_checkpoint: bool = False) -> str:
+    async def undo_last_turn_async(
+        self,
+        *,
+        use_checkpoint: bool = False,
+        rewind_conversation: bool = False,
+    ) -> str:
         self._require_review_idle()
+        file_status = ""
         async with self._session_lock:
             self._active_turn = asyncio.current_task()
             self.ui.set_busy(True)
@@ -1301,13 +1307,73 @@ class AgentHost(HostCommandsMixin):
             )
             try:
                 try:
-                    status = await asyncio.shield(undo_task)
+                    file_status = await asyncio.shield(undo_task)
                 except asyncio.CancelledError:
                     await undo_task
                     await self._persist_async()
                     raise
+                except RuntimeError as exc:
+                    if not rewind_conversation:
+                        raise
+                    if (
+                        "shell mutations outside the file journal" in str(exc)
+                        and self._checkpoints is not None
+                        and self._checkpoints.list()
+                    ):
+                        file_status = await asyncio.to_thread(
+                            self._undo_last_turn_state, use_checkpoint=True
+                        )
+                    elif "nothing to undo" in str(exc).lower() or "no reversible" in str(exc).lower():
+                        file_status = "no workspace file changes to undo"
+                    else:
+                        raise
                 await self._persist_async()
-                return status
+            finally:
+                self._active_turn = None
+                self.ui.set_busy(False)
+
+        if not rewind_conversation:
+            return file_status
+
+        if self.meta is None:
+            return f"{file_status}; no active session to rewind"
+
+        from noah_code.ui.timeline_screen import build_timeline_entries
+
+        sid = self.meta.session_id
+        events = await asyncio.to_thread(self.store.load_all_events, sid)
+        turns = build_timeline_entries(events)
+        if not turns:
+            return f"{file_status}; no conversation turns to rewind"
+        last_turn = turns[-1]
+        rewound = await asyncio.to_thread(
+            self.store.fork_at,
+            sid,
+            before_event_order=last_turn.insertion_order,
+            workspace=self.workspace,
+            title=f"{self.meta.title} (rewound)"[:60],
+        )
+        await self.switch_session(rewound.session_id)
+        return (
+            f"{file_status}; rewound conversation before turn #{last_turn.turn_index} "
+            f"(session {rewound.session_id[:8]})"
+        )
+
+    async def restore_checkpoint_async(self, ref_or_seq: str | int) -> Any:
+        """Restore a specific Git worktree checkpoint by ref, sequence number, or commit prefix."""
+
+        self._require_review_idle()
+        manager = self._checkpoints
+        if manager is None:
+            raise RuntimeError("no Git checkpoint manager available for this session")
+        async with self._session_lock:
+            self._active_turn = asyncio.current_task()
+            self.ui.set_busy(True)
+            try:
+                result = await asyncio.to_thread(manager.restore_checkpoint, ref_or_seq)
+                self._last_turn_shell_bypass = False
+                await self._persist_async()
+                return result
             finally:
                 self._active_turn = None
                 self.ui.set_busy(False)
@@ -1469,6 +1535,136 @@ class AgentHost(HostCommandsMixin):
             await self._persist_async()
         forked = await asyncio.to_thread(self.store.fork, session_id, self.workspace)
         return await self.switch_session(forked.session_id)
+
+    async def fork_session_at(
+        self,
+        session_id: str | None = None,
+        *,
+        turn: int | None = None,
+        before_event_order: int | None = None,
+        up_to_event_order: int | None = None,
+        title: str | None = None,
+    ) -> SessionMeta:
+        """Fork a session at HEAD, a 1-based user turn, or an explicit event-order cutoff."""
+
+        self._require_idle_turn()
+        sid = session_id or (self.meta.session_id if self.meta is not None else "")
+        if not sid:
+            raise RuntimeError("no active session to fork")
+        if self.meta is not None and sid == self.meta.session_id:
+            await self._persist_async()
+
+        resolved_before = before_event_order
+        resolved_up_to = up_to_event_order
+        if turn is not None:
+            if resolved_before is not None or resolved_up_to is not None:
+                raise ValueError("specify turn or event_order, not both")
+            from noah_code.ui.timeline_screen import build_timeline_entries
+
+            events = await asyncio.to_thread(self.store.load_all_events, sid)
+            turns = build_timeline_entries(events)
+            if not turns:
+                raise ValueError("no turns recorded in this session")
+            if turn < 1 or turn > len(turns):
+                raise ValueError(f"turn must be between 1 and {len(turns)}")
+            if turn < len(turns):
+                resolved_before = turns[turn].insertion_order
+
+        forked = await asyncio.to_thread(
+            self.store.fork_at,
+            sid,
+            before_event_order=resolved_before,
+            up_to_event_order=resolved_up_to,
+            workspace=self.workspace,
+            title=title,
+        )
+        return await self.switch_session(forked.session_id)
+
+    async def export_session(
+        self,
+        fmt: str = "md",
+        output_path: str | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> tuple[str, Path | None]:
+        """Export the active (or specified) session to Markdown or JSON, optionally writing to disk."""
+
+        import os
+        import tempfile
+
+        from noah_code.permissions import is_secret_path
+
+        sid = session_id or (self.meta.session_id if self.meta is not None else "")
+        if not sid:
+            raise RuntimeError("no active session to export")
+        if self.meta is not None and sid == self.meta.session_id:
+            await self._persist_async()
+
+        normalized = fmt.strip().lower() or "md"
+        if normalized in {"md", "markdown"}:
+            content = await asyncio.to_thread(self.store.export_session_markdown, sid)
+        elif normalized == "json":
+            content = await asyncio.to_thread(self.store.export_session_json, sid)
+        else:
+            raise ValueError("format must be 'md' or 'json'")
+
+        if not output_path or not output_path.strip():
+            return content, None
+
+        raw_target = Path(output_path.strip()).expanduser()
+        target = (
+            raw_target.resolve()
+            if raw_target.is_absolute()
+            else (self.workspace.root / raw_target).resolve()
+        )
+        if is_secret_path(target):
+            raise PermissionError(f"refusing to export to secret path: {output_path}")
+
+        def _write_atomic(dest: Path, body: str) -> Path:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(body)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(temp_name, 0o600)
+                os.replace(temp_name, dest)
+            finally:
+                Path(temp_name).unlink(missing_ok=True)
+            return dest
+
+        written = await asyncio.to_thread(_write_atomic, target, content)
+        return content, written
+
+    def prompt_stash_store(self) -> Any:
+        """Return the persistent per-workspace prompt stash store."""
+
+        from noah_code.ui.composer_stash import PromptStashStore
+
+        return PromptStashStore(self.workspace.root)
+
+    async def cycle_reasoning_effort_async(self, *, reverse: bool = False) -> Any:
+        """Advance reasoning effort by one step using the active model's capabilities."""
+
+        from noah_code.model_catalog import resolve_model_capabilities
+        from noah_code.ui.model_picker import cycle_reasoning_effort
+
+        self._require_idle_turn()
+        active_model = self.meta.model if self.meta else self.config.model
+        current_effort = (
+            self.meta.reasoning_effort if self.meta else self.config.reasoning_effort
+        )
+        caps = getattr(self._agent, "model_capabilities", None) if self._agent is not None else None
+        if caps is None:
+            caps = resolve_model_capabilities(active_model)
+        supported_raw = getattr(caps, "supported_reasoning_efforts", None)
+        supported: list[str] | None = None
+        if isinstance(supported_raw, (list, tuple)) and supported_raw:
+            supported = ["default", *(str(item) for item in supported_raw if str(item) != "default")]
+        result = cycle_reasoning_effort(current_effort, supported, reverse=reverse)
+        await self._switch_model(active_model, reasoning_effort=result.effort)
+        return result
 
     def list_skill_infos(self) -> list[Any]:
         """Return display metadata for all loaded and document skills."""

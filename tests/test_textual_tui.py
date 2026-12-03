@@ -1681,15 +1681,19 @@ async def test_theme_picker_applies_and_persists_theme(
     app = NoahCodeApp(_fake_host(tmp_path), TextualUI())
 
     async with app.run_test() as pilot:
+        from noah_code.ui.theme_picker import ThemePickerModal
+
         composer = app.query_one("#composer")
         composer.text = "/theme"
         await pilot.pause()
         app.close_suggestions()
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
+        assert isinstance(app.screen, ThemePickerModal)
 
-        await pilot.press("down", "enter")
+        app.screen.query_one("#theme-picker-filter", Input).value = "noah-ocean"
+        await pilot.pause()
+        await pilot.press("enter")
         for _ in range(20):
             if app._theme_name == "noah-ocean":
                 break
@@ -1853,14 +1857,16 @@ async def test_enter_on_selected_model_opens_setup_immediately(tmp_path: Path) -
     host = _fake_host(tmp_path)
     app = NoahCodeApp(host, TextualUI())
     async with app.run_test() as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         composer = app.query_one("#composer")
         composer.text = "/mo"
         await pilot.pause()
         await pilot.press("down", "enter")
         await pilot.pause()
 
-        assert isinstance(app.screen, FilteredPicker)
-        assert "MODEL SETUP" in app.screen.query_one("#picker-title").render().plain
+        assert isinstance(app.screen, QuickModelPickerModal)
+        assert "SWITCH MODEL" in app.screen.query_one("#model-picker-title").render().plain
         assert composer.text == ""
         host.handle_line.assert_not_awaited()
 
@@ -1936,8 +1942,10 @@ async def test_slash_suggestion_single_click_activates_visible_row(
         await pilot.pause()
 
         if invocation == "/model":
-            assert isinstance(app.screen, FilteredPicker)
-            assert "MODEL SETUP" in app.screen.query_one("#picker-title").render().plain
+            from noah_code.ui.model_picker import QuickModelPickerModal
+
+            assert isinstance(app.screen, QuickModelPickerModal)
+            assert "SWITCH MODEL" in app.screen.query_one("#model-picker-title").render().plain
             host.handle_line.assert_not_awaited()
         else:
             host.handle_line.assert_awaited_once_with(invocation)
@@ -1954,17 +1962,20 @@ async def test_command_palette_runs_once_and_preserves_prior_draft(
     host = _fake_host(tmp_path)
     app = NoahCodeApp(host, TextualUI())
     async with app.run_test() as pilot:
+        from noah_code.ui.palette import CommandPaletteModal
+
         composer = app.query_one("#composer")
         composer.text = "Keep this draft"
         await pilot.press("ctrl+p")
         await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
-        app.screen.query_one("#picker-filter", Input).value = "help"
+        assert isinstance(app.screen, CommandPaletteModal)
+        app.screen.query_one("#palette-filter", Input).value = "/help"
         await pilot.pause()
         if selection == "click":
-            options = app.screen.query_one("#picker-list")
+            options = app.screen.query_one("#palette-list")
             offset = options.content_region.offset - options.region.offset
-            assert await pilot.click(options, offset=(offset.x + 3, offset.y))
+            # Row 0 is the disabled section header; row 1 is the matched selectable item.
+            assert await pilot.click(options, offset=(offset.x + 3, offset.y + 1))
         else:
             await pilot.press("enter")
         await pilot.pause()
@@ -2224,13 +2235,15 @@ async def test_exact_reasoning_command_opens_picker_and_switches_effort(tmp_path
 async def test_model_and_reasoning_shortcuts_preserve_composer_draft(tmp_path: Path) -> None:
     app = NoahCodeApp(_fake_host(tmp_path), TextualUI())
     async with app.run_test() as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         composer = app.query_one("#composer")
         composer.text = "Keep this draft"
 
         await pilot.press("ctrl+l")
         await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
-        assert "MODEL SETUP" in app.screen.query_one("#picker-title").render().plain
+        assert isinstance(app.screen, QuickModelPickerModal)
+        assert "SWITCH MODEL" in app.screen.query_one("#model-picker-title").render().plain
         model_picker = app.screen
         await pilot.press("ctrl+l")
         assert app.screen is model_picker

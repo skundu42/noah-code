@@ -394,6 +394,7 @@ class CommandPaletteModal(ModalScreen[PaletteItem | None]):
         self._title = title
         self._placeholder = placeholder
         self._items = list(items)
+        self._query = ""
         self._filtered: list[tuple[PaletteItem, tuple[int, ...]]] = [
             (item, ()) for item in self._items
         ]
@@ -514,15 +515,18 @@ class CommandPaletteModal(ModalScreen[PaletteItem | None]):
             )
             return
 
-        # Group filtered rows by canonical category order while preserving relevance within each group.
+        # Group filtered rows by category: canonical order when browsing, best-match-first when searching.
         grouped: dict[str, list[tuple[PaletteItem, tuple[int, ...]]]] = {}
         for item, indices in self._filtered:
             grouped.setdefault(item.category, []).append((item, indices))
 
-        ordered_categories = sorted(
-            grouped,
-            key=lambda cat: (_CATEGORY_ORDER.get(cat, len(PALETTE_CATEGORIES)), cat.lower()),
-        )
+        if self._query.strip():
+            ordered_categories = list(grouped.keys())
+        else:
+            ordered_categories = sorted(
+                grouped,
+                key=lambda cat: (_CATEGORY_ORDER.get(cat, len(PALETTE_CATEGORIES)), cat.lower()),
+            )
 
         options: list[Option] = []
         opt_idx = 0
@@ -598,22 +602,47 @@ class CommandPaletteModal(ModalScreen[PaletteItem | None]):
     @on(Input.Changed, "#palette-filter")
     def _on_filter_changed(self, event: Input.Changed) -> None:
         query = event.value.strip()
+        self._query = query
         if not query:
             self._filtered = [(item, ()) for item in self._items]
         else:
+            tokens = [tok for tok in query.split() if tok]
             scored: list[tuple[tuple[float, int], PaletteItem, tuple[int, ...]]] = []
             for idx, item in enumerate(self._items):
                 label_match = fuzzy_match(query, item.label)
                 keyword_text = " ".join(item.keywords)
                 haystack = f"{item.label} {item.category} {item.detail} {item.shortcut} {keyword_text}"
                 hay_match = fuzzy_match(query, haystack)
-                if label_match is None and hay_match is None:
+                token_score = float("-inf")
+                token_indices: list[int] = []
+                if len(tokens) > 1:
+                    all_ok = True
+                    total_score = 0.0
+                    for tok in tokens:
+                        lm = fuzzy_match(tok, item.label)
+                        hm = fuzzy_match(tok, haystack)
+                        if lm is None and hm is None:
+                            all_ok = False
+                            break
+                        if lm is not None:
+                            total_score += lm.score + 12.0
+                            token_indices.extend(lm.indices)
+                        elif hm is not None:
+                            total_score += hm.score
+                    if all_ok:
+                        token_score = total_score
+                if label_match is None and hay_match is None and token_score == float("-inf"):
                     continue
                 best_score = max(
                     label_match.score + 20.0 if label_match is not None else float("-inf"),
                     hay_match.score if hay_match is not None else float("-inf"),
+                    token_score,
                 )
-                indices = label_match.indices if label_match is not None else ()
+                indices = (
+                    label_match.indices
+                    if label_match is not None
+                    else tuple(sorted(set(token_indices)))
+                )
                 scored.append(((-best_score, idx), item, indices))
             scored.sort(key=lambda entry: entry[0])
             self._filtered = [(item, indices) for _, item, indices in scored]

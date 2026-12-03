@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -47,12 +48,28 @@ from noah_code.commands import (
     config_command_suggestions,
     parse_slash,
 )
-from noah_code.composer import _resolve, mention_suggestions, mention_text
+from noah_code.composer import (
+    WorkspaceSymbol,
+    _resolve,
+    get_cached_workspace_index,
+    mention_text,
+    ranked_mention_suggestions,
+    schedule_workspace_index_refresh,
+)
+from noah_code.composer import (
+    mention_suggestions as mention_suggestions,
+)
+from noah_code.config import (
+    effective_keybind_overrides,
+    save_user_favorite_models,
+    save_user_recent_models,
+    save_user_theme,
+)
 from noah_code.events import HostEvent, HostEventKind
 from noah_code.permission_modes import PERMISSION_MODES
 from noah_code.sessions import SessionEventRecord
 from noah_code.steer import SAFE_SLASH_WHILE_BUSY
-from noah_code.themes import THEMES, ThemePalette, get_theme
+from noah_code.themes import AUTO_THEME_NAME, THEMES, ThemePalette, available_themes, get_theme
 from noah_code.tools.question_tools import QuestionAnswer, QuestionPrompt
 from noah_code.ui import clipboard as _clipboard_module
 from noah_code.ui import modals as _modals_module
@@ -63,7 +80,13 @@ from noah_code.ui.clipboard import (
 from noah_code.ui.clipboard import (
     PNG_MAGIC as PNG_MAGIC,
 )
-from noah_code.ui.command_menu import CommandSuggestions, command_menu_renderable
+from noah_code.ui.command_menu import (
+    CommandSuggestions,
+    MenuItem,
+    command_menu_renderable,
+    menu_items_from_mentions,
+)
+from noah_code.ui.composer_stash import PasteChipManager, PromptStashStore
 from noah_code.ui.diff_screen import (
     DiffReviewScreen,
     _recorded_checks_text,
@@ -71,6 +94,7 @@ from noah_code.ui.diff_screen import (
 from noah_code.ui.diff_screen import (
     _diff_renderable as _diff_renderable,
 )
+from noah_code.ui.keybinds import LeaderKeyController
 from noah_code.ui.modals import (
     _HIDDEN_ACTIVITY,
     ActivityHistoryScreen,
@@ -133,7 +157,24 @@ from noah_code.ui.modals import (
 from noah_code.ui.modals import (
     _style_strip_span as _style_strip_span,
 )
+from noah_code.ui.model_picker import (
+    ModelPickerEntry,
+    QuickModelPickerModal,
+    build_quick_model_entries,
+    cycle_reasoning_effort,
+)
+from noah_code.ui.palette import (
+    CommandPaletteModal,
+    PaletteItem,
+    build_unified_palette_items,
+)
 from noah_code.ui.team_screen import TeamLauncherScreen
+from noah_code.ui.theme_picker import ThemePickerModal
+from noah_code.ui.timeline_screen import TimelineAction, TimelineScreen
+from noah_code.ui.transcript import (
+    highlight_search_matches as highlight_search_matches,
+)
+from noah_code.ui.transcript import render_reasoning_panel
 from noah_code.updates import UpdateStatus, maybe_check_for_update
 from noah_code.verification import CheckLedger
 from noah_code.workspace import parse_porcelain_z
@@ -687,7 +728,7 @@ def _location_for_offset(text: str, offset: int) -> tuple[int, int]:
 
 def _active_mention(text: str, cursor_location: tuple[int, int] | None = None) -> str | None:
     head = text[: _cursor_index(text, cursor_location)]
-    match = re.search(r'(?<![\w/])@(?:"[^"\r\n]*"?|[A-Za-z0-9_./-]*)$', head)
+    match = re.search(r'(?<![\w/])@(?:"[^"\r\n]*"?|[A-Za-z0-9_./:-]*)$', head)
     return match.group(0) if match else None
 
 
@@ -697,7 +738,7 @@ def _replace_active_mention(
     pos = _cursor_index(text, cursor_location)
     head = text[:pos]
     tail = text[pos:]
-    match = re.search(r'(?<![\w/])@(?:"[^"\r\n]*"?|[A-Za-z0-9_./-]*)$', head)
+    match = re.search(r'(?<![\w/])@(?:"[^"\r\n]*"?|[A-Za-z0-9_./:-]*)$', head)
     if match is None:
         prefix = f"{head.rstrip()} " if head.rstrip() else ""
         updated = f"{prefix}{insertion}{tail}"
@@ -989,7 +1030,24 @@ class ComposerTextArea(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         app = self.app
+        leader = getattr(app, "_leader_keys", None)
+        leader_handler = getattr(app, "_handle_leader_key", None)
+        if (
+            leader is not None
+            and callable(leader_handler)
+            and not isinstance(app.screen, ModalScreen)
+            and (leader.is_pending or (event.key == leader.leader_key and self.selection.is_empty))
+            and leader_handler(event)
+        ):
+            return
         suggestions_open = bool(getattr(app, "suggestions_open", False))
+        if not suggestions_open and event.key == "ctrl+k" and not self.text:
+            palette_fn = getattr(app, "action_palette", None)
+            if callable(palette_fn):
+                event.stop()
+                event.prevent_default()
+                palette_fn()
+                return
         if suggestions_open and event.key in {"up", "down"}:
             event.stop()
             event.prevent_default()
@@ -1051,7 +1109,8 @@ class ComposerTextArea(TextArea):
         await super()._on_key(event)
 
     async def _on_paste(self, event: events.Paste) -> None:
-        pasted = (event.text or "").strip()
+        raw_text = event.text or ""
+        pasted = raw_text.strip()
         if pasted and "\n" not in pasted:
             raw = pasted[1:-1] if pasted[0] in {"'", '"'} and pasted[-1] == pasted[0] else pasted
             path = Path(raw).expanduser()
@@ -1068,6 +1127,23 @@ class ComposerTextArea(TextArea):
                     mention = mention_text(rel)
                     self.replace(f"{mention} ", *self.selection, maintain_selection_offset=False)
                     return
+        paste_chips = getattr(self.app, "_paste_chips", None)
+        if isinstance(paste_chips, PasteChipManager) and paste_chips.should_collapse(raw_text):
+            collapsed, chip = paste_chips.collapse_paste(raw_text)
+            if chip is not None:
+                event.stop()
+                event.prevent_default()
+                self.replace(collapsed, *self.selection, maintain_selection_offset=False)
+                update_ctx = getattr(self.app, "_update_input_context", None)
+                if callable(update_ctx):
+                    update_ctx()
+                show_notice = getattr(self.app, "_show_notice", None)
+                if callable(show_notice):
+                    show_notice(
+                        f"Collapsed paste into {chip.token} (expands on submit)",
+                        temporary=True,
+                    )
+                return
         await super()._on_paste(event)
 
 
@@ -1153,6 +1229,7 @@ class NoahCodeApp(App[None]):
         Binding("super+c,ctrl+shift+c", "copy_selection", "Copy", show=True, priority=True),
         Binding("ctrl+v,super+v", "paste_clipboard", "Paste", show=False, priority=True),
         Binding("ctrl+p", "palette", "Commands", show=True),
+        Binding("ctrl+k", "palette", "Commands", show=False),
         Binding("ctrl+g", "skills", "Skills", show=True),
         Binding("ctrl+l", "model_setup", "Model", show=True),
         Binding("ctrl+o", "sessions", "Sessions", show=True),
@@ -1161,6 +1238,7 @@ class NoahCodeApp(App[None]):
         Binding("ctrl+t", "toggle_activity_output", "Tool output", show=False),
         Binding("alt+up", "recall_queued_prompt", "Recall queued", show=False),
         Binding("alt+e", "reasoning_setup", "Reasoning", show=False),
+        Binding("alt+v", "cycle_reasoning", "Cycle reasoning", show=False),
         Binding("ctrl+b", "toggle_mode", "Build/Plan", show=True),
         Binding("ctrl+e", "edit_prompt_external", "Editor", show=False),
         Binding("ctrl+f", "find_in_transcript", "Find", show=False, priority=True),
@@ -1231,15 +1309,24 @@ class NoahCodeApp(App[None]):
         self._activity_title_signature: tuple[str, ...] | None = None
         self._stream_timer: Timer | None = None
         self._notice_timer: Timer | None = None
+        self._leader_timeout_timer: Timer | None = None
         self._resize_timer: Timer | None = None
         self._last_notice_title = "Notice"
         self._last_notice_detail = ""
+        self._notice_queue: deque[tuple[str, str, bool, str | None]] = deque(maxlen=8)
+        self._active_notice: tuple[str, str, bool, str | None] | None = None
+        self._leader_keys = LeaderKeyController(
+            user_overrides=effective_keybind_overrides(host.config),
+        )
+        self._paste_chips = PasteChipManager()
+        self._prompt_stash = PromptStashStore(Path(host.workspace.root))
         self._native_clipboard_task: asyncio.Task[None] | None = None
         self._pending_native_clipboard: str | None = None
         self._available_update: UpdateStatus | None = None
         self._stream_fragments: list[tuple[str, str]] = []
         self._model_preview = ""
         self._model_reasoning_preview = ""
+        self._model_tool_progress = ""
         self._model_thinking_chars = 0
         self._model_call_id = ""
         self._model_preview_timer: Timer | None = None
@@ -1268,11 +1355,15 @@ class NoahCodeApp(App[None]):
         self._activity_expanded = False
         self._checkpoint_pending = False
         self._follow_batch: bool | None = None
-        self._suggestion_matches: list[CommandSuggestion] = []
+        self._suggestion_matches: list[CommandSuggestion | MenuItem] = []
         self._suggestion_index = 0
+        self._active_suggestion_query = ""
         self._skip_suggestion_text: str | None = None
         self._base_commands = _build_base_commands(host._custom_commands)
         self._recent_commands: deque[str] = deque(maxlen=8)
+        self._recent_touched_files: deque[str] = deque(maxlen=24)
+        self._cached_workspace_symbols: list[WorkspaceSymbol] = []
+        self._workspace_symbols_refreshed_at = 0.0
         self._config_commands: list[CommandSuggestion] | None = None
         self._composer_rows = 4
         self._composer_expanded = False
@@ -1283,6 +1374,7 @@ class NoahCodeApp(App[None]):
         self._history_applied_text: str | None = None
         self._find_matches: list[int] = []
         self._find_index = -1
+        self._find_query = ""
         self._input_context_signature: object = None
         self._app_mounted = False
         host.on_session_changed = lambda _meta: self.call_later(self._session_changed)
@@ -1364,8 +1456,11 @@ class NoahCodeApp(App[None]):
         composer = self.query_one("#composer", ComposerTextArea)
         for theme in TEXT_AREA_THEMES:
             composer.register_theme(theme)
-        composer.theme = self._theme_name
+        initial_palette = self.theme_palette
+        composer.register_theme(_text_area_theme(initial_palette))
+        composer.theme = initial_palette.name
         composer.focus()
+        self._schedule_workspace_index_refresh()
         self._loader_timer = self.set_interval(
             BUSY_REFRESH_SECONDS,
             self._advance_working_loader,
@@ -1407,6 +1502,7 @@ class NoahCodeApp(App[None]):
             self._stream_timer,
             self._model_preview_timer,
             self._notice_timer,
+            self._leader_timeout_timer,
             self._resize_timer,
         ):
             if timer is not None:
@@ -1414,28 +1510,138 @@ class NoahCodeApp(App[None]):
         self._loader_timer = None
         self._status_timer = None
         self._model_preview_timer = None
+        self._leader_timeout_timer = None
         self._resize_timer = None
 
-    def apply_theme(self, name: str) -> None:
-        """Apply a Noah palette immediately without restarting the session."""
+    def _schedule_workspace_index_refresh(self, *, force: bool = False) -> None:
+        root = Path(self.host.workspace.root)
 
-        selected = get_theme(name).name
-        self._theme_name = selected
-        self.host.config.ui.theme = selected
+        def _on_ready(_snap: Any) -> None:
+            self.call_later(self._refresh_open_mention_suggestions)
+
+        schedule_workspace_index_refresh(
+            root,
+            force=force,
+            on_ready=_on_ready,
+        )
+
+    def _refresh_open_mention_suggestions(self) -> None:
+        if not self._app_mounted:
+            return
+        with contextlib.suppress(Exception):
+            composer = self.query_one("#composer", ComposerTextArea)
+            cursor = self._effective_composer_cursor(composer)
+            if _active_mention(composer.text, cursor) is not None:
+                self._update_command_suggestions(composer.text, cursor)
+
+    def _clear_leader_timeout(self) -> None:
+        if self._leader_timeout_timer is not None:
+            self._leader_timeout_timer.stop()
+            self._leader_timeout_timer = None
+
+    def _on_leader_timeout(self) -> None:
+        self._leader_timeout_timer = None
+        if self._leader_keys.check_timeout() or self._leader_keys.cancel():
+            self.update_chrome(force=True)
+
+    def _handle_leader_key(self, event: events.Key) -> bool:
+        if isinstance(self.screen, ModalScreen):
+            return False
+        result = self._leader_keys.handle_key(event.key, event.character)
+        if not result.consumed:
+            return False
+        event.stop()
+        event.prevent_default()
+        self._clear_leader_timeout()
+        if result.status == "armed":
+            if self._leader_keys.timeout_seconds > 0:
+                self._leader_timeout_timer = self.set_timer(
+                    self._leader_keys.timeout_seconds,
+                    self._on_leader_timeout,
+                )
+            self._update_context_hint(
+                self._leader_keys.pending_hint(max_width=max(20, self.size.width - 8))
+            )
+            return True
+        if result.status == "cancelled":
+            self.update_chrome(force=True)
+            return True
+        if result.status == "unknown":
+            self.update_chrome(force=True)
+            self._show_notice(result.hint or "Unknown leader chord", temporary=True)
+            return True
+        if result.status == "dispatched" and result.action:
+            self.update_chrome(force=True)
+            self._dispatch_leader_action(result.action)
+            return True
+        return True
+
+    def on_key(self, event: events.Key) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        focused = self.focused
+        if (
+            isinstance(focused, TextArea)
+            and not focused.selection.is_empty
+            and not self._leader_keys.is_pending
+            and event.key == self._leader_keys.leader_key
+        ):
+            return
+        self._handle_leader_key(event)
+
+    def _dispatch_leader_action(self, action: str) -> None:
+        dispatch_map: dict[str, str] = {
+            "models": "action_model_setup",
+            "themes": "action_theme_setup",
+            "diff": "action_review_changes",
+            "sessions": "action_sessions",
+            "timeline": "action_message_timeline",
+            "fork": "action_fork_session",
+            "undo": "action_confirm_undo",
+            "export": "action_export_session",
+            "palette": "action_palette",
+            "new_session": "action_new_session",
+            "cycle_reasoning": "action_cycle_reasoning",
+            "toggle_sidebar": "action_toggle_context_rail",
+            "work_ledger": "action_work_ledger",
+            "activity": "action_activity_history",
+            "queue": "action_queue_manager",
+            "help": "action_show_help",
+        }
+        method_name = dispatch_map.get(action, f"action_{action}")
+        method = getattr(self, method_name, None)
+        if callable(method):
+            method()
+        else:
+            self._show_notice(f"Unbound leader action: {action}", temporary=True)
+
+    def apply_theme(self, name: str) -> None:
+        """Apply a Noah palette (built-in, ``auto``, or custom JSON) immediately."""
+
+        normalized = name.strip().lower() or "atom-one-dark"
+        palette = get_theme(normalized)
+        logical_name = AUTO_THEME_NAME if normalized == AUTO_THEME_NAME else palette.name
+        self._theme_name = logical_name
+        self.host.config.ui.theme = logical_name
         composer = self.query_one("#composer", ComposerTextArea)
-        composer.theme = selected
+        composer.register_theme(_text_area_theme(palette))
+        composer.theme = palette.name
         self.refresh_css(animate=False)
         self.query_one("#welcome", Static).update(
-            _welcome_renderable(self.theme_palette),
+            _welcome_renderable(palette),
             layout=False,
         )
         self._rerender_transcript()
-        if self._model_preview:
+        if (
+            self._model_preview
+            or (self._model_reasoning_preview and self.host.config.ui.show_reasoning)
+            or self._model_tool_progress
+        ):
             self._render_model_stream_preview()
         subagent_strip = self.query_one_optional("#subagent-strip", Static)
         if subagent_strip is not None:
-            subagent_strip.styles.background = self.theme_palette.surface
-            subagent_strip.styles.border_left = ("tall", self.theme_palette.accent)
+            subagent_strip.styles.background = palette.surface
+            subagent_strip.styles.border_left = ("tall", palette.accent)
         self._update_subagent_strip()
         self._working_loader_signature = None
         self._working_status_signature = None
@@ -1465,7 +1671,7 @@ class NoahCodeApp(App[None]):
         )
         self.update_chrome(force=True)
 
-    def _show_notice(
+    def _render_notice_banner(
         self,
         message: str,
         *,
@@ -1474,17 +1680,21 @@ class NoahCodeApp(App[None]):
         detail: str | None = None,
     ) -> None:
         banner = self.query_one("#notice-banner", Static)
+        self._active_notice = (message, kind, temporary, detail)
         self._last_notice_title = "Error details" if kind == "error" else "Notice details"
         self._last_notice_detail = detail or message
         compact = " ".join(message.split())
+        queued_count = len(self._notice_queue)
+        queue_tag = f"  (+{queued_count})" if queued_count > 0 else ""
         available = max(min(self.size.width - 18, 140), 40)
         expandable = (
             kind == "error"
             or "\n" in message
             or len(compact) > available
             or (detail is not None and detail != message)
+            or queued_count > 0
         )
-        suffix = "  · F6 details" if expandable else ""
+        suffix = f"{queue_tag}  · F6 details" if expandable else queue_tag
         if len(compact) + len(suffix) > available:
             tail = compact.rsplit(" · ", 1)[-1] if " · " in compact else ""
             if "open /model" in tail:
@@ -1502,10 +1712,49 @@ class NoahCodeApp(App[None]):
             self._notice_timer.stop()
             self._notice_timer = None
         if temporary:
-            self._notice_timer = self.set_timer(UPDATE_BANNER_SECONDS, self._hide_notice)
+            self._notice_timer = self.set_timer(UPDATE_BANNER_SECONDS, self._advance_notice)
+
+    def _show_notice(
+        self,
+        message: str,
+        *,
+        kind: str = "info",
+        temporary: bool = False,
+        detail: str | None = None,
+    ) -> None:
+        if (
+            self._active_notice is not None
+            and self._active_notice[0] != message
+            and self.query_one("#notice-banner", Static).styles.display == "block"
+            and self._active_notice not in self._notice_queue
+        ):
+            self._notice_queue.append(self._active_notice)
+        self._render_notice_banner(
+            message,
+            kind=kind,
+            temporary=temporary,
+            detail=detail,
+        )
+
+    def _advance_notice(self) -> None:
+        self._notice_timer = None
+        if self._notice_queue:
+            next_msg, next_kind, next_temp, next_detail = self._notice_queue.popleft()
+            self._render_notice_banner(
+                next_msg,
+                kind=next_kind,
+                temporary=next_temp,
+                detail=next_detail,
+            )
+            return
+        self._hide_notice()
 
     def _hide_notice(self) -> None:
-        self._notice_timer = None
+        if self._notice_timer is not None:
+            self._notice_timer.stop()
+            self._notice_timer = None
+        self._active_notice = None
+        self._notice_queue.clear()
         with contextlib.suppress(Exception):
             self.query_one("#notice-banner", Static).styles.display = "none"
 
@@ -2153,10 +2402,13 @@ class NoahCodeApp(App[None]):
         self._update_working_banner()
 
     def _update_context_hint(self, hint: str) -> None:
-        """Render contextual keys with pi-style session telemetry when it fits."""
+        """Render contextual keys with pi-style session telemetry, compacting left hints on narrow terminals."""
 
         palette = self.theme_palette
+        if self._leader_keys.is_pending:
+            hint = self._leader_keys.pending_hint(max_width=max(20, self.size.width - 8))
         ctx_span: Text | None = None
+        ctx_compact: Text | None = None
         full_usage = ""
         short_usage = ""
         cost_only = ""
@@ -2177,6 +2429,10 @@ class NoahCodeApp(App[None]):
                     f"ctx {last_in / 1000:.1f}k/{ctx_win // 1000}k ({pct:.0%})",
                     style=Style(color=ctx_color, meta={"@click": "app.context_visibility"}),
                 )
+                ctx_compact = Text(
+                    f"ctx {pct:.0%}",
+                    style=Style(color=ctx_color, meta={"@click": "app.context_visibility"}),
+                )
             prompt_tokens = int(usage.prompt_tokens)
             completion_tokens = int(usage.completion_tokens)
             cost = float(usage.cost_usd)
@@ -2189,28 +2445,77 @@ class NoahCodeApp(App[None]):
                 cost_only = f"${cost:.4f}"
 
         available = max(self.size.width - 6, 0)
+        is_narrow = self.size.width < 90
         candidates: list[Text] = []
         if ctx_span is not None and full_usage:
-            for extra in (full_usage, short_usage, cost_only, ""):
+            for extra in (full_usage, short_usage, cost_only):
                 cand = ctx_span.copy()
-                if extra:
-                    cand.append(f"  {extra}", style=palette.muted)
+                cand.append(f"  {extra}", style=palette.muted)
                 candidates.append(cand)
+            if ctx_compact is not None:
+                compact_both = ctx_compact.copy()
+                compact_both.append(f" {cost_only}", style=palette.muted)
+                candidates.append(compact_both)
+            candidates.append(ctx_span.copy())
+            if ctx_compact is not None:
+                candidates.append(ctx_compact.copy())
         elif ctx_span is not None:
             candidates.append(ctx_span)
+            if ctx_compact is not None:
+                candidates.append(ctx_compact)
         elif full_usage:
             candidates.append(Text(full_usage, style=palette.muted))
             if short_usage != full_usage:
                 candidates.append(Text(short_usage, style=palette.muted))
+            if cost_only and cost_only != short_usage:
+                candidates.append(Text(cost_only, style=palette.muted))
 
+        # On narrow terminals (< 90 cols), progressively compact the left hint first so ctx % and $cost stay visible.
+        hint_segments = [part for part in hint.split(" · ") if part]
+        hint_variants: list[str] = [hint]
+        if len(hint_segments) > 1 and not self._leader_keys.is_pending:
+            for keep in range(len(hint_segments) - 1, 0, -1):
+                hint_variants.append(" · ".join(hint_segments[:keep]))
+            hint_variants.append("")
+
+        chosen_hint = hint
         telemetry_renderable: Text | None = None
         gap = 0
-        for cand in candidates:
-            cand_gap = available - len(hint) - cand.cell_len
-            if cand_gap >= 3:
+        min_gap = 2 if is_narrow else 3
+        # Candidates that retain BOTH ctx % and $cost (when both exist) outrank dropping $cost on narrow terminals.
+        primary_cands = (
+            [c for c in candidates if "$" in c.plain]
+            if (is_narrow and ctx_span is not None and cost_only)
+            else candidates
+        )
+        for cand in primary_cands:
+            if available - len(hint) - cand.cell_len >= min_gap:
                 telemetry_renderable = cand
-                gap = cand_gap
+                gap = available - len(hint) - cand.cell_len
+                chosen_hint = hint
                 break
+        if telemetry_renderable is None and is_narrow and primary_cands:
+            for h_variant in hint_variants[1:]:
+                for cand in primary_cands:
+                    cand_gap = available - len(h_variant) - cand.cell_len
+                    if cand_gap >= min_gap:
+                        chosen_hint = h_variant
+                        telemetry_renderable = cand
+                        gap = cand_gap
+                        break
+                if telemetry_renderable is not None:
+                    break
+        if telemetry_renderable is None and candidates:
+            for h_variant in hint_variants if is_narrow else (hint,):
+                for cand in candidates:
+                    cand_gap = available - len(h_variant) - cand.cell_len
+                    if cand_gap >= min_gap:
+                        chosen_hint = h_variant
+                        telemetry_renderable = cand
+                        gap = cand_gap
+                        break
+                if telemetry_renderable is not None:
+                    break
 
         actions = {
             "Enter send": "submit", "Enter queue": "submit",
@@ -2224,17 +2529,19 @@ class NoahCodeApp(App[None]):
             "F9 team": "team_setup",
         }
         content = Text(style=palette.muted)
-        for label in hint.split(" · "):
+        if chosen_hint:
+            for label in chosen_hint.split(" · "):
+                if content:
+                    content.append(" · ")
+                action = actions.get(label)
+                content.append(
+                    label,
+                    style=Style(color=palette.text, meta={"@click": f"app.{action}"})
+                    if action else (Style(color=palette.accent, bold=True) if self._leader_keys.is_pending else palette.muted),
+                )
+        if telemetry_renderable is not None and gap >= 2:
             if content:
-                content.append(" · ")
-            action = actions.get(label)
-            content.append(
-                label,
-                style=Style(color=palette.text, meta={"@click": f"app.{action}"})
-                if action else palette.muted,
-            )
-        if telemetry_renderable is not None and gap >= 3:
-            content.append(" " * gap)
+                content.append(" " * gap)
             content.append_text(telemetry_renderable)
         with contextlib.suppress(Exception):
             self.query_one("#context-hint", Static).update(content, layout=False)
@@ -2251,10 +2558,12 @@ class NoahCodeApp(App[None]):
         queue_items_getter = getattr(queue, "items", None)
         queued = list(queue_items_getter()) if callable(queue_items_getter) else []
         paused = getattr(self.host, "queue_paused", False) is True
+        active_chips = self._paste_chips.list_chips()
         signature = (
             tuple(str(path) for path in pending),
             paused,
             tuple(str(item.text) for item in queued),
+            tuple((chip.chip_id, chip.line_count) for chip in active_chips),
             self._theme_name,
         )
         if signature == self._input_context_signature:
@@ -2276,8 +2585,18 @@ class NoahCodeApp(App[None]):
                 )
             if len(pending) > 4:
                 content.append(f" +{len(pending) - 4}", style=palette.muted)
+        if active_chips:
+            if content:
+                content.append("   ", style=palette.muted)
+            total_lines = sum(chip.line_count for chip in active_chips)
+            unit = "chip" if len(active_chips) == 1 else "chips"
+            content.append("PASTED  ", style=palette.muted)
+            content.append(
+                f"{len(active_chips)} {unit} · {total_lines} lines",
+                style=Style(color=palette.accent),
+            )
         if queued:
-            if pending:
+            if content:
                 content.append("   ", style=palette.muted)
             preview = " ".join(str(queued[0].text).split())[:44]
             state = "PAUSED" if paused else "QUEUED"
@@ -2285,8 +2604,8 @@ class NoahCodeApp(App[None]):
                 f"{state}  {len(queued)} · {preview}",
                 style=palette.warning if paused else palette.muted,
             )
-        has_items = bool(pending or queued)
-        if has_items:
+        has_items = bool(pending or queued or active_chips)
+        if pending or queued:
             content.append("   ", style=palette.muted)
             content.append(
                 "F5 manage",
@@ -2546,8 +2865,12 @@ class NoahCodeApp(App[None]):
         self._reveal_transcript()
         if (
             entry.role == "ACTIVITY"
+            and not entry.edit_diff
+            and not entry.edit_diffs
             and self._transcript_entries
             and self._transcript_entries[-1].role == "ACTIVITY"
+            and not self._transcript_entries[-1].edit_diff
+            and not self._transcript_entries[-1].edit_diffs
         ):
             merged = _coalesce_activity_text(self._transcript_entries[-1].text, entry.text)
             if merged:
@@ -2557,6 +2880,7 @@ class NoahCodeApp(App[None]):
                     merged,
                     previous.markdown,
                     previous.event_id,
+                    activity_id=entry.activity_id or previous.activity_id,
                 )
                 self._replace_last_transcript_entry(updated, at_end=at_end)
                 if not at_end:
@@ -2738,28 +3062,57 @@ class NoahCodeApp(App[None]):
         self._model_preview_dirty = False
         self._model_preview = ""
         self._model_reasoning_preview = ""
+        self._model_tool_progress = ""
         self._model_thinking_chars = 0
         with contextlib.suppress(Exception):
             preview = self.query_one("#model-stream-preview", Static)
             preview.update("", layout=False)
             preview.display = False
 
+    def _has_stream_preview_content(self) -> bool:
+        return bool(
+            self._model_preview
+            or (self._model_reasoning_preview and self.host.config.ui.show_reasoning)
+            or self._model_tool_progress
+        )
+
     def _render_model_stream_preview(self) -> None:
         preview = self.query_one("#model-stream-preview", Static)
-        if not self._model_preview:
+        if not self._has_stream_preview_content():
             preview.update("", layout=False)
             preview.display = False
             return
         palette = self.theme_palette
-        header = Text("▌ Noah · streaming…", style=f"bold {palette.success}")
-        md_source = _close_unbalanced_markdown_fence(self._model_preview, max_tail_chars=3200)
-        body = Markdown(
-            _normalize_markdown(md_source),
-            code_theme=getattr(palette, "code_theme", "monokai"),
-            hyperlinks=True,
-            style=palette.text,
-        )
-        preview.update(Group(header, Padding(body, (0, 0, 0, 2))))
+        parts: list[Any] = []
+        if self._model_reasoning_preview and self.host.config.ui.show_reasoning:
+            parts.append(
+                Padding(
+                    render_reasoning_panel(
+                        self._model_reasoning_preview,
+                        collapsed=False,
+                        palette=palette,
+                    ),
+                    (0, 0, 0, 2),
+                )
+            )
+        if self._model_preview:
+            header = Text("▌ Noah · streaming…", style=f"bold {palette.success}")
+            md_source = _close_unbalanced_markdown_fence(self._model_preview, max_tail_chars=3200)
+            body = Markdown(
+                _normalize_markdown(md_source),
+                code_theme=getattr(palette, "code_theme", "monokai"),
+                hyperlinks=True,
+                style=palette.text,
+            )
+            parts.extend([header, Padding(body, (0, 0, 0, 2))])
+        if self._model_tool_progress:
+            parts.append(
+                Padding(
+                    Text(f"◆ {self._model_tool_progress}", style=Style(color=palette.muted, italic=True)),
+                    (0, 0, 0, 2),
+                )
+            )
+        preview.update(Group(*parts))
         preview.display = True
         with contextlib.suppress(Exception):
             preview.scroll_end(animate=False)
@@ -2773,7 +3126,7 @@ class NoahCodeApp(App[None]):
 
     def _flush_model_stream_preview(self) -> None:
         self._model_preview_timer = None
-        if not self._model_preview:
+        if not self._has_stream_preview_content():
             self._model_preview_dirty = False
             with contextlib.suppress(Exception):
                 self.query_one("#model-stream-preview", Static).display = False
@@ -2786,6 +3139,19 @@ class NoahCodeApp(App[None]):
                 self._flush_model_stream_preview,
             )
 
+    def _schedule_model_stream_preview(self) -> None:
+        if not self._has_stream_preview_content():
+            self._clear_model_stream_preview()
+        elif self._model_preview_timer is None:
+            self._model_preview_dirty = False
+            self._render_model_stream_preview()
+            self._model_preview_timer = self.set_timer(
+                MODEL_STREAM_FLUSH_SECONDS,
+                self._flush_model_stream_preview,
+            )
+        else:
+            self._model_preview_dirty = True
+
     def _process_host_event(self, event: HostEvent) -> None:
         text = event.text.rstrip()
         if event.kind == HostEventKind.MODEL_STREAM:
@@ -2796,27 +3162,23 @@ class NoahCodeApp(App[None]):
             elif event.meta.get("call_id") == self._model_call_id:
                 if phase in {"finish", "error", "cancel"}:
                     self._clear_model_stream_preview()
-                else:
-                    if phase == "reasoning":
-                        self._model_thinking_chars += len(event.text)
-                        self._model_reasoning_preview = (
-                            self._model_reasoning_preview + event.text
-                        )[-4_000:]
-                    if phase == "text" or (
-                        phase == "reasoning" and self.host.config.ui.show_reasoning
-                    ):
-                        self._model_preview = (self._model_preview + event.text)[-12_000:]
-                        if not self._model_preview:
-                            self._clear_model_stream_preview()
-                        elif self._model_preview_timer is None:
-                            self._model_preview_dirty = False
-                            self._render_model_stream_preview()
-                            self._model_preview_timer = self.set_timer(
-                                MODEL_STREAM_FLUSH_SECONDS,
-                                self._flush_model_stream_preview,
-                            )
-                        else:
-                            self._model_preview_dirty = True
+                elif phase == "reasoning":
+                    self._model_thinking_chars += len(event.text)
+                    self._model_reasoning_preview = (
+                        self._model_reasoning_preview + event.text
+                    )[-4_000:]
+                    if self.host.config.ui.show_reasoning:
+                        self._schedule_model_stream_preview()
+                elif phase == "tool_progress":
+                    progress_msg = event.text.strip()
+                    if progress_msg:
+                        self._model_tool_progress = progress_msg
+                        self._set_agent_state(AgentDisplayState.RUNNING, progress_msg)
+                        self._schedule_model_stream_preview()
+                elif phase == "text":
+                    self._model_tool_progress = ""
+                    self._model_preview = (self._model_preview + event.text)[-12_000:]
+                    self._schedule_model_stream_preview()
         elif event.kind == HostEventKind.MESSAGE:
             self._clear_model_stream_preview()
             self._session_has_prompt = True
@@ -2844,7 +3206,7 @@ class NoahCodeApp(App[None]):
             self._set_agent_state(AgentDisplayState.THINKING)
             self._attach_thought(text)
             if self.host.config.ui.show_reasoning:
-                self._append_entry(TranscriptEntry("STATUS", f"Thinking: {text}"))
+                self._append_entry(TranscriptEntry("REASONING", text))
         elif event.kind == HostEventKind.TOOL_START:
             self._finish_thinking_timeline()
             self._start_activity(event)
@@ -3138,14 +3500,57 @@ class NoahCodeApp(App[None]):
             record.label,
             failed=record.state == "error",
         )
+        raw_edit_diff = event.meta.get("edit_diff")
+        edit_diff = raw_edit_diff if isinstance(raw_edit_diff, str) else ""
+        diff_path = str(event.meta.get("diff_path") or "")
+        added_lines = int(event.meta.get("added_lines", 0) or 0)
+        removed_lines = int(event.meta.get("removed_lines", 0) or 0)
+        raw_multi = event.meta.get("edit_diffs")
+        edit_diffs_list: list[tuple[str, str, int, int]] = []
+        if isinstance(raw_multi, list):
+            for item in raw_multi:
+                if not isinstance(item, dict):
+                    continue
+                item_diff = str(item.get("edit_diff") or "")
+                if item_diff.strip():
+                    edit_diffs_list.append(
+                        (
+                            str(item.get("diff_path") or diff_path or "file"),
+                            item_diff,
+                            int(item.get("added_lines", 0) or 0),
+                            int(item.get("removed_lines", 0) or 0),
+                        )
+                    )
+        has_inline_diff = bool(edit_diff.strip() or edit_diffs_list)
+        if has_inline_diff:
+            touched = [p for p, _, _, _ in edit_diffs_list if p] or ([diff_path] if diff_path else [])
+            for path_str in touched:
+                norm_p = path_str.replace("\\", "/").removeprefix("./")
+                if norm_p:
+                    with contextlib.suppress(ValueError):
+                        self._recent_touched_files.remove(norm_p)
+                    self._recent_touched_files.appendleft(norm_p)
+            self._schedule_workspace_index_refresh(force=True)
         duplicate = bool(
             completion
+            and not has_inline_diff
             and self._transcript_entries
             and self._transcript_entries[-1].role == "ACTIVITY"
             and self._transcript_entries[-1].text == completion
         )
         if completion and not duplicate:
-            self._append_entry(TranscriptEntry("ACTIVITY", completion))
+            self._append_entry(
+                TranscriptEntry(
+                    "ACTIVITY",
+                    completion,
+                    activity_id=activity_id,
+                    diff_path=diff_path,
+                    edit_diff=edit_diff,
+                    added_lines=added_lines,
+                    removed_lines=removed_lines,
+                    edit_diffs=tuple(edit_diffs_list),
+                )
+            )
         self.query_one("#live-activity", Vertical).styles.display = "none"
         self._activity_unread_lines = 0
         if self.ui.busy:
@@ -3213,21 +3618,94 @@ class NoahCodeApp(App[None]):
             return None
         return composer.cursor_location
 
+    def _mention_agent_candidates(self) -> list[tuple[str, str]]:
+        """Return cached built-in + workspace agent candidates without blocking the UI thread."""
+
+        cached = getattr(self, "_cached_mention_agents", None)
+        if isinstance(cached, list) and cached:
+            return cached
+        from noah_code.agents import builtin_agents
+
+        defaults = [(spec.name, spec.description) for spec in builtin_agents()]
+        self._cached_mention_agents = defaults
+        self._refresh_mention_agents_async()
+        return defaults
+
+    @work(exclusive=True, group="mention-agents")
+    async def _refresh_mention_agents_async(self) -> None:
+        from noah_code.agents import discover_agents
+
+        try:
+            specs = await asyncio.to_thread(discover_agents, Path(self.host.workspace.root))
+        except Exception:  # noqa: BLE001
+            return
+        self._cached_mention_agents = [(spec.name, spec.description) for spec in specs]
+        self._refresh_open_mention_suggestions()
+
+    @work(exclusive=True, group="workspace-symbols")
+    async def _refresh_workspace_symbols_async(self) -> None:
+        from noah_code.tools.lsp_tools import RepositoryMap
+
+        try:
+            root = Path(self.host.workspace.root)
+            repo_map = RepositoryMap(root)
+            raw_syms = await asyncio.to_thread(repo_map.build, "", limit=250)
+        except Exception:  # noqa: BLE001
+            return
+        self._cached_workspace_symbols = [
+            WorkspaceSymbol(
+                name=str(sym.name),
+                kind=str(sym.kind),
+                path=str(sym.path),
+                line=int(sym.line) if getattr(sym, "line", None) is not None else None,
+            )
+            for sym in raw_syms
+        ]
+        self._workspace_symbols_refreshed_at = time.monotonic()
+        self._refresh_open_mention_suggestions()
+
+    def _workspace_symbol_candidates(self, query: str) -> list[WorkspaceSymbol]:
+        _ = query
+        now = time.monotonic()
+        if (
+            not self._cached_workspace_symbols
+            or (now - self._workspace_symbols_refreshed_at) >= 15.0
+        ):
+            self._refresh_workspace_symbols_async()
+        return list(self._cached_workspace_symbols)
+
+    def _git_modified_files(self) -> tuple[str, ...]:
+        snap = self._repository_snapshot
+        if snap is not None and snap.paths:
+            return snap.paths
+        return ()
+
     def _matching_command_suggestions(
         self,
         text: str,
         cursor_location: tuple[int, int] | None = None,
-    ) -> list[CommandSuggestion]:
+    ) -> Sequence[CommandSuggestion | MenuItem]:
         query = text.strip()
         mention = _active_mention(text, cursor_location)
         if mention is not None:
-            matches = mention_suggestions(Path(self.host.workspace.root), mention)
-            return [
-                CommandSuggestion(mention_text(path), "Attach workspace file", "Project")
-                for path in matches
-            ]
+            self._active_suggestion_query = mention
+            root = Path(self.host.workspace.root)
+            if get_cached_workspace_index(root) is None:
+                self._schedule_workspace_index_refresh()
+            ranked = ranked_mention_suggestions(
+                root,
+                mention,
+                limit=8,
+                agents=self._mention_agent_candidates(),
+                symbol_provider=self._workspace_symbol_candidates,
+                recent_files=list(self._recent_touched_files),
+                git_modified=self._git_modified_files(),
+                non_blocking=True,
+            )
+            return list(menu_items_from_mentions(ranked))
         skill = _active_skill(text, cursor_location)
         if skill is not None:
+            self._active_suggestion_query = skill
             raw_skill_query = skill[1:].lower()
             try:
                 infos = list(self.host.list_skill_infos())
@@ -3256,9 +3734,12 @@ class NoahCodeApp(App[None]):
                 for info in [*prefix_matches, *substring_matches]
             ]
         if "\n" in text:
+            self._active_suggestion_query = ""
             return []
         if not query.startswith("/"):
+            self._active_suggestion_query = ""
             return []
+        self._active_suggestion_query = query
         raw_lowered = text.lstrip().lower()
         if raw_lowered.startswith("/mode "):
             mode_query = raw_lowered.removeprefix("/mode ").strip()
@@ -3308,18 +3789,59 @@ class NoahCodeApp(App[None]):
             if not memory_query:
                 return memory_options
             return [item for item in memory_options if memory_query in item.invocation]
+        if raw_lowered.startswith("/stash "):
+            stash_query = raw_lowered.removeprefix("/stash ").strip()
+            stash_options = [
+                CommandSuggestion("/stash list", "List saved prompt drafts", "Project"),
+                CommandSuggestion("/stash push ", "Push a draft onto the stash", "Project"),
+                CommandSuggestion("/stash pop", "Pop the latest stashed draft into composer", "Project"),
+                CommandSuggestion("/stash apply", "Apply a stashed draft without popping", "Project"),
+                CommandSuggestion("/stash drop", "Drop the latest stashed draft", "Project"),
+            ]
+            if not stash_query:
+                return stash_options
+            return [item for item in stash_options if stash_query in item.invocation]
+        if raw_lowered.startswith("/export "):
+            export_query = raw_lowered.removeprefix("/export ").strip()
+            export_options = [
+                CommandSuggestion("/export md", "Export current session as Markdown", "Session"),
+                CommandSuggestion("/export json", "Export current session as JSON", "Session"),
+            ]
+            if not export_query:
+                return export_options
+            return [item for item in export_options if export_query in item.invocation]
+        if raw_lowered.startswith("/reasoning "):
+            reason_query = raw_lowered.removeprefix("/reasoning ").strip()
+            reason_options = [
+                CommandSuggestion("/reasoning cycle", "Cycle to the next reasoning effort", "Model"),
+                CommandSuggestion("/reasoning default", "Let the provider/model decide", "Model"),
+                CommandSuggestion("/reasoning low", "Low reasoning effort", "Model"),
+                CommandSuggestion("/reasoning medium", "Medium reasoning effort", "Model"),
+                CommandSuggestion("/reasoning high", "High reasoning effort", "Model"),
+                CommandSuggestion("/reasoning xhigh", "Extra-high reasoning effort", "Model"),
+            ]
+            if not reason_query:
+                return reason_options
+            return [item for item in reason_options if reason_query in item.invocation]
         if raw_lowered.startswith("/theme "):
             theme_query = raw_lowered.removeprefix("/theme ").strip()
             theme_options = [
-                CommandSuggestion(f"/theme {theme.name}", theme.description, "Settings")
-                for theme in THEMES.values()
+                CommandSuggestion(
+                    f"/theme {AUTO_THEME_NAME}",
+                    "Follow host terminal dark/light polarity",
+                    "Settings",
+                ),
+                *(
+                    CommandSuggestion(f"/theme {theme.name}", theme.description, "Settings")
+                    for theme in available_themes().values()
+                ),
             ]
             if not theme_query:
                 return theme_options
             return [
                 item
                 for item in theme_options
-                if item.invocation.rsplit(" ", 1)[-1].startswith(theme_query)
+                if theme_query in item.invocation.rsplit(" ", 1)[-1].lower()
             ]
         commands = list(self._base_commands)
         lowered = query.lower()
@@ -3329,7 +3851,7 @@ class NoahCodeApp(App[None]):
             commands.extend(self._config_commands)
         prefix = [item for item in commands if item.invocation.lower().startswith(lowered)]
         if prefix or lowered == "/":
-            return prefix
+            return list(prefix)
         token = lowered.lstrip("/")
         return [
             item for item in commands if token in f"{item.invocation} {item.description}".lower()
@@ -3338,7 +3860,7 @@ class NoahCodeApp(App[None]):
     def _update_command_suggestions(
         self, text: str, cursor_location: tuple[int, int] | None = None
     ) -> None:
-        self._suggestion_matches = self._matching_command_suggestions(text, cursor_location)
+        self._suggestion_matches = list(self._matching_command_suggestions(text, cursor_location))
         self._suggestion_index = 0
         self._render_suggestions()
 
@@ -3364,6 +3886,8 @@ class NoahCodeApp(App[None]):
             width=widget.content_size.width or max(8, min(106, self.size.width - 8)),
             window_size=window_size,
             palette=self.theme_palette,
+            query=self._active_suggestion_query,
+            show_category_pills=True,
         ))
         widget.styles.display = "block"
         self._update_context_hint(
@@ -3602,6 +4126,8 @@ class NoahCodeApp(App[None]):
             self._skip_suggestion_text = None
             cursor = self._effective_composer_cursor(event.text_area)  # type: ignore[arg-type]
             self._update_command_suggestions(text, cursor)
+        if self._paste_chips and self._paste_chips.prune_unused(text) > 0:
+            self._update_input_context()
         self._resize_composer(text)
 
     @on(TextArea.SelectionChanged, "#composer")
@@ -3748,8 +4274,9 @@ class NoahCodeApp(App[None]):
             ("Home / End", "Move to the start or end of the prompt line", "Composer"),
             ("Ctrl+Home / Ctrl+End", "Move to the start or end of the whole prompt; Shift selects", "Composer"),
             ("Ctrl+C", "Stop the active turn and pause its queue; twice while idle quits", "Global"),
-            ("Ctrl+P", "Open the command palette", "Global"),
-            ("Ctrl+L", "Choose the session model", "Global"),
+            ("Ctrl+P / Ctrl+K", "Open the unified command palette", "Global"),
+            ("Ctrl+L", "Open the 1-step model picker", "Global"),
+            ("Alt+V / Ctrl+X v", "Cycle reasoning effort without a modal", "Global"),
             ("Ctrl+O", "Browse all workspace sessions", "Global"),
             ("Ctrl+R", "Search and recall a prior prompt", "Composer"),
             ("Ctrl+T", "Expand or collapse live tool output", "Global"),
@@ -3769,6 +4296,7 @@ class NoahCodeApp(App[None]):
             ("Alt+C", "Copy the latest fenced code block", "Transcript"),
             ("Shift+F7", "Focus or leave the scrollable context rail", "Global"),
             ("? / F1", "Search this keyboard reference", "Global"),
+            ("Ctrl+X <key>", "Leader chords (m models, t themes, d diff, s sessions, l timeline, f fork, u undo, e export, k palette, n new, v reasoning, b sidebar, w work, a activity, q queue, ? help)", "Global"),
             ("Ctrl+]", "Jump to the latest transcript and tool output", "Transcript"),
             ("Mouse drag", "Select and copy transcript text", "Transcript"),
             ("Page Up / Down", "Read older or newer output", "Transcript"),
@@ -3801,147 +4329,355 @@ class NoahCodeApp(App[None]):
 
     @work(exclusive=True, group="palette")
     async def action_palette(self) -> None:
-        rows: list[tuple[str, str, str]] = []
-        seen_ids: set[str] = set()
-        recency = {value: index for index, value in enumerate(reversed(self._recent_commands))}
-        commands = sorted(
-            self._base_commands,
-            key=lambda command: (
-                _command_insertion(command.invocation) not in recency,
-                recency.get(_command_insertion(command.invocation), 999),
-                command.invocation,
+        if isinstance(self.screen, ModalScreen):
+            return
+        ui_actions: list[PaletteItem] = [
+            PaletteItem(
+                id="__ui_action__:review_changes",
+                label="Review file changes",
+                category="Actions",
+                detail="Open interactive Git diff review",
+                shortcut=self._leader_keys.shortcut_for("diff") or "Ctrl+D",
+                keywords=("/diff", "diff", "git", "changes"),
+                action_kind="ui_action",
             ),
-        )
-        for command in commands:
-            insertion = _command_insertion(command.invocation)
-            if insertion in seen_ids:
-                # A custom command shadowing a builtin would produce a
-                # duplicate Option id and crash the palette; builtins win.
-                continue
-            seen_ids.add(insertion)
-            rows.append(
-                (
-                    command.invocation,
-                    command.invocation,
-                    command.description,
-                )
-            )
-        ui_actions: list[tuple[str, str, str]] = [
-            (
-                "__ui_action__:review_changes",
-                "Review file changes · Ctrl+D",
-                "Open interactive Git diff review",
+            PaletteItem(
+                id="__ui_action__:find_in_transcript",
+                label="Find in transcript",
+                category="Actions",
+                detail="Search and highlight messages in the current conversation",
+                shortcut="Ctrl+F",
+                keywords=("find", "search", "transcript"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:find_in_transcript",
-                "Find in transcript · Ctrl+F",
-                "Search messages in the current conversation",
+            PaletteItem(
+                id="__ui_action__:message_timeline",
+                label="Message timeline",
+                category="Actions",
+                detail="Jump to turns, fork, restore prompts/checkpoints, or export",
+                shortcut=self._leader_keys.shortcut_for("timeline") or "Ctrl+X l",
+                keywords=("/timeline", "timeline", "turns", "rewind"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:work_ledger",
-                "Inspector / Work ledger · Alt+I / F4",
-                "Inspect delegated agents, jobs, and terminals",
+            PaletteItem(
+                id="__ui_action__:work_ledger",
+                label="Inspector / Work ledger",
+                category="Actions",
+                detail="Inspect delegated agents, jobs, and terminals",
+                shortcut=self._leader_keys.shortcut_for("work_ledger") or "F4",
+                keywords=("/work", "work", "jobs", "terminals", "subagents"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:activity_history",
-                "Activity timeline · F2",
-                "Search tool runs, thoughts, and captured output",
+            PaletteItem(
+                id="__ui_action__:activity_history",
+                label="Activity history",
+                category="Actions",
+                detail="Search tool runs, thoughts, and captured output",
+                shortcut=self._leader_keys.shortcut_for("activity") or "F2",
+                keywords=("activity", "tools", "logs", "f2"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:conversation_history",
-                "Conversation history · F3",
-                "Browse and search persisted session messages",
+            PaletteItem(
+                id="__ui_action__:conversation_history",
+                label="Conversation history",
+                category="Sessions",
+                detail="Browse and search persisted session messages",
+                shortcut="F3",
+                keywords=("history", "messages", "f3"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:context_visibility",
-                "Context & token budget · F7",
-                "Inspect active context sources and token budget",
+            PaletteItem(
+                id="__ui_action__:context_visibility",
+                label="Context & token budget",
+                category="Tools",
+                detail="Inspect active context sources and token budget",
+                shortcut="F7",
+                keywords=("/context", "context", "tokens"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:edit_prompt_external",
-                "Edit prompt in $EDITOR · Ctrl+E",
-                "Compose or edit the current draft in your external editor",
+            PaletteItem(
+                id="__ui_action__:edit_prompt_external",
+                label="Edit prompt in $EDITOR",
+                category="Actions",
+                detail="Compose or edit the current draft in your external editor",
+                shortcut="Ctrl+E",
+                keywords=("editor", "vim", "draft"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:copy_latest_code",
-                "Copy latest code block · Alt+C",
-                "Copy the most recent fenced code block to clipboard",
+            PaletteItem(
+                id="__ui_action__:copy_latest_code",
+                label="Copy latest code block",
+                category="Actions",
+                detail="Copy the most recent fenced code block to clipboard",
+                shortcut="Alt+C",
+                keywords=("copy", "code", "clipboard"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:sessions",
-                "Switch / manage sessions · Ctrl+O",
-                "Resume, rename, fork, delete, or branch sessions",
+            PaletteItem(
+                id="__ui_action__:sessions",
+                label="Switch / manage sessions",
+                category="Sessions",
+                detail="Resume, rename, fork, delete, or branch sessions",
+                shortcut=self._leader_keys.shortcut_for("sessions") or "Ctrl+O",
+                keywords=("/sessions", "sessions", "switch"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:resume_session",
-                "Resume recent chat (last 3) · /resume",
-                "Pick up right where you left off from the last 3 chats in this repo",
+            PaletteItem(
+                id="__ui_action__:resume_session",
+                label="Resume recent chat (last 3)",
+                category="Sessions",
+                detail="Pick up right where you left off from the last 3 chats in this repo",
+                keywords=("/resume", "resume", "recent"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:toggle_context_rail",
-                "Toggle sidebar · F8",
-                "Show or hide the workspace context rail",
+            PaletteItem(
+                id="__ui_action__:fork_session",
+                label="Fork current session",
+                category="Sessions",
+                detail="Branch the active conversation into a new session",
+                shortcut=self._leader_keys.shortcut_for("fork") or "Ctrl+X f",
+                keywords=("/fork", "fork", "branch"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:toggle_mode",
-                "Switch Build / Plan mode · Ctrl+B",
-                "Toggle between Build and Plan agent modes",
+            PaletteItem(
+                id="__ui_action__:export_session",
+                label="Export session",
+                category="Sessions",
+                detail="Export the active conversation to Markdown",
+                shortcut=self._leader_keys.shortcut_for("export") or "Ctrl+X e",
+                keywords=("/export", "export", "markdown", "json"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:coding_models",
-                "Popular coding models (quick pick) · Ctrl+L",
-                "One-step picker for Claude, GPT Codex, OpenRouter, Qwen, DeepSeek, Gemini, Grok, GLM",
+            PaletteItem(
+                id="__ui_action__:toggle_context_rail",
+                label="Toggle sidebar",
+                category="Actions",
+                detail="Show or hide the workspace context rail",
+                shortcut=self._leader_keys.shortcut_for("toggle_sidebar") or "F8",
+                keywords=("sidebar", "rail", "panel"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:model_setup",
-                "Choose model · Ctrl+L",
-                "Configure provider, model, and reasoning effort",
+            PaletteItem(
+                id="__ui_action__:toggle_mode",
+                label="Switch Build / Plan mode",
+                category="Agents",
+                detail="Toggle between Build and Plan agent modes",
+                shortcut="Ctrl+B",
+                keywords=("/mode", "mode", "build", "plan"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:reasoning_setup",
-                "Set reasoning effort · Alt+E",
-                "Change reasoning budget for the active model",
+            PaletteItem(
+                id="__ui_action__:model_setup",
+                label="Switch model (1-step)",
+                category="Models",
+                detail="Flat picker across Favorites, Recent, Popular Coding, and Local models",
+                shortcut=self._leader_keys.shortcut_for("models") or "Ctrl+L",
+                keywords=("/model", "model", "models", "popular coding models"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:mcp",
-                "Connect MCP server · /mcp",
-                "1-click popular MCP presets, Claude/Cursor import, or custom server",
+            PaletteItem(
+                id="__ui_action__:cycle_reasoning",
+                label="Cycle reasoning effort",
+                category="Models",
+                detail="Step through supported reasoning effort levels with instant toast",
+                shortcut=self._leader_keys.shortcut_for("cycle_reasoning") or "Alt+V",
+                keywords=("/reasoning", "reasoning", "variant", "cycle"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:skills",
-                "Skills & Claude skills · Ctrl+G",
-                "Search, activate, or import SKILL.md and Claude skills",
+            PaletteItem(
+                id="__ui_action__:theme_setup",
+                label="Switch interface theme",
+                category="Themes",
+                detail="Live-preview built-in, auto, and custom JSON themes",
+                shortcut=self._leader_keys.shortcut_for("themes") or "Ctrl+X t",
+                keywords=("/theme", "theme", "dark", "light", "color"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:queue_manager",
-                "Manage prompt queue · F5",
-                "Reorder, edit, or remove queued prompts and attachments",
+            PaletteItem(
+                id="__ui_action__:mcp",
+                label="Connect MCP server",
+                category="Tools",
+                detail="1-click popular MCP presets, Claude/Cursor import, or custom server",
+                keywords=("/mcp", "mcp", "server"),
+                action_kind="ui_action",
             ),
-            (
-                "__ui_action__:team_setup",
-                "Team workflows · F9",
-                "Launch multi-agent Build, Review, or Investigate workflows",
+            PaletteItem(
+                id="__ui_action__:skills",
+                label="Skills & Claude skills",
+                category="Tools",
+                detail="Search, activate, or import SKILL.md and Claude skills",
+                shortcut="Ctrl+G",
+                keywords=("/skills", "skills", "skill"),
+                action_kind="ui_action",
+            ),
+            PaletteItem(
+                id="__ui_action__:queue_manager",
+                label="Manage prompt queue",
+                category="Actions",
+                detail="Reorder, edit, or remove queued prompts and attachments",
+                shortcut=self._leader_keys.shortcut_for("queue") or "F5",
+                keywords=("/queue", "queue", "steer"),
+                action_kind="ui_action",
+            ),
+            PaletteItem(
+                id="__ui_action__:team_setup",
+                label="Team workflows",
+                category="Agents",
+                detail="Launch multi-agent Build, Review, or Investigate workflows",
+                shortcut="F9",
+                keywords=("/team", "team", "agents"),
+                action_kind="ui_action",
             ),
         ]
-        rows.extend(ui_actions)
-        choice = await self.push_screen_wait(
-            FilteredPicker("Commands", rows, "↑/↓ choose · Enter/click run · Esc close")
+
+        # Domain quick-jump entries: Sessions, Models, Themes, Agents, Tools.
+        session_items: list[PaletteItem] = []
+        with contextlib.suppress(Exception):
+            current_sid = self.host.meta.session_id if self.host.meta else ""
+            for meta in self.host.list_session_metas()[:6]:
+                if meta.session_id == current_sid:
+                    continue
+                session_items.append(
+                    PaletteItem(
+                        id=f"session:{meta.session_id}",
+                        label=meta.title or meta.session_id[:8],
+                        category="Sessions",
+                        detail=f"Switch to {meta.session_id[:8]} · {meta.mode} · {meta.model}",
+                        keywords=("session", meta.session_id, meta.title or ""),
+                        action_kind="session",
+                        payload=meta.session_id,
+                    )
+                )
+
+        model_items: list[PaletteItem] = []
+        with contextlib.suppress(Exception):
+            quick_entries = build_quick_model_entries(
+                favorite_keys=self.host.config.ui.favorite_models,
+                recent_keys=self.host.config.ui.recent_models,
+                active_model=self.host.meta.model if self.host.meta else self.host.config.model,
+            )
+            for entry in quick_entries[:8]:
+                model_items.append(
+                    PaletteItem(
+                        id=f"model:{entry.key}",
+                        label=entry.label,
+                        category="Models",
+                        detail=f"{entry.provider_label or entry.provider} · {entry.tag}".strip(" ·"),
+                        keywords=("model", entry.provider, entry.model_id),
+                        action_kind="model",
+                        payload=entry,
+                    )
+                )
+
+        theme_items: list[PaletteItem] = [
+            PaletteItem(
+                id=f"theme:{AUTO_THEME_NAME}",
+                label="Auto (Terminal)",
+                category="Themes",
+                detail="Follow terminal dark/light polarity",
+                keywords=("theme", "auto"),
+                action_kind="theme",
+                payload=AUTO_THEME_NAME,
+            ),
+            *(
+                PaletteItem(
+                    id=f"theme:{pal.name}",
+                    label=pal.label,
+                    category="Themes",
+                    detail=pal.description,
+                    keywords=("theme", pal.name, "light" if pal.is_light else "dark"),
+                    action_kind="theme",
+                    payload=pal.name,
+                )
+                for pal in available_themes().values()
+            ),
+        ]
+
+        agent_items: list[PaletteItem] = [
+            PaletteItem(
+                id=f"agent:{agent_name}",
+                label=f"@{agent_name}",
+                category="Agents",
+                detail=agent_desc,
+                keywords=("agent", agent_name),
+                action_kind="agent",
+                payload=agent_name,
+            )
+            for agent_name, agent_desc in self._mention_agent_candidates()[:8]
+        ]
+
+        tool_items: list[PaletteItem] = []
+        with contextlib.suppress(Exception):
+            for info in self.host.list_mcp_infos()[:6]:
+                srv_name = str(getattr(info, "name", "") or "")
+                if not srv_name:
+                    continue
+                connected = srv_name in getattr(self.host, "_mcp_attached", set())
+                tool_items.append(
+                    PaletteItem(
+                        id=f"mcp:{srv_name}",
+                        label=f"MCP: {srv_name}",
+                        category="Tools",
+                        detail="Connected" if connected else "Connect MCP server",
+                        keywords=("mcp", "tool", srv_name),
+                        action_kind="mcp",
+                        payload=srv_name,
+                    )
+                )
+
+        unified = build_unified_palette_items(
+            commands=self._base_commands,
+            ui_actions=ui_actions,
+            sessions=session_items,
+            models=model_items,
+            themes=theme_items,
+            agents=agent_items,
+            tools=tool_items,
+            recent_ids=list(reversed(self._recent_commands)),
+            leader=self._leader_keys,
         )
-        if not choice:
+        chosen = await self.push_screen_wait(CommandPaletteModal(unified))
+        if chosen is None:
             return
-        if choice.startswith("__ui_action__:"):
-            action_name = choice.removeprefix("__ui_action__:")
-            with contextlib.suppress(ValueError):
-                self._recent_commands.remove(choice)
-            self._recent_commands.append(choice)
+        with contextlib.suppress(ValueError):
+            self._recent_commands.remove(chosen.id)
+        self._recent_commands.append(chosen.id)
+        if chosen.action_kind == "ui_action" or chosen.id.startswith("__ui_action__:"):
+            action_name = chosen.id.removeprefix("__ui_action__:")
             method = getattr(self, f"action_{action_name}", None)
             if callable(method):
                 result = method()
                 if inspect.isawaitable(result):
                     await result
             return
-        self._replace_composer_draft(_command_insertion(choice))
-        self._submit_command_choice(choice)
+        if chosen.action_kind == "session" and isinstance(chosen.payload, str):
+            try:
+                switched = await self.host.switch_session(chosen.payload)
+                self._show_notice(
+                    f"Switched to session {switched.session_id[:8]} · {switched.title}",
+                    temporary=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._show_notice(f"Could not switch session: {exc}", kind="error", temporary=True)
+            return
+        if chosen.action_kind == "model" and isinstance(chosen.payload, ModelPickerEntry):
+            await self._apply_quick_model_entry(chosen.payload)
+            return
+        if chosen.action_kind == "theme" and isinstance(chosen.payload, str):
+            await self._save_and_apply_theme(chosen.payload)
+            return
+        if chosen.action_kind == "agent" and isinstance(chosen.payload, str):
+            composer = self.query_one("#composer", ComposerTextArea)
+            insertion = f"@{chosen.payload} "
+            self._skip_suggestion_text = (composer.text + insertion) if composer.text else insertion
+            composer.replace(insertion, *composer.selection, maintain_selection_offset=False)
+            composer.focus()
+            return
+        if chosen.action_kind == "mcp" and isinstance(chosen.payload, str):
+            self._run_host_command(f"/mcp connect {chosen.payload}")
+            return
+        self._replace_composer_draft(_command_insertion(chosen.id))
+        self._submit_command_choice(chosen.id)
 
     @work(exclusive=True, group="prompt-history")
     async def action_prompt_history(self) -> None:
@@ -4506,27 +5242,76 @@ class NoahCodeApp(App[None]):
         except Exception as exc:  # noqa: BLE001
             self._append_entry(TranscriptEntry("ERROR", f"Reasoning setup failed: {exc}"))
 
+    @work(exclusive=True, group="reasoning-setup")
+    async def action_cycle_reasoning(self) -> None:
+        """Cycle the active model's reasoning effort in one keypress with instant toast feedback."""
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        if not self._agent_ready:
+            self._show_notice("Choose a model before setting reasoning effort", temporary=True)
+            return
+        if self.ui.busy:
+            self._show_notice(
+                "Finish or cancel the active turn before changing reasoning effort",
+                temporary=True,
+            )
+            return
+        try:
+            cycle_fn = getattr(self.host, "cycle_reasoning_effort_async", None)
+            if callable(cycle_fn) and inspect.iscoroutinefunction(cycle_fn):
+                result = await cycle_fn()
+                toast = str(getattr(result, "toast", "") or f"Reasoning effort: {result.effort}")
+            else:
+                from noah_code.model_catalog import resolve_model_capabilities
+
+                active_model = self.host.meta.model if self.host.meta else self.host.config.model
+                current = (
+                    self.host.meta.reasoning_effort
+                    if self.host.meta
+                    else self.host.config.reasoning_effort
+                )
+                caps = resolve_model_capabilities(str(active_model or ""))
+                supported = (
+                    ["default", *(e for e in caps.supported_reasoning_efforts if e != "default")]
+                    if caps.supported_reasoning_efforts
+                    else None
+                )
+                result = cycle_reasoning_effort(current, supported)
+                await self.host.handle_line(f"/reasoning {result.effort}")
+                if self.host.meta is not None:
+                    self.host.meta.reasoning_effort = result.effort
+                toast = result.toast
+            self._show_notice(toast, temporary=True)
+            self.update_chrome(force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._show_notice(f"Reasoning cycle failed: {exc}", kind="error", temporary=True)
+
+    def _preview_theme_live(self, theme_name: str) -> None:
+        with contextlib.suppress(Exception):
+            self.apply_theme(theme_name)
+
     @work(exclusive=True, group="theme-setup")
     async def action_theme_setup(self) -> None:
-        """Choose, apply, and persist a semantic Noah color palette."""
+        """Choose, live-preview, apply, and persist a semantic Noah color palette."""
 
+        original_theme = self._theme_name
         try:
-            rows = [
-                (f"theme:{theme.name}", theme.label, theme.description) for theme in THEMES.values()
-            ]
-            rows.sort(key=lambda row: row[0] != f"theme:{self._theme_name}")
-            choice = await self.push_screen_wait(
-                FilteredPicker(
-                    "Interface theme",
-                    rows,
-                    "Type to search · Enter apply · Esc close",
+            selected = await self.push_screen_wait(
+                ThemePickerModal(
+                    current_theme=original_theme,
+                    on_preview=self._preview_theme_live,
                 )
             )
-            if not choice:
+            if not selected:
+                if self._theme_name != original_theme:
+                    self.apply_theme(original_theme)
                 return
-            selected = choice.removeprefix("theme:")
             await self._save_and_apply_theme(selected)
         except Exception as exc:  # noqa: BLE001
+            if self._theme_name != original_theme:
+                with contextlib.suppress(Exception):
+                    self.apply_theme(original_theme)
             message = f"Theme setup failed: {exc}"
             if self._session_has_prompt:
                 self._append_entry(TranscriptEntry("ERROR", message))
@@ -4534,11 +5319,11 @@ class NoahCodeApp(App[None]):
                 self._show_notice(message, kind="error")
 
     async def _save_and_apply_theme(self, selected: str) -> None:
-        from noah_code.config import save_user_theme
-
         path = await asyncio.to_thread(save_user_theme, selected)
         self.apply_theme(selected)
-        message = f"Theme set to {selected} · saved in {path}"
+        resolved = self.theme_palette
+        label = f"auto ({resolved.name})" if selected.strip().lower() == AUTO_THEME_NAME else resolved.name
+        message = f"Theme set to {label} · saved in {path}"
         if self._session_has_prompt:
             self._append_entry(TranscriptEntry("STATUS", message))
         else:
@@ -4617,9 +5402,135 @@ class NoahCodeApp(App[None]):
         self._pre_prompt_status = "Setup needed · press ? for help or open /model"
         self.update_chrome(force=True)
 
+    def _toggle_favorite_model(self, entry: ModelPickerEntry, is_favorite: bool) -> None:
+        favorites = list(self.host.config.ui.favorite_models)
+        if is_favorite:
+            if entry.key not in favorites:
+                favorites.insert(0, entry.key)
+        else:
+            favorites = [key for key in favorites if key != entry.key]
+        self.host.config.ui.favorite_models = favorites
+        self.run_worker(
+            self._persist_favorite_models(favorites),
+            name="persist-favorite-models",
+            group="model-prefs",
+            exclusive=True,
+        )
+
+    async def _persist_favorite_models(self, favorites: list[str]) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(save_user_favorite_models, favorites)
+
+    async def _record_recent_model(self, model_key: str) -> None:
+        recent = [key for key in self.host.config.ui.recent_models if key != model_key]
+        recent.insert(0, model_key)
+        self.host.config.ui.recent_models = recent[:12]
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(save_user_recent_models, self.host.config.ui.recent_models)
+
+    async def _apply_quick_model_entry(
+        self,
+        entry: ModelPickerEntry,
+        infos: list[Any] | None = None,
+    ) -> None:
+        from noah_code.providers import _credentials_ready, provider_preset
+
+        if entry.provider == "__setup__" and entry.model_id == "__provider_wizard__":
+            await self._run_provider_model_wizard(infos)
+            return
+
+        info_by_key = {str(getattr(item, "key", "")): item for item in (infos or ())}
+        preset = provider_preset(entry.provider)
+        info = info_by_key.get(entry.provider)
+        provider_label = str(getattr(info, "label", "") or entry.provider_label or preset.label)
+        is_configured = (
+            bool(info.configured)
+            if info is not None
+            else (entry.configured or _credentials_ready(preset))
+        )
+        credential_result = None
+        if entry.provider == "codex" and not is_configured and not await self.push_screen_wait(
+            CodexLoginScreen(self.host)
+        ):
+            return
+        if preset.api_key_env is not None and not is_configured:
+            api_key = await self.push_screen_wait(
+                TextPromptModal(
+                    f"Model setup · {provider_label} API key",
+                    f"Paste {preset.api_key_env}",
+                    "Masked while typing · saved to ~/.local/share/noah-code/auth.json",
+                    password=True,
+                )
+            )
+            if not api_key:
+                return
+            credential_result = await self.host.set_provider_api_key(entry.provider, api_key)
+
+        current_effort = (
+            str(getattr(self.host.meta, "reasoning_effort", "") or "")
+            if self.host.meta is not None
+            else str(self.host.config.reasoning_effort or "default")
+        ) or "default"
+        status = await self.host.configure_provider(
+            entry.provider,
+            entry.model_id,
+            reasoning_effort=current_effort,
+        )
+        await self._record_recent_model(entry.key)
+        if credential_result and getattr(credential_result, "message", ""):
+            status = f"{status}\n{credential_result.message}."
+        self._show_notice(f"Switched model to {entry.label} ({provider_label})", temporary=True)
+        if self._session_has_prompt:
+            self._append_entry(TranscriptEntry("STATUS", status))
+        else:
+            self._pre_prompt_status = "Model configured · starting agent"
+        self.update_chrome(force=True)
+        self._retry_startup_after_setup()
+
+    async def _open_quick_model_picker(self, infos: list[Any]) -> None:
+        meta_model = getattr(self.host.meta, "model", None) if self.host.meta else None
+        active_raw = str(
+            meta_model if isinstance(meta_model, str) and meta_model else self.host.config.model or ""
+        ).strip()
+        configured_providers: set[str] | None = (
+            {str(getattr(info, "key", "")).lower() for info in infos if getattr(info, "configured", False)}
+            if infos
+            else None
+        )
+        local_models: list[ModelPickerEntry] = [
+            ModelPickerEntry(
+                model_id="__provider_wizard__",
+                provider="__setup__",
+                provider_label="Setup",
+                display_name="+ Configure provider / API key wizard…",
+                supports_reasoning=False,
+                tag="Add provider, Codex login, Ollama, Azure, Bedrock, custom API",
+                configured=True,
+                section="Configured/Local",
+                local=True,
+            )
+        ]
+        entries = build_quick_model_entries(
+            favorite_keys=self.host.config.ui.favorite_models,
+            recent_keys=self.host.config.ui.recent_models,
+            configured_providers=configured_providers,
+            active_model=active_raw,
+            local_models=local_models,
+        )
+        chosen = await self.push_screen_wait(
+            QuickModelPickerModal(
+                entries,
+                title="Switch Model",
+                on_toggle_favorite=self._toggle_favorite_model,
+            )
+        )
+        if chosen is None:
+            return
+        await self._apply_quick_model_entry(chosen, infos=infos)
+
     @work(exclusive=True, group="model-setup")
     async def action_model_setup(self) -> None:
-        """Configure a provider credential and model from the TUI."""
+        """Open the 1-step flat model picker (or full setup wizard during onboarding/first-run)."""
 
         if isinstance(self.screen, ModalScreen):
             return
@@ -4632,112 +5543,16 @@ class NoahCodeApp(App[None]):
             )
             return
         try:
-            from noah_code.providers import provider_preset
-
-            infos = await asyncio.to_thread(self.host.list_provider_infos)
-            quick_infos = [
-                info
-                for info in infos
-                if info.key not in {"azure", "bedrock"}
-                and (provider_preset(info.key).api_key_env is not None or info.key in {"codex", "ollama"})
-            ]
-            ordered_infos = sorted(
-                quick_infos,
-                key=lambda info: (not info.active, not info.configured, info.label.lower()),
+            infos = list(await asyncio.to_thread(self.host.list_provider_infos))
+            needs_wizard = (
+                self._onboarding_required
+                or not self._agent_ready
+                or (bool(infos) and not any(bool(getattr(item, "configured", False)) for item in infos))
             )
-            rows = []
-            for info in ordered_infos:
-                state = (
-                    "active" if info.active else "ready" if info.configured
-                    else "sign-in needed" if info.key == "codex" else "key needed"
-                )
-                rows.append(
-                    (
-                        f"provider:{info.key}",
-                        info.label,
-                        f"{state} · {info.description}",
-                    )
-                )
-            rows.append(
-                (
-                    "__coding_models__",
-                    "★ Popular coding models (quick pick)",
-                    "Claude 5.5/4.6, GPT-5.3 Codex/6.1, OpenRouter, Qwen3 Coder, DeepSeek V4, Gemini 4/3.8, Grok, Devstral, GLM, Kimi",
-                )
-            )
-            rows.append(
-                (
-                    "__advanced__",
-                    "Advanced provider setup",
-                    "Azure, Bedrock, Ollama endpoints, and custom OpenAI-compatible APIs",
-                )
-            )
-            choice = await self.push_screen_wait(
-                FilteredPicker(
-                    "Model setup · 1 of 4 · Provider",
-                    rows,
-                    "Type to search · Enter select · Esc cancel",
-                )
-            )
-            if not choice:
+            if needs_wizard:
+                await self._run_provider_model_wizard(infos)
                 return
-            if choice == "__coding_models__":
-                await self._pick_quick_coding_model(list(infos))
-                return
-            if choice == "__advanced__":
-                self.action_providers()
-                return
-
-            provider = choice.removeprefix("provider:")
-            info = next(item for item in infos if item.key == provider)
-            preset = provider_preset(provider)
-            credential_result = None
-            if provider == "codex" and not await self.push_screen_wait(CodexLoginScreen(self.host)):
-                return
-            if preset.api_key_env is not None and not info.configured:
-                api_key = await self.push_screen_wait(
-                    TextPromptModal(
-                        f"Model setup · 2 of 4 · {info.label} API key",
-                        f"Paste {preset.api_key_env}",
-                        "Masked while typing · saved to ~/.local/share/noah-code/auth.json",
-                        password=True,
-                    )
-                )
-                if not api_key:
-                    return
-                credential_result = await self.host.set_provider_api_key(provider, api_key)
-
-            model = await self._pick_provider_model(
-                provider,
-                f"Model setup · {'3 of 4' if credential_result else '2 of 3'} · Model",
-                info.model_hint,
-            )
-            if not model:
-                if credential_result:
-                    if self._session_has_prompt:
-                        self._append_entry(TranscriptEntry("STATUS", credential_result.message))
-                    else:
-                        self._show_notice(credential_result.message, temporary=True)
-                return
-            reasoning_effort = await self._pick_reasoning_effort(
-                f"Model setup · {'4 of 4' if credential_result else '3 of 3'} · Reasoning"
-            )
-            if reasoning_effort is None:
-                return
-            status = await self.host.configure_provider(
-                provider,
-                model,
-                reasoning_effort=reasoning_effort,
-            )
-            if credential_result:
-                status = f"{status}\n{credential_result.message}."
-            if self._session_has_prompt:
-                self._append_entry(TranscriptEntry("STATUS", status))
-            else:
-                self._pre_prompt_status = "Model configured · starting agent"
-                self._show_notice("Model configured · starting Noah", temporary=True)
-            self.update_chrome(force=True)
-            self._retry_startup_after_setup()
+            await self._open_quick_model_picker(infos)
         except Exception as exc:  # noqa: BLE001
             message = f"Model setup failed: {exc}"
             if self._session_has_prompt:
@@ -4746,9 +5561,121 @@ class NoahCodeApp(App[None]):
                 self._pre_prompt_status = "Model setup failed · open /model to retry"
                 self._show_notice(message, kind="error")
 
+    async def _run_provider_model_wizard(self, infos: list[Any] | None = None) -> None:
+        """Full provider, API-key/Codex login, model, and reasoning wizard."""
+
+        from noah_code.providers import provider_preset
+
+        if infos is None:
+            infos = list(await asyncio.to_thread(self.host.list_provider_infos))
+        quick_infos = [
+            info
+            for info in infos
+            if info.key not in {"azure", "bedrock"}
+            and (provider_preset(info.key).api_key_env is not None or info.key in {"codex", "ollama"})
+        ]
+        ordered_infos = sorted(
+            quick_infos,
+            key=lambda info: (not info.active, not info.configured, info.label.lower()),
+        )
+        rows = []
+        for info in ordered_infos:
+            state = (
+                "active" if info.active else "ready" if info.configured
+                else "sign-in needed" if info.key == "codex" else "key needed"
+            )
+            rows.append(
+                (
+                    f"provider:{info.key}",
+                    info.label,
+                    f"{state} · {info.description}",
+                )
+            )
+        rows.append(
+            (
+                "__coding_models__",
+                "★ Popular coding models (quick pick)",
+                "Claude 5.5/4.6, GPT-5.3 Codex/6.1, OpenRouter, Qwen3 Coder, DeepSeek V4, Gemini 4/3.8, Grok, Devstral, GLM, Kimi",
+            )
+        )
+        rows.append(
+            (
+                "__advanced__",
+                "Advanced provider setup",
+                "Azure, Bedrock, Ollama endpoints, and custom OpenAI-compatible APIs",
+            )
+        )
+        choice = await self.push_screen_wait(
+            FilteredPicker(
+                "Model setup · 1 of 4 · Provider",
+                rows,
+                "Type to search · Enter select · Esc cancel",
+            )
+        )
+        if not choice:
+            return
+        if choice == "__coding_models__":
+            await self._open_quick_model_picker(list(infos))
+            return
+        if choice == "__advanced__":
+            self.action_providers()
+            return
+
+        provider = choice.removeprefix("provider:")
+        info = next(item for item in infos if item.key == provider)
+        preset = provider_preset(provider)
+        credential_result = None
+        if provider == "codex" and not await self.push_screen_wait(CodexLoginScreen(self.host)):
+            return
+        if preset.api_key_env is not None and not info.configured:
+            api_key = await self.push_screen_wait(
+                TextPromptModal(
+                    f"Model setup · 2 of 4 · {info.label} API key",
+                    f"Paste {preset.api_key_env}",
+                    "Masked while typing · saved to ~/.local/share/noah-code/auth.json",
+                    password=True,
+                )
+            )
+            if not api_key:
+                return
+            credential_result = await self.host.set_provider_api_key(provider, api_key)
+
+        model = await self._pick_provider_model(
+            provider,
+            f"Model setup · {'3 of 4' if credential_result else '2 of 3'} · Model",
+            info.model_hint,
+        )
+        if not model:
+            if credential_result:
+                if self._session_has_prompt:
+                    self._append_entry(TranscriptEntry("STATUS", credential_result.message))
+                else:
+                    self._show_notice(credential_result.message, temporary=True)
+            return
+        reasoning_effort = await self._pick_reasoning_effort(
+            f"Model setup · {'4 of 4' if credential_result else '3 of 3'} · Reasoning"
+        )
+        if reasoning_effort is None:
+            return
+        status = await self.host.configure_provider(
+            provider,
+            model,
+            reasoning_effort=reasoning_effort,
+        )
+        await self._record_recent_model(f"{provider}:{model}")
+        if credential_result:
+            status = f"{status}\n{credential_result.message}."
+        if self._session_has_prompt:
+            self._append_entry(TranscriptEntry("STATUS", status))
+        else:
+            self._pre_prompt_status = "Model configured · starting agent"
+            self._show_notice("Model configured · starting Noah", temporary=True)
+        self.update_chrome(force=True)
+        self._retry_startup_after_setup()
+
     @work(exclusive=True, group="model-setup")
     async def action_coding_models(self) -> None:
-        """Open the one-step popular coding models quick picker directly."""
+        """Open the one-step flat coding models quick picker directly."""
 
         if isinstance(self.screen, ModalScreen):
             return
@@ -4761,8 +5688,8 @@ class NoahCodeApp(App[None]):
             )
             return
         try:
-            infos = await asyncio.to_thread(self.host.list_provider_infos)
-            await self._pick_quick_coding_model(list(infos))
+            infos = list(await asyncio.to_thread(self.host.list_provider_infos))
+            await self._open_quick_model_picker(infos)
         except Exception as exc:  # noqa: BLE001
             message = f"Model setup failed: {exc}"
             if self._session_has_prompt:
@@ -5328,8 +6255,170 @@ class NoahCodeApp(App[None]):
         self._load_recent_history()
         self.update_chrome(force=True)
 
-    def action_activity_history(self) -> None:
-        self.push_screen(ActivityHistoryScreen(list(self._timeline_history)))
+    def action_activity_history(self, activity_id: str | None = None) -> None:
+        self.push_screen(
+            ActivityHistoryScreen(
+                list(self._timeline_history),
+                initial_activity_id=activity_id,
+            )
+        )
+
+    def _jump_to_timeline_turn(self, prompt_text: str, turn_index: int) -> bool:
+        """Scroll #conversation to the transcript entry corresponding to a user turn."""
+
+        if not self._transcript_entries:
+            return False
+        self._reveal_transcript()
+        log = self.query_one("#conversation", SelectableRichLog)
+        counts = self._transcript_line_counts
+        if len(counts) != len(self._transcript_entries) or sum(counts) < len(log.lines):
+            self._recount_transcript_rows()
+            counts = self._transcript_line_counts
+        if len(counts) != len(self._transcript_entries):
+            counts = [1] * len(self._transcript_entries)
+        evicted = max(sum(counts) - len(log.lines), 0) if log.lines else 0
+
+        user_positions: list[tuple[int, str]] = []
+        offset = 0
+        for entry, count in zip(self._transcript_entries, counts, strict=False):
+            row = max(offset - evicted, 0)
+            offset += count
+            if entry.role == "YOU":
+                user_positions.append((row, entry.text.strip()))
+
+        target_row: int | None = None
+        needle = prompt_text.strip()
+        if needle:
+            for row, text in user_positions:
+                if text == needle:
+                    target_row = row
+                    break
+        if target_row is None and 1 <= turn_index <= len(user_positions):
+            target_row = user_positions[turn_index - 1][0]
+        if target_row is None:
+            return False
+        log.scroll_to(y=target_row, animate=False, force=True)
+        return True
+
+    @work(exclusive=True, group="message-timeline")
+    async def action_message_timeline(self) -> None:
+        """Open interactive message-level timeline (jump, fork, prompt/checkpoint restore, export)."""
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        action: TimelineAction | None = await self.push_screen_wait(TimelineScreen(self.host))
+        if action is None:
+            return
+        if action.kind == "jump":
+            turn_idx = action.entry.turn_index if action.entry is not None else 0
+            if self._jump_to_timeline_turn(action.prompt, turn_idx):
+                self._show_notice(f"Jumped to turn #{turn_idx}", temporary=True)
+            else:
+                self._show_notice("Turn is not currently loaded in transcript", temporary=True)
+            return
+        if action.kind == "restore_prompt":
+            if action.prompt:
+                self._replace_composer_draft(action.prompt)
+                self._show_notice("Loaded turn prompt into composer", temporary=True)
+            return
+        if action.kind == "fork":
+            if self.ui.busy:
+                self._show_notice("Finish or cancel the active turn before forking", temporary=True)
+                return
+            try:
+                turn_num = action.entry.turn_index if action.entry is not None else None
+                if turn_num is not None:
+                    forked = await self.host.fork_session_at(turn=turn_num)
+                elif action.insertion_order is not None:
+                    forked = await self.host.fork_session_at(
+                        before_event_order=action.insertion_order
+                    )
+                else:
+                    forked = await self.host.fork_session_at()
+            except Exception as exc:  # noqa: BLE001
+                self._show_notice(f"Fork failed: {exc}", kind="error", temporary=True)
+                return
+            self._show_notice(
+                f"Forked session {forked.session_id[:8]} · {forked.title}",
+                temporary=True,
+            )
+            self.update_chrome(force=True)
+            return
+        if action.kind == "restore_checkpoint":
+            if not action.checkpoint_ref:
+                self._show_notice("Selected turn has no linked checkpoint", temporary=True)
+                return
+            if self.ui.busy:
+                self._show_notice(
+                    "Finish or cancel the active turn before restoring a checkpoint",
+                    temporary=True,
+                )
+                return
+            confirmed = await self.push_screen_wait(
+                ConfirmationModal(
+                    "Restore Git checkpoint?",
+                    f"Restore worktree to checkpoint {action.checkpoint_ref}?\nHEAD will not move.",
+                    "Restore checkpoint",
+                )
+            )
+            if not confirmed:
+                self._show_notice("Checkpoint restore cancelled", temporary=True)
+                return
+            try:
+                result = await self.host.restore_checkpoint_async(action.checkpoint_ref)
+            except Exception as exc:  # noqa: BLE001
+                self._show_notice(f"Checkpoint restore failed: {exc}", kind="error", temporary=True)
+                return
+            msg = str(getattr(result, "message", result))
+            self._append_entry(TranscriptEntry("STATUS", msg))
+            self._show_notice(msg, temporary=True)
+            self._refresh_repository_snapshot()
+            self._schedule_workspace_index_refresh(force=True)
+            return
+        if action.kind == "export_markdown":
+            await self._export_session_to_file("md")
+
+    @work(exclusive=True, group="fork-session")
+    async def action_fork_session(self) -> None:
+        """Fork the current session at HEAD and switch into the forked copy."""
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        if self.ui.busy:
+            self._show_notice("Finish or cancel the active turn before forking", temporary=True)
+            return
+        try:
+            forked = await self.host.fork_session_at()
+        except Exception as exc:  # noqa: BLE001
+            self._show_notice(f"Fork failed: {exc}", kind="error", temporary=True)
+            return
+        self._show_notice(
+            f"Forked session {forked.session_id[:8]} · {forked.title}",
+            temporary=True,
+        )
+        self.update_chrome(force=True)
+
+    @work(exclusive=True, group="export-session")
+    async def action_export_session(self) -> None:
+        """Export the current session to a Markdown file under .noah-code/exports/."""
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        await self._export_session_to_file("md")
+
+    async def _export_session_to_file(self, fmt: str = "md") -> None:
+        sid = self.host.meta.session_id[:8] if self.host.meta else "session"
+        ext = "json" if fmt.strip().lower() == "json" else "md"
+        default_rel = f".noah-code/exports/session-{sid}.{ext}"
+        try:
+            _content, written = await self.host.export_session(fmt, default_rel)
+        except Exception as exc:  # noqa: BLE001
+            self._show_notice(f"Export failed: {exc}", kind="error", temporary=True)
+            return
+        location = str(written) if written is not None else default_rel
+        self._show_notice(f"Exported session to {location}", temporary=True)
+        if self._session_has_prompt:
+            self._append_entry(TranscriptEntry("STATUS", f"exported session ({ext}) to {location}"))
 
     def action_context_visibility(self) -> None:
         self.push_screen(ContextVisibilityScreen(self.host))
@@ -5435,15 +6524,18 @@ class NoahCodeApp(App[None]):
 
     def _recompute_find_matches(self, query: str) -> None:
         count_widget = self.query_one("#transcript-find-count", Static)
-        needle = query.strip().casefold()
+        log = self.query_one("#conversation", SelectableRichLog)
+        cleaned_query = query.strip()
+        self._find_query = cleaned_query
+        needle = cleaned_query.casefold()
         if not needle:
             self._find_matches = []
             self._find_index = -1
+            log.clear_search_highlight()
             count_widget.update("")
             return
         if self._transcript_entries:
             self._reveal_transcript()
-        log = self.query_one("#conversation", SelectableRichLog)
         counts = self._transcript_line_counts
         if len(counts) != len(self._transcript_entries) or sum(counts) < len(log.lines):
             self._recount_transcript_rows()
@@ -5457,7 +6549,16 @@ class NoahCodeApp(App[None]):
             raw_start = offset - evicted
             raw_end = raw_start + count
             offset += count
-            if needle not in entry.text.casefold():
+            has_entry_hit = (
+                needle in entry.text.casefold()
+                or needle in entry.diff_path.casefold()
+                or needle in entry.edit_diff.casefold()
+                or any(
+                    needle in path.casefold() or needle in diff_text.casefold()
+                    for path, diff_text, _, _ in entry.edit_diffs
+                )
+            )
+            if not has_entry_hit:
                 continue
             start = max(raw_start, 0)
             end = min(raw_end, len(log.lines))
@@ -5469,6 +6570,7 @@ class NoahCodeApp(App[None]):
         self._find_matches = matches
         if not matches:
             self._find_index = -1
+            log.set_search_highlight(cleaned_query, active_row=-1)
             count_widget.update(Text("No matches", style=self.theme_palette.error))
             return
         self._find_index = 0
@@ -5495,6 +6597,7 @@ class NoahCodeApp(App[None]):
             )
         )
         log = self.query_one("#conversation", SelectableRichLog)
+        log.set_search_highlight(self._find_query, active_row=target_row)
         log.scroll_to(y=max(target_row, 0), animate=False, force=True)
 
     def close_transcript_find(self) -> None:
@@ -5503,6 +6606,9 @@ class NoahCodeApp(App[None]):
             bar.display = False
         self._find_matches = []
         self._find_index = -1
+        self._find_query = ""
+        with contextlib.suppress(Exception):
+            self.query_one("#conversation", SelectableRichLog).clear_search_highlight()
         with contextlib.suppress(Exception):
             self.query_one("#composer", ComposerTextArea).focus()
 
@@ -5766,9 +6872,14 @@ class NoahCodeApp(App[None]):
             editor = [raw_editor]
         exe = Path(editor[0]).name.lower()
         cmd = list(editor)
-        if line_num is not None and exe in {"vi", "vim", "nvim", "nano", "code", "zed"}:
-            cmd.append(f"+{line_num}")
-        cmd.append(str(resolved))
+        if line_num is not None and exe in {"code", "code-insiders", "cursor", "windsurf"}:
+            cmd.extend(["--goto", f"{resolved}:{line_num}"])
+        elif line_num is not None and exe == "zed":
+            cmd.append(f"{resolved}:{line_num}")
+        elif line_num is not None and exe in {"vi", "vim", "nvim", "nano"}:
+            cmd.extend([f"+{line_num}", str(resolved)])
+        else:
+            cmd.append(str(resolved))
         try:
             self._run_external_editor(cmd)
         except Exception as exc:  # noqa: BLE001
@@ -6021,7 +7132,12 @@ class NoahCodeApp(App[None]):
             if name == "timeline":
                 composer.text = ""
                 self.close_suggestions()
-                self.action_activity_history()
+                self.action_message_timeline()
+                return
+            if name == "stash":
+                composer.text = ""
+                self.close_suggestions()
+                self._handle_tui_stash_command(composer, slash[1])
                 return
             if name == "context":
                 composer.text = ""
@@ -6075,9 +7191,70 @@ class NoahCodeApp(App[None]):
         finally:
             self._refresh_repository_snapshot()
 
+    def _handle_tui_stash_command(self, composer: ComposerTextArea, raw_args: str) -> None:
+        """Execute /stash directly against the workspace PromptStashStore and live composer."""
+
+        parts = raw_args.strip().split(None, 1) if raw_args.strip() else []
+        verb = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        store = self._prompt_stash
+        try:
+            if verb in {"list", "ls"}:
+                listing = store.format_list()
+                self._append_entry(TranscriptEntry("COMMAND", listing))
+                return
+            if verb == "push":
+                body = rest
+                if not body:
+                    self._show_notice("Usage: /stash push <text>", kind="error", temporary=True)
+                    return
+                pushed = store.push(body)
+                self._show_notice(
+                    f"Stashed prompt [{pushed.stash_id}] ({pushed.line_count} lines)",
+                    temporary=True,
+                )
+                return
+            if verb == "pop":
+                popped = store.pop(rest or 0)
+                if popped is None:
+                    self._show_notice("Prompt stash is empty", temporary=True)
+                    return
+                self._replace_composer_draft(popped.text)
+                self._show_notice(f"Popped stashed prompt [{popped.stash_id}]", temporary=True)
+                return
+            if verb == "apply":
+                applied = store.apply(rest or 0)
+                if applied is None:
+                    self._show_notice("Prompt stash is empty", temporary=True)
+                    return
+                self._replace_composer_draft(applied.text)
+                self._show_notice(f"Applied stashed prompt [{applied.stash_id}]", temporary=True)
+                return
+            if verb == "drop":
+                dropped = store.drop(rest or 0)
+                if dropped is None:
+                    self._show_notice("No matching stashed prompt", temporary=True)
+                    return
+                self._show_notice(f"Dropped stashed prompt [{dropped.stash_id}]", temporary=True)
+                return
+            if verb == "clear":
+                count = store.clear()
+                self._show_notice(f"Cleared {count} stashed prompt(s)", temporary=True)
+                return
+            self._show_notice(
+                "Usage: /stash [push TEXT | pop [ID] | list | apply [ID] | drop [ID] | clear]",
+                kind="error",
+                temporary=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._show_notice(f"Stash failed: {exc}", kind="error", temporary=True)
+
     def action_submit(self) -> None:
         composer = self.query_one("#composer", ComposerTextArea)
-        text = composer.text.strip()
+        raw_composer_text = composer.text
+        text = self._paste_chips.expand_and_clear(raw_composer_text).strip()
+        if self._input_context_signature is not None:
+            self._update_input_context()
         if not text:
             return
         if isinstance(self.screen, (ApprovalModal, QuestionModal)):
@@ -6143,6 +7320,16 @@ class NoahCodeApp(App[None]):
             self.close_suggestions()
             self.action_reasoning_setup()
             return
+        if self._agent_ready and slash is not None and slash[0] == "reasoning" and slash[1].strip().lower() == "cycle":
+            composer.text = ""
+            self.close_suggestions()
+            self.action_cycle_reasoning()
+            return
+        if slash is not None and slash[0] == "stash":
+            composer.text = ""
+            self.close_suggestions()
+            self._handle_tui_stash_command(composer, slash[1])
+            return
         if text == "/queue":
             composer.text = ""
             self.close_suggestions()
@@ -6151,7 +7338,7 @@ class NoahCodeApp(App[None]):
         if text == "/timeline":
             composer.text = ""
             self.close_suggestions()
-            self.action_activity_history()
+            self.action_message_timeline()
             return
         if text == "/context":
             composer.text = ""
@@ -6226,7 +7413,7 @@ class NoahCodeApp(App[None]):
         try:
             review = await self.host.diff_review()
         except Exception as exc:  # noqa: BLE001
-            self.notify(f"Review unavailable: {exc}", severity="error", markup=False)
+            self._show_notice(f"Review unavailable: {exc}", kind="error", temporary=True)
             return
         self.push_screen(DiffReviewScreen(self.host, review))
 

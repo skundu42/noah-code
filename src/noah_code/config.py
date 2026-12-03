@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from tomlkit.exceptions import TOMLKitError
 
 from noah_code.permission_modes import PermissionMode, permission_mode_flags
-from noah_code.themes import ThemeName, get_theme
+from noah_code.themes import AUTO_THEME_NAME, ThemeName, get_theme
 
 
 class ConfigError(Exception):
@@ -140,6 +140,9 @@ class UIConfig(BaseModel):
     show_reasoning: bool = False
     markdown: bool = True
     frontend: Literal["tui", "console"] = "tui"
+    favorite_models: list[str] = Field(default_factory=list)
+    recent_models: list[str] = Field(default_factory=list)
+    keybinds: dict[str, str | None] = Field(default_factory=dict)
 
 
 class UpdateConfig(BaseModel):
@@ -247,6 +250,7 @@ class NoahCodeConfig(BaseModel):
     enabled_skills: list[str] = Field(default_factory=list)
     mcp: dict[str, Any] = Field(default_factory=dict)
     ui: UIConfig = Field(default_factory=UIConfig)
+    keybinds: dict[str, str | None] = Field(default_factory=dict)
     updates: UpdateConfig = Field(default_factory=UpdateConfig)
     lsp: LSPConfig = Field(default_factory=LSPConfig)
     processes: ProcessConfig = Field(default_factory=ProcessConfig)
@@ -445,7 +449,12 @@ def user_permission_mode() -> PermissionMode | None:
     return "auto" if data.get("auto_approve") else "normal"
 
 
-def _save_user_setting(key: str, value: str | bool, *, table: str | None = None) -> Path:
+def _save_user_setting(
+    key: str,
+    value: str | bool | list[str],
+    *,
+    table: str | None = None,
+) -> Path:
     """Edit one setting without losing TOML syntax, comments, or other values."""
     return _save_user_settings({key: value}, table=table)
 
@@ -508,9 +517,26 @@ def save_user_reasoning_effort(effort: str) -> Path:
 
 
 def save_user_theme(theme: str) -> Path:
-    """Persist the UI theme."""
+    """Persist the UI theme (including ``"auto"`` and custom JSON themes)."""
 
-    return _save_user_setting("theme", get_theme(theme.strip().lower()).name, table="ui")
+    normalized = theme.strip().lower()
+    palette = get_theme(normalized)
+    persisted = AUTO_THEME_NAME if normalized == AUTO_THEME_NAME else palette.name
+    return _save_user_setting("theme", persisted, table="ui")
+
+
+def save_user_favorite_models(models: list[str]) -> Path:
+    """Persist the user's favorite model keys for the 1-step model picker."""
+
+    deduped = list(dict.fromkeys(item.strip() for item in models if item and item.strip()))
+    return _save_user_setting("favorite_models", deduped, table="ui")
+
+
+def save_user_recent_models(models: list[str], *, limit: int = 12) -> Path:
+    """Persist the user's most recently selected model keys."""
+
+    deduped = list(dict.fromkeys(item.strip() for item in models if item and item.strip()))[:limit]
+    return _save_user_setting("recent_models", deduped, table="ui")
 
 
 def save_user_animations(enabled: bool) -> Path:
@@ -548,13 +574,30 @@ def _load_toml(path: Path) -> dict[str, Any]:
 
 def _load_project_toml(path: Path) -> dict[str, Any]:
     data = _load_toml(path)
-    return {
-        key: value
-        for key, value in data.items()
-        if key in _PROJECT_CONFIG_KEYS
-        or key not in NoahCodeConfig.model_fields
-        or (key == "mode" and value == "plan")
-    }
+    filtered: dict[str, Any] = {}
+    for key, value in data.items():
+        if (
+            key in _PROJECT_CONFIG_KEYS
+            or key not in NoahCodeConfig.model_fields
+            or (key == "mode" and value == "plan")
+        ):
+            if key == "ui" and isinstance(value, dict) and "keybinds" in value:
+                value = {k: v for k, v in value.items() if k != "keybinds"}
+            filtered[key] = value
+    return filtered
+
+
+def effective_keybind_overrides(config: NoahCodeConfig) -> dict[str, str | None]:
+    """Return user leader keybind overrides merged from ``[ui.keybinds]`` and ``[keybinds]``."""
+
+    merged: dict[str, str | None] = {}
+    ui_kb = getattr(getattr(config, "ui", None), "keybinds", None)
+    if isinstance(ui_kb, dict):
+        merged.update(ui_kb)
+    root_kb = getattr(config, "keybinds", None)
+    if isinstance(root_kb, dict):
+        merged.update(root_kb)
+    return merged
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

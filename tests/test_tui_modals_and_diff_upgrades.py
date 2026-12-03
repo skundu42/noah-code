@@ -22,7 +22,6 @@ from pygments.styles import get_style_by_name  # type: ignore[import-untyped]
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.padding import Padding
-from rich.style import Style
 from rich.text import Text
 from textual.geometry import Offset
 from textual.selection import SELECT_ALL, Selection
@@ -137,14 +136,26 @@ def test_every_theme_palette_maps_to_verified_pygments_style() -> None:
 
 
 def test_role_renderable_passes_palette_code_theme_to_markdown() -> None:
-    entry = TranscriptEntry("NOAH", "```python\ndef hi() -> int:\n    return 1\n```", markdown=True)
+    from rich.console import Group
+    from rich.syntax import Syntax
+
+    entry = TranscriptEntry("NOAH", "Intro\n\n```python\ndef hi() -> int:\n    return 1\n```", markdown=True)
     for theme_name in ("atom-one-dark", "daylight", "high-contrast"):
         palette = THEMES[theme_name]
         group = _role_renderable(entry, palette)
-        md_padding = group.renderables[1]
-        md = getattr(md_padding, "renderable", None)
-        assert isinstance(md, Markdown)
-        assert md.code_theme == palette.code_theme
+        body_padding = group.renderables[1]
+        body = getattr(body_padding, "renderable", None)
+        assert isinstance(body, Group)
+        found_md = [r for r in body.renderables if isinstance(r, Markdown)]
+        found_syntax = [
+            child
+            for r in body.renderables
+            if isinstance(r, Group)
+            for child in r.renderables
+            if isinstance(child, Syntax)
+        ]
+        assert found_md and found_md[0].code_theme == palette.code_theme
+        assert found_syntax and found_syntax[0]._theme is not None
 
 
 # ---------------------------------------------------------------------------
@@ -258,25 +269,24 @@ def test_code_block_and_file_ref_registries_and_role_renderable_links() -> None:
     assert len(modals._CODE_BLOCK_REGISTRY) == 512
     assert get_registered_code_block(first_id) is None
 
-    # Verify NOAH copy action bar (single and multi-block)
+    # Verify NOAH per-block code headers (single and multi-block)
+    console = Console(width=120, force_terminal=True)
     single_entry = TranscriptEntry("NOAH", "```py\nx = 1\n```", markdown=True)
     single_group = _role_renderable(single_entry, THEMES["atom-one-dark"])
-    assert len(single_group.renderables) == 3
-    single_pad = single_group.renderables[2]
-    assert isinstance(single_pad, Padding) and isinstance(single_pad.renderable, Text)
-    single_bar = single_pad.renderable
-    assert "⎘ Copy code" in single_bar.plain
+    single_segs = list(console.render(single_group))
+    single_plain = "".join(seg.text for seg in single_segs)
+    assert "py · 1 line · Copy #1" in single_plain
     assert any(
-        "app.copy_code_id(" in str((span.style.meta or {}).get("@click", ""))
-        for span in single_bar.spans
-        if isinstance(span.style, Style)
+        "app.copy_code_id(" in str((seg.style.meta or {}).get("@click", ""))
+        for seg in single_segs
+        if seg.style is not None
     )
 
     multi_entry = TranscriptEntry("NOAH", markdown, markdown=True)
     multi_group = _role_renderable(multi_entry, THEMES["atom-one-dark"])
-    multi_pad = multi_group.renderables[2]
-    assert isinstance(multi_pad, Padding) and isinstance(multi_pad.renderable, Text)
-    assert "⎘ Copy block 1 · ⎘ Copy block 2" in multi_pad.renderable.plain
+    multi_plain = "".join(seg.text for seg in console.render(multi_group))
+    assert "python · 2 lines · Copy #1" in multi_plain
+    assert "bash · 1 line · Copy #2" in multi_plain
 
     # Verify path:line click links in ACTIVITY/ERROR while preserving activity_history
     act_entry = TranscriptEntry("ACTIVITY", "✗ Check src/noah_code/host.py:88 failed")
@@ -309,7 +319,7 @@ async def test_select_all_copy_remains_byte_identical_with_copy_code_bar(tmp_pat
         ui.render(HostEvent(HostEventKind.MESSAGE, reply))
         await pilot.pause()
         conv = app.query_one("#conversation", SelectableRichLog)
-        assert "⎘ Copy code" in _log_text(conv)
+        assert "Copy #1" in _log_text(conv)
         app.screen.selections = {conv: SELECT_ALL}
         await pilot.press("ctrl+shift+c")
         assert app.clipboard == reply

@@ -408,6 +408,7 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
             self._filtered = [(entry, ()) for entry in live_entries]
             return
 
+        tokens = [tok for tok in query.split() if tok]
         scored: list[tuple[tuple[float, int], ModelPickerEntry, tuple[int, ...]]] = []
         for idx, entry in enumerate(live_entries):
             label_match = fuzzy_match(query, entry.label)
@@ -421,21 +422,45 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
             section_name = self._effective_section(entry)
             fav_word = "favorite star" if entry.favorite else ""
             haystack = (
-                f"{entry.label} {entry.model_id} {entry.provider} {provider_text} "
+                f"{entry.provider}/{entry.model_id} {provider_text} {entry.label} "
+                f"{entry.model_id} {entry.provider} "
                 f"{ctx_badge} {reasoning_word} {entry.tag} {section_name} {fav_word}"
             )
             hay_match = fuzzy_match(query, haystack)
-            if label_match is None and hay_match is None:
+            token_score = float("-inf")
+            token_indices: list[int] = []
+            if len(tokens) > 1:
+                all_ok = True
+                total_score = 0.0
+                for tok in tokens:
+                    lm = fuzzy_match(tok, entry.label)
+                    hm = fuzzy_match(tok, haystack)
+                    if lm is None and hm is None:
+                        all_ok = False
+                        break
+                    if lm is not None:
+                        total_score += lm.score + 12.0
+                        token_indices.extend(lm.indices)
+                    elif hm is not None:
+                        total_score += hm.score
+                if all_ok:
+                    token_score = total_score
+            if label_match is None and hay_match is None and token_score == float("-inf"):
                 continue
             best_score = max(
                 label_match.score + 20.0 if label_match is not None else float("-inf"),
                 hay_match.score if hay_match is not None else float("-inf"),
+                token_score,
             )
             if entry.favorite:
                 best_score += 8.0
             if entry.recent:
                 best_score += 4.0
-            indices = label_match.indices if label_match is not None else ()
+            indices = (
+                label_match.indices
+                if label_match is not None
+                else tuple(sorted(set(token_indices)))
+            )
             scored.append(((-best_score, idx), entry, indices))
 
         scored.sort(key=lambda item: item[0])
@@ -540,10 +565,13 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
             section = self._effective_section(entry)
             grouped.setdefault(section, []).append((entry, indices))
 
-        ordered_sections = sorted(
-            grouped,
-            key=lambda sec: (_SECTION_ORDER.get(sec, len(MODEL_SECTIONS)), sec.lower()),
-        )
+        if self._query.strip():
+            ordered_sections = list(grouped.keys())
+        else:
+            ordered_sections = sorted(
+                grouped,
+                key=lambda sec: (_SECTION_ORDER.get(sec, len(MODEL_SECTIONS)), sec.lower()),
+            )
 
         options: list[Option] = []
         opt_idx = 0

@@ -74,40 +74,17 @@ async def test_quick_coding_models_picker_selects_openrouter_model_without_typin
     app = NoahCodeApp(host, TextualUI())
 
     async with app.run_test(size=(120, 34)) as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         await pilot.press("ctrl+l")
         await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
+        assert isinstance(app.screen, QuickModelPickerModal)
 
-        # Compatibility contract: ordered_infos remain at indices 0..len-1, quick pick sits right above __advanced__.
-        top_ids = [row[0] for row in app.screen._rows]
-        assert top_ids == [
-            "provider:openai",
-            "provider:openrouter",
-            "__coding_models__",
-            "__advanced__",
-        ]
-
-        app.screen.query_one("#picker-filter", Input).value = "Popular coding"
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-
-        assert isinstance(app.screen, FilteredPicker)
-        assert "POPULAR CODING MODELS" in str(
-            app.screen.query_one("#picker-title", Static).render()
-        )
-
-        # Filter to an OpenRouter coding flagship and select with Enter (zero model ID typing).
-        app.screen.query_one("#picker-filter", Input).value = "openrouter claude-sonnet-5.5"
+        # Filter to an OpenRouter coding flagship and select with Enter in 1 step (zero model ID typing).
+        app.screen.query_one("#model-picker-filter", Input).value = "openrouter claude-sonnet-5.5"
         await pilot.pause()
         assert app.screen._filtered
-        assert app.screen._filtered[0][0] == "quick:openrouter:anthropic/claude-sonnet-5.5"
-        await pilot.press("enter")
-        await pilot.pause()
-
-        # Straight to reasoning effort since OpenRouter is configured.
-        assert isinstance(app.screen, FilteredPicker)
-        assert "REASONING" in str(app.screen.query_one("#picker-title", Static).render())
+        assert app.screen._filtered[0][0].key == "openrouter:anthropic/claude-sonnet-5.5"
         await pilot.press("enter")
         for _ in range(20):
             if host.configure_provider.await_count:
@@ -160,16 +137,26 @@ async def test_quick_coding_models_prompts_masked_key_when_unconfigured_and_open
     app = NoahCodeApp(host, TextualUI())
 
     async with app.run_test(size=(120, 34)) as pilot:
-        # 1. Verify Ctrl+P action_coding_models + masked API key flow without typing model ID.
+        from noah_code.ui.model_picker import QuickModelPickerModal
+        from noah_code.ui.palette import CommandPaletteModal
+
+        # 1. Verify Ctrl+P quick model picker + masked API key flow without typing model ID.
         await pilot.press("ctrl+p")
         await pilot.pause()
-        app.screen.query_one("#picker-filter", Input).value = "Popular coding models"
+        assert isinstance(app.screen, CommandPaletteModal)
+        app.screen.query_one("#palette-filter", Input).value = "Switch model"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
+        # With zero configured providers, opens provider wizard; jump into __coding_models__ quick picker.
+        if isinstance(app.screen, FilteredPicker):
+            app.screen.query_one("#picker-filter", Input).value = "Popular coding"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
 
-        assert isinstance(app.screen, FilteredPicker)
-        app.screen.query_one("#picker-filter", Input).value = "openrouter gpt-5.3-codex"
+        assert isinstance(app.screen, QuickModelPickerModal)
+        app.screen.query_one("#model-picker-filter", Input).value = "openrouter gpt-5.3-codex"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
@@ -178,13 +165,6 @@ async def test_quick_coding_models_prompts_masked_key_when_unconfigured_and_open
         key_input = app.screen.query_one("#prompt-input", Input)
         assert key_input.password is True
         key_input.value = "sk-or-secret-token"
-        await pilot.press("enter")
-        for _ in range(20):
-            if host.set_provider_api_key.await_count:
-                break
-            await pilot.pause()
-
-        assert isinstance(app.screen, FilteredPicker)
         await pilot.press("enter")
         for _ in range(20):
             if host.configure_provider.await_count:
@@ -200,9 +180,11 @@ async def test_quick_coding_models_prompts_masked_key_when_unconfigured_and_open
 
         # 2. Verify _pick_provider_model keeps curated order, badges active model, and shows OpenRouter filter hint.
         host.list_provider_infos.return_value[0].configured = True
-        await pilot.press("ctrl+l")
+        app.action_providers()
         await pilot.pause()
-        await pilot.press("enter")  # Row 0 = OpenRouter
+        app.screen.query_one("#picker-filter", Input).value = "OpenRouter"
+        await pilot.pause()
+        await pilot.press("enter")
         await pilot.pause()
 
         assert isinstance(app.screen, FilteredPicker)
@@ -798,7 +780,7 @@ async def test_mcp_smart_add_fallback_subagent_overflow_and_resume_filter_typing
         # 4. Typing non-empty filter text in ResumeSessionPicker allows typing digits ('2') without premature jump.
         await pilot.press("ctrl+p")
         await pilot.pause()
-        app.screen.query_one("#picker-filter", Input).value = "Resume recent chat"
+        app.screen.query_one("#palette-filter", Input).value = "Resume recent chat"
         await pilot.pause()
         await pilot.press("enter")
         for _ in range(20):

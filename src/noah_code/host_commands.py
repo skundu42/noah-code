@@ -15,7 +15,7 @@ from noah_code.config import REASONING_EFFORTS
 from noah_code.events import HostEvent, HostEventKind
 from noah_code.redaction import safe_error_message
 from noah_code.steer import SAFE_SLASH_WHILE_BUSY
-from noah_code.themes import THEME_NAMES, get_theme
+from noah_code.themes import AUTO_THEME_NAME, available_themes, get_theme
 from noah_code.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -118,8 +118,32 @@ class HostCommandsMixin:
         def list_skill_infos(self) -> list[Any]: ...
         def add_skill_from_path(self, path: str) -> Any: ...
         async def diff_review(self) -> Any: ...
-        async def undo_last_turn_async(self, *, use_checkpoint: bool = False) -> str: ...
+        async def undo_last_turn_async(
+            self,
+            *,
+            use_checkpoint: bool = False,
+            rewind_conversation: bool = False,
+        ) -> str: ...
         async def redo_last_turn_async(self) -> str: ...
+        async def restore_checkpoint_async(self, ref_or_seq: str | int) -> Any: ...
+        async def fork_session_at(
+            self,
+            session_id: str | None = None,
+            *,
+            turn: int | None = None,
+            before_event_order: int | None = None,
+            up_to_event_order: int | None = None,
+            title: str | None = None,
+        ) -> SessionMeta: ...
+        async def export_session(
+            self,
+            fmt: str = "md",
+            output_path: str | None = None,
+            *,
+            session_id: str | None = None,
+        ) -> tuple[str, Path | None]: ...
+        def prompt_stash_store(self) -> Any: ...
+        async def cycle_reasoning_effort_async(self, *, reverse: bool = False) -> Any: ...
         async def _persist_async(self) -> None: ...
         async def _run_lifecycle(self, event: str, **metadata: Any) -> None: ...
         async def _run_user_turn(
@@ -766,7 +790,8 @@ class HostCommandsMixin:
         if name == "theme":
             requested = args.strip().lower()
             if not requested:
-                choices = ", ".join(THEME_NAMES)
+                catalog = available_themes()
+                choices = ", ".join((AUTO_THEME_NAME, *catalog.keys()))
                 self.ui.render(
                     HostEvent(
                         HostEventKind.STATUS,
@@ -775,16 +800,20 @@ class HostCommandsMixin:
                 )
                 return "handled"
             try:
-                selected = get_theme(requested).name
+                palette = get_theme(requested)
             except ValueError as exc:
                 self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
                 return "handled"
+            selected = AUTO_THEME_NAME if requested == AUTO_THEME_NAME else palette.name
             path = await asyncio.to_thread(_host_mod.save_user_theme, selected)
             self.config.ui.theme = selected
+            label = (
+                f"auto ({palette.name})" if selected == AUTO_THEME_NAME else selected
+            )
             self.ui.render(
                 HostEvent(
                     HostEventKind.STATUS,
-                    f"theme set to {selected} in {path}",
+                    f"theme set to {label} in {path}",
                     meta={"kind": "theme", "theme": selected},
                 )
             )
@@ -991,11 +1020,31 @@ class HostCommandsMixin:
                     )
                 )
                 return "handled"
+            if requested in {"cycle", "next", "prev", "previous"}:
+                try:
+                    cycled = await self.cycle_reasoning_effort_async(
+                        reverse=requested in {"prev", "previous"}
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
+                    return "handled"
+                if make_global:
+                    path = await asyncio.to_thread(_host_mod.save_user_reasoning_effort, cycled.effort)
+                    self.config.reasoning_effort = cycled.effort
+                    self.ui.render(
+                        HostEvent(
+                            HostEventKind.STATUS,
+                            f"{cycled.toast} · saved in {path}",
+                        )
+                    )
+                else:
+                    self.ui.render(HostEvent(HostEventKind.STATUS, cycled.toast))
+                return "handled"
             if requested not in REASONING_EFFORTS:
                 self.ui.render(
                     HostEvent(
                         HostEventKind.ERROR,
-                        "usage: /reasoning [--global] [default|none|minimal|low|medium|high|xhigh]",
+                        "usage: /reasoning [--global] [cycle|default|none|minimal|low|medium|high|xhigh]",
                     )
                 )
                 return "handled"
@@ -1283,9 +1332,29 @@ class HostCommandsMixin:
             self.ui.render(HostEvent(HostEventKind.DIFF_REVIEW, text, meta={"review": review}))
             return "handled"
         if name == "undo":
-            use_checkpoint = args.strip().lower() in {"--checkpoint", "checkpoint"}
+            tokens = [tok.lower() for tok in shlex.split(args)] if args.strip() else []
+            use_checkpoint = any(tok in {"--checkpoint", "checkpoint"} for tok in tokens)
+            rewind_conversation = any(
+                tok in {"--conversation", "conversation", "-c"} for tok in tokens
+            )
+            unknown = [
+                tok
+                for tok in tokens
+                if tok not in {"--checkpoint", "checkpoint", "--conversation", "conversation", "-c"}
+            ]
+            if unknown:
+                self.ui.render(
+                    HostEvent(
+                        HostEventKind.ERROR,
+                        "usage: /undo [--checkpoint] [--conversation]",
+                    )
+                )
+                return "handled"
             try:
-                status = await self.undo_last_turn_async(use_checkpoint=use_checkpoint)
+                status = await self.undo_last_turn_async(
+                    use_checkpoint=use_checkpoint,
+                    rewind_conversation=rewind_conversation,
+                )
                 self.ui.render(HostEvent(HostEventKind.STATUS, status))
             except Exception as exc:  # noqa: BLE001
                 self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
@@ -1305,6 +1374,25 @@ class HostCommandsMixin:
             if manager is None:
                 self.ui.render(_command_output("(no checkpoint manager for this session)"))
                 return "handled"
+            cp_parts = shlex.split(args) if args.strip() else []
+            if cp_parts and cp_parts[0].lower() == "restore":
+                if len(cp_parts) != 2:
+                    self.ui.render(
+                        HostEvent(HostEventKind.ERROR, "usage: /checkpoints restore REF")
+                    )
+                    return "handled"
+                try:
+                    restored = await self.restore_checkpoint_async(cp_parts[1])
+                except Exception as exc:  # noqa: BLE001
+                    self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
+                    return "handled"
+                self.ui.render(HostEvent(HostEventKind.STATUS, restored.message))
+                return "handled"
+            if cp_parts and cp_parts[0].lower() not in {"list", "ls"}:
+                self.ui.render(
+                    HostEvent(HostEventKind.ERROR, "usage: /checkpoints [list | restore REF]")
+                )
+                return "handled"
             entries = await asyncio.to_thread(manager.list)
             if not entries:
                 enabled = self.config.checkpoints.enabled
@@ -1316,8 +1404,129 @@ class HostCommandsMixin:
                 + (f" {entry['label']}" if entry["label"] else "")
                 for entry in entries
             ]
-            text = "\n".join(rows) + "\n\nRestore with: noah checkpoints restore REF"
+            text = "\n".join(rows) + "\n\nRestore with: /checkpoints restore REF"
             self.ui.render(_command_output(text))
+            return "handled"
+        if name == "fork":
+            raw_arg = args.strip()
+            turn_num: int | None = None
+            if raw_arg:
+                cleaned_turn = raw_arg.lstrip("#")
+                if not cleaned_turn.isdigit():
+                    self.ui.render(HostEvent(HostEventKind.ERROR, "usage: /fork [TURN]"))
+                    return "handled"
+                turn_num = int(cleaned_turn)
+            try:
+                forked = await self.fork_session_at(turn=turn_num)
+            except Exception as exc:  # noqa: BLE001
+                self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
+                return "handled"
+            suffix = f" at turn #{turn_num}" if turn_num is not None else ""
+            self.ui.render(
+                HostEvent(
+                    HostEventKind.STATUS,
+                    f"forked session {forked.session_id[:8]} · {forked.title}{suffix}",
+                )
+            )
+            return "handled"
+        if name == "export":
+            try:
+                export_parts = shlex.split(args) if args.strip() else []
+            except ValueError as exc:
+                self.ui.render(HostEvent(HostEventKind.ERROR, f"export argument error: {exc}"))
+                return "handled"
+            fmt = "md"
+            output_path: str | None = None
+            if len(export_parts) == 1:
+                if export_parts[0].lower() in {"md", "markdown", "json"}:
+                    fmt = export_parts[0].lower()
+                else:
+                    output_path = export_parts[0]
+                    if output_path.lower().endswith(".json"):
+                        fmt = "json"
+            elif len(export_parts) == 2:
+                fmt = export_parts[0].lower()
+                output_path = export_parts[1]
+            elif len(export_parts) > 2:
+                self.ui.render(
+                    HostEvent(HostEventKind.ERROR, "usage: /export [md|json] [PATH]")
+                )
+                return "handled"
+            try:
+                content, written_path = await self.export_session(fmt, output_path)
+            except Exception as exc:  # noqa: BLE001
+                self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
+                return "handled"
+            if written_path is not None:
+                self.ui.render(
+                    HostEvent(
+                        HostEventKind.STATUS,
+                        f"exported session ({fmt}) to {written_path}",
+                    )
+                )
+            else:
+                self.ui.render(_command_output(content))
+            return "handled"
+        if name == "stash":
+            stash_store = self.prompt_stash_store()
+            raw = args.strip()
+            parts = raw.split(None, 1) if raw else []
+            verb = parts[0].lower() if parts else "list"
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            try:
+                if verb in {"list", "ls"}:
+                    self.ui.render(_command_output(await asyncio.to_thread(stash_store.format_list)))
+                elif verb == "push":
+                    if not rest:
+                        self.ui.render(HostEvent(HostEventKind.ERROR, "usage: /stash push TEXT"))
+                        return "handled"
+                    entry = await asyncio.to_thread(stash_store.push, rest)
+                    self.ui.render(
+                        HostEvent(
+                            HostEventKind.STATUS,
+                            f"stashed prompt [{entry.stash_id}] ({entry.line_count} lines)",
+                        )
+                    )
+                elif verb == "pop":
+                    entry = await asyncio.to_thread(stash_store.pop, rest or 0)
+                    if entry is None:
+                        self.ui.render(HostEvent(HostEventKind.ERROR, "no matching stashed prompt"))
+                        return "handled"
+                    self.ui.render(_command_output(entry.text))
+                elif verb == "apply":
+                    entry = await asyncio.to_thread(stash_store.apply, rest or 0)
+                    if entry is None:
+                        self.ui.render(HostEvent(HostEventKind.ERROR, "no matching stashed prompt"))
+                        return "handled"
+                    self.ui.render(_command_output(entry.text))
+                elif verb == "drop":
+                    entry = await asyncio.to_thread(stash_store.drop, rest or 0)
+                    if entry is None:
+                        self.ui.render(HostEvent(HostEventKind.ERROR, "no matching stashed prompt"))
+                        return "handled"
+                    self.ui.render(
+                        HostEvent(
+                            HostEventKind.STATUS,
+                            f"dropped stashed prompt [{entry.stash_id}]",
+                        )
+                    )
+                elif verb == "clear":
+                    count = await asyncio.to_thread(stash_store.clear)
+                    self.ui.render(
+                        HostEvent(
+                            HostEventKind.STATUS,
+                            f"cleared {count} stashed prompt(s)",
+                        )
+                    )
+                else:
+                    self.ui.render(
+                        HostEvent(
+                            HostEventKind.ERROR,
+                            "usage: /stash [push TEXT | pop [ID] | list | apply [ID] | drop [ID] | clear]",
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
             return "handled"
         if name == "compact":
             self._require_review_idle()

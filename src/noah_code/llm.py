@@ -411,6 +411,19 @@ class ResilientLLM(UnifiedLLM):
     def context_window(self) -> Any:
         return getattr(self.active_client, "context_window", None)
 
+    @property
+    def capabilities(self) -> ModelCapabilities | None:
+        caps = (
+            getattr(self.active_client, "_model_capabilities", None)
+            or getattr(self.active_client, "capabilities", None)
+            or getattr(self.active_client, "model_capabilities", None)
+        )
+        return caps if isinstance(caps, ModelCapabilities) else None
+
+    @property
+    def model_capabilities(self) -> ModelCapabilities | None:
+        return self.capabilities
+
     def get_context_limits(
         self, overrides: dict[str, Any] | None = None, *, fallback_reserve: int = 0
     ) -> Any:

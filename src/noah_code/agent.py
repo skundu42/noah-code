@@ -109,6 +109,24 @@ def _resolve_model_name(config: NoahCodeConfig, llm: Any) -> str:
     return (config.model or "").strip()
 
 
+def _llm_capabilities(llm: Any) -> Any:
+    """Return attached ModelCapabilities from any wrapped or raw LLM client."""
+
+    seen: set[int] = set()
+    current = llm
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        caps = (
+            getattr(current, "_model_capabilities", None)
+            or getattr(current, "capabilities", None)
+            or getattr(current, "model_capabilities", None)
+        )
+        if caps is not None:
+            return caps
+        current = getattr(current, "_inner", None)
+    return None
+
+
 def _effective_context_window(config: NoahCodeConfig, llm: Any) -> int | None:
     """Resolve the best available context window, staying compatible with optional capabilities."""
 
@@ -116,7 +134,7 @@ def _effective_context_window(config: NoahCodeConfig, llm: Any) -> int | None:
     if isinstance(raw_cw, int) and not isinstance(raw_cw, bool) and raw_cw > 0:
         return raw_cw
 
-    caps = getattr(llm, "capabilities", None)
+    caps = _llm_capabilities(llm)
     cap_cw = getattr(caps, "context_window", None) if caps is not None else None
     if isinstance(cap_cw, int) and not isinstance(cap_cw, bool) and cap_cw > 0:
         return cap_cw
@@ -153,7 +171,7 @@ def _effective_context_window(config: NoahCodeConfig, llm: Any) -> int | None:
 def _is_small_or_local_model(config: NoahCodeConfig, llm: Any) -> bool:
     """Detect small-context (<= 32k) or local models needing leaner prompts and extra retries."""
 
-    caps = getattr(llm, "capabilities", None)
+    caps = _llm_capabilities(llm)
     tier = getattr(caps, "model_tier", None) if caps is not None else None
     if isinstance(tier, str) and tier.lower() in {"small", "local"}:
         return True
@@ -1690,6 +1708,20 @@ class CodingAgent(InteractiveAgent):
     @property
     def journal(self) -> SnapshotJournal:
         return self._journal
+
+    @hidden
+    @property
+    def model_capabilities(self) -> Any:
+        caps = _llm_capabilities(getattr(self, "_llm", None))
+        if caps is not None:
+            return caps
+        with suppress(Exception):
+            from noah_code.model_catalog import resolve_model_capabilities
+
+            return resolve_model_capabilities(
+                _resolve_model_name(self._config, getattr(self, "_llm", None))
+            )
+        return None
 
     @hidden
     def set_mode(self, mode: Literal["build", "plan"]) -> None:

@@ -41,8 +41,8 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
     ),
     CommandSpec(
         "reasoning",
-        "Show or set reasoning effort for compatible models",
-        "reasoning [EFFORT | --global EFFORT]",
+        "Show, cycle, or set reasoning effort for compatible models",
+        "reasoning [cycle | EFFORT | --global EFFORT]",
     ),
     CommandSpec(
         "providers",
@@ -79,7 +79,7 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
     CommandSpec("status", "Show mode/model/session/context"),
     CommandSpec("context", "Inspect files, instructions, memory, and attachments in context"),
     CommandSpec("health", "Show durable runtime health"),
-    CommandSpec("checkpoints", "List rolling Git worktree checkpoints"),
+    CommandSpec("checkpoints", "List or restore rolling Git worktree checkpoints", "checkpoints [restore REF]"),
     CommandSpec("tokens", "Show token, cache, cost, and latency usage"),
     CommandSpec(
         "efficiency",
@@ -87,7 +87,11 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
         "efficiency [fast|balanced|deep]",
     ),
     CommandSpec("diff", "Review staged and unstaged changes"),
-    CommandSpec("undo", "Undo last WorkspaceTools turn"),
+    CommandSpec(
+        "undo",
+        "Undo last turn (or --checkpoint / --conversation)",
+        "undo [--checkpoint|--conversation]",
+    ),
     CommandSpec("redo", "Redo last undone turn"),
     CommandSpec("agents", "List built-in and markdown subagents"),
     CommandSpec("tasks", "Inspect, cancel, or continue a persistent child task",
@@ -98,13 +102,24 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
         "team [build|review|investigate] [OBJECTIVE]",
     ),
     CommandSpec("work", "Show live agent, terminal, and background-job work"),
-    CommandSpec("timeline", "Inspect the current task timeline"),
+    CommandSpec("timeline", "Inspect message timeline, jump, fork, or restore checkpoints"),
     CommandSpec("queue", "Inspect and manage queued prompts and attachments"),
     CommandSpec("terminals", "List persistent terminal sessions"),
     CommandSpec("attach", "Attach a workspace file or image to the next turn", "attach [PATH]"),
     CommandSpec("skills", "Search skills or add a compatible skill folder", "skills [add PATH]"),
     CommandSpec("mcp", "Search, connect, or add MCP servers", "mcp [connect|add]"),
     CommandSpec("trace", "Show tracing destination"),
+    CommandSpec("fork", "Fork the session at HEAD or a specific turn", "fork [TURN]"),
+    CommandSpec(
+        "export",
+        "Export the current session to Markdown or JSON",
+        "export [md|json] [PATH]",
+    ),
+    CommandSpec(
+        "stash",
+        "Save, list, apply, pop, or drop prompt drafts",
+        "stash [push|pop|list|apply|drop]",
+    ),
     CommandSpec("exit", "Exit Noah Code"),
 ]
 
@@ -149,6 +164,9 @@ _COMMAND_CATEGORIES = {
     "terminals": "Work",
     "skills": "Extensions",
     "mcp": "Extensions",
+    "fork": "Session",
+    "export": "Session",
+    "stash": "Project",
     "exit": "General",
 }
 

@@ -106,7 +106,31 @@ def _style_strip_span(strip: Strip, start: int, end: int, style: Style) -> Strip
 
 
 class SelectableRichLog(RichLog):
-    """A RichLog whose rendered lines participate in Textual text selection."""
+    """A RichLog whose rendered lines participate in Textual text selection and search highlights."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._search_query = ""
+        self._search_active_row = -1
+
+    def set_search_highlight(self, query: str, *, active_row: int = -1) -> None:
+        """Apply live search highlighting across rendered rows without rewriting transcript lines."""
+
+        cleaned = (query or "").strip()
+        if cleaned == self._search_query and active_row == self._search_active_row:
+            return
+        self._search_query = cleaned
+        self._search_active_row = active_row
+        self.refresh()
+
+    def clear_search_highlight(self) -> None:
+        """Remove active Ctrl+F search highlights."""
+
+        if not self._search_query and self._search_active_row < 0:
+            return
+        self._search_query = ""
+        self._search_active_row = -1
+        self.refresh()
 
     def get_selection(self, selection: Selection) -> tuple[str, str]:
         if not self.lines:
@@ -179,6 +203,16 @@ class SelectableRichLog(RichLog):
         scroll_x, scroll_y = self.scroll_offset
         line_y = scroll_y + y
         strip = strip.apply_offsets(scroll_x, line_y)
+        palette = getattr(self.app, "theme_palette", None)
+        if self._search_query:
+            from noah_code.ui.transcript import highlight_strip_matches
+
+            strip = highlight_strip_matches(
+                strip,
+                self._search_query,
+                is_active=(line_y == self._search_active_row),
+                palette=palette if isinstance(palette, ThemePalette) else None,
+            )
         selection = self.text_selection
         if selection is None:
             return strip
@@ -186,7 +220,6 @@ class SelectableRichLog(RichLog):
         if span is None:
             return strip
         start, end = span
-        palette = getattr(self.app, "theme_palette", None)
         canvas = getattr(palette, "canvas", "#101012")
         accent = getattr(palette, "accent", "#b8a9ff")
         highlight = Style(color=canvas, bgcolor=accent, bold=True)
@@ -204,10 +237,27 @@ class TranscriptEntry:
     text: str
     markdown: bool = False
     event_id: str | None = None
+    activity_id: str | None = None
+    diff_path: str = ""
+    edit_diff: str = ""
+    added_lines: int = 0
+    removed_lines: int = 0
+    edit_diffs: tuple[tuple[str, str, int, int], ...] = ()
+    reasoning_collapsed: bool = False
 
     @property
-    def meta_key(self) -> tuple[bool, str | None]:
-        return (self.markdown, self.event_id)
+    def meta_key(self) -> tuple[object, ...]:
+        return (
+            self.markdown,
+            self.event_id,
+            self.activity_id,
+            self.diff_path,
+            self.edit_diff,
+            self.added_lines,
+            self.removed_lines,
+            self.edit_diffs,
+            self.reasoning_collapsed,
+        )
 
 
 @dataclass
@@ -382,6 +432,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         "NOAH": palette.success,
         "COMMAND": palette.text,
         "ACTIVITY": palette.error if entry.text.startswith("✗") else palette.muted,
+        "REASONING": palette.muted,
         "ERROR": palette.error,
         "SUMMARY": palette.accent,
         "STATUS": palette.muted,
@@ -392,25 +443,76 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         "NOAH": "▌ Noah",
         "COMMAND": "▌ Command output",
         "ACTIVITY": "  Activity",
+        "REASONING": "  Thinking",
         "ERROR": "▌ Error",
         "SUMMARY": "▌ Summary",
         "STATUS": "  ·",
         "RECEIPT": "  ✓",
     }
+    if entry.role == "REASONING":
+        from noah_code.ui.transcript import render_reasoning_panel
+
+        panel = render_reasoning_panel(
+            entry.text,
+            collapsed=entry.reasoning_collapsed,
+            palette=palette,
+        )
+        return Group(Padding(panel, (0, 0, 1, 2)))
     if entry.role in {"ACTIVITY", "STATUS", "RECEIPT"}:
         text = Text(entry.text, style=colors[entry.role])
         if entry.role == "ACTIVITY":
-            text.stylize(Style(meta={"@click": "app.activity_history"}))
+            click_target = (
+                f"app.activity_history({entry.activity_id!r})"
+                if entry.activity_id
+                else "app.activity_history"
+            )
+            text.stylize(Style(meta={"@click": click_target}))
         elif entry.role == "RECEIPT" and "/diff" in entry.text:
             text.stylize(Style(meta={"@click": "app.review_changes"}))
         if entry.role in {"ACTIVITY", "STATUS"}:
             _stylize_file_refs(text)
+        diff_specs: list[tuple[str, str, int, int]] = []
+        if entry.edit_diffs:
+            diff_specs.extend(
+                (path, diff_text, added, removed)
+                for path, diff_text, added, removed in entry.edit_diffs
+                if diff_text and diff_text.strip()
+            )
+        elif entry.edit_diff and entry.edit_diff.strip():
+            diff_specs.append(
+                (entry.diff_path or "file", entry.edit_diff, entry.added_lines, entry.removed_lines)
+            )
+        if diff_specs:
+            from noah_code.ui.transcript import render_inline_edit_diff
+
+            parts: list[Any] = [Padding(text, (0, 0, 0, 2))]
+            for idx, (diff_path, diff_text, added, removed) in enumerate(diff_specs[:4]):
+                bottom_pad = 1 if idx == len(diff_specs[:4]) - 1 else 0
+                parts.append(
+                    Padding(
+                        render_inline_edit_diff(
+                            diff_path,
+                            diff_text,
+                            added=added,
+                            removed=removed,
+                            max_lines=16,
+                            palette=palette,
+                        ),
+                        (0, 0, bottom_pad, 2),
+                    )
+                )
+            return Group(*parts)
         return Group(Padding(text, (0, 0, 1, 2)))
     label = Text(
         labels.get(entry.role, entry.role),
         style=f"bold {colors.get(entry.role, palette.muted)}",
     )
     if entry.markdown:
+        if entry.role == "NOAH":
+            from noah_code.ui.transcript import render_markdown_with_code_headers
+
+            rendered = render_markdown_with_code_headers(entry.text, palette=palette)
+            return Group(label, Padding(rendered.renderable, (0, 0, 1, 2)))
         normalized = _normalize_markdown(entry.text)
         body: Any = Markdown(
             normalized,
@@ -418,23 +520,6 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
             hyperlinks=True,
             style=palette.text,
         )
-        if entry.role == "NOAH":
-            blocks = extract_fenced_code_blocks(normalized)[:4]
-            if blocks:
-                copy_bar = Text(style=palette.muted)
-                for idx, code in enumerate(blocks, start=1):
-                    if idx > 1:
-                        copy_bar.append(" · ", style=palette.muted)
-                    block_id = register_code_block(code)
-                    btn_label = "⎘ Copy code" if len(blocks) == 1 else f"⎘ Copy block {idx}"
-                    copy_bar.append(
-                        btn_label,
-                        style=Style(
-                            color=palette.muted,
-                            meta={"@click": f"app.copy_code_id('{block_id}')"},
-                        ),
-                    )
-                return Group(label, Padding(body, (0, 0, 0, 2)), Padding(copy_bar, (0, 0, 1, 2)))
     else:
         body = Text(entry.text, style=palette.text)
         if entry.role in {"ERROR", "COMMAND"}:
@@ -572,10 +657,53 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
         Binding("d", "toggle_details", "Details", show=True),
     ]
 
-    def __init__(self, request: ApprovalRequest) -> None:
+    def __init__(
+        self,
+        request: ApprovalRequest,
+        *,
+        diff_preview: str = "",
+        diff_path: str = "",
+    ) -> None:
         super().__init__()
         self.request = request
         self._details_expanded = False
+        self._explicit_diff_preview = diff_preview
+        self._explicit_diff_path = diff_path
+
+    def _resolve_edit_diff_preview(self) -> tuple[str, str, int, int] | None:
+        decision = self.request.decision
+        meta = getattr(self.request, "meta", None)
+        meta_dict = meta if isinstance(meta, dict) else {}
+        diff_text = (
+            self._explicit_diff_preview
+            or str(getattr(self.request, "edit_diff", "") or "")
+            or str(getattr(self.request, "diff_preview", "") or "")
+            or str(meta_dict.get("edit_diff") or meta_dict.get("diff_preview") or "")
+            or str(getattr(decision, "edit_diff", "") or "")
+            or str(getattr(decision, "diff_preview", "") or "")
+        ).strip()
+        if not diff_text:
+            return None
+        path = (
+            self._explicit_diff_path
+            or str(getattr(self.request, "diff_path", "") or "")
+            or str(meta_dict.get("diff_path") or "")
+            or str(getattr(decision, "diff_path", "") or "")
+            or decision.target
+        )
+        added = int(
+            getattr(self.request, "added_lines", 0)
+            or meta_dict.get("added_lines", 0)
+            or getattr(decision, "added_lines", 0)
+            or 0
+        )
+        removed = int(
+            getattr(self.request, "removed_lines", 0)
+            or meta_dict.get("removed_lines", 0)
+            or getattr(decision, "removed_lines", 0)
+            or 0
+        )
+        return (path, diff_text, added, removed)
 
     def compose(self) -> ComposeResult:
         palette = getattr(self.app, "theme_palette", THEMES["atom-one-dark"])
@@ -588,12 +716,28 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
             "task": "Allow agent delegation?",
             "external_directory": "Allow access outside the workspace?",
         }.get(decision.category, f"Allow {category} request?")
+        diff_info = self._resolve_edit_diff_preview()
         with Vertical(id="approval-dialog"):
             yield Label(title, id="approval-title")
             if decision.elevated_floor:
                 yield Static("Elevated-risk action", id="approval-risk")
             with VerticalScroll(id="approval-scroll"):
                 yield Static(Text(decision.target, style=palette.text), id="approval-body")
+                if diff_info is not None:
+                    from noah_code.ui.transcript import render_inline_edit_diff
+
+                    d_path, d_text, d_added, d_removed = diff_info
+                    yield Static(
+                        render_inline_edit_diff(
+                            d_path,
+                            d_text,
+                            added=d_added,
+                            removed=d_removed,
+                            max_lines=14,
+                            palette=palette,
+                        ),
+                        id="approval-diff-preview",
+                    )
             with VerticalScroll(id="approval-scope-scroll"):
                 yield Static(
                     Text.assemble(
@@ -639,8 +783,10 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
         available = max(3, int(rows * 0.9) - fixed)
         scope_rows = min(3, max(1, available // 3))
         details_rows = min(5, max(1, available // 3)) if self._details_expanded else 0
+        has_diff = self._resolve_edit_diff_preview() is not None
+        base_target_cap = 14 if has_diff else (10 if self._details_expanded else 3)
         target_rows = min(
-            10 if self._details_expanded else 3,
+            base_target_cap,
             max(1, available - scope_rows - details_rows),
         )
         self.query_one("#approval-scroll").styles.max_height = target_rows
@@ -1455,7 +1601,11 @@ class QueueManagerScreen(ModalScreen[None]):
             )
 
     def on_mount(self) -> None:
+        self.set_class(self.app.size.width < 100, "narrow")
         self._refresh()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 100, "narrow")
 
     def _pending_paths(self) -> tuple[Path, ...]:
         getter = getattr(self.host, "pending_attach_paths", None)
@@ -1638,7 +1788,11 @@ class ContextVisibilityScreen(ModalScreen[None]):
             yield Static("R refresh · ↑/↓ inspect · F7 or Esc close", id="context-detail-hint")
 
     def on_mount(self) -> None:
+        self.set_class(self.app.size.width < 100, "narrow")
         self._refresh()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 100, "narrow")
 
     def _snapshot(self) -> list[dict[str, str]]:
         getter = getattr(self.host, "context_snapshot", None)
@@ -2377,12 +2531,18 @@ class ActivityHistoryScreen(ModalScreen[None]):
         Binding("alt+3", "switch_context", "Context", show=False),
     ]
 
-    def __init__(self, records: list[ActivityRecord]) -> None:
+    def __init__(
+        self,
+        records: list[ActivityRecord],
+        *,
+        initial_activity_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.records = list(reversed(records))
         self._by_id = {record.activity_id: record for record in self.records}
         self._expanded: dict[str, set[str]] = {}
         self._selected: ActivityRecord | None = None
+        self._initial_activity_id = initial_activity_id
 
     def compose(self) -> ComposeResult:
         with Vertical(id="detail-dialog"):
@@ -2406,13 +2566,22 @@ class ActivityHistoryScreen(ModalScreen[None]):
             )
 
     def on_mount(self) -> None:
+        self.set_class(self.app.size.width < 100, "narrow")
         self._refresh_options()
         self.query_one("#activity-list", OptionList).focus()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 100, "narrow")
 
     def _refresh_options(self) -> None:
         palette = getattr(self.app, "theme_palette", THEMES["atom-one-dark"])
         query = self.query_one("#activity-filter", Input).value.strip().casefold()
-        selected_id = self._selected.activity_id if self._selected else None
+        selected_id = (
+            self._selected.activity_id
+            if self._selected is not None
+            else self._initial_activity_id
+        )
+        self._initial_activity_id = None
         records = [
             record
             for record in self.records

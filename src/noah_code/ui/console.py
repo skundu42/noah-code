@@ -61,6 +61,8 @@ class ConsoleUI:
                 if phase == "text":
                     self._model_preview = (self._model_preview + event.text)[-1800:]
                     self._model_live.update(Text(self._model_preview))
+                elif phase == "tool_progress" and event.text.strip():
+                    self._model_live.update(Text(event.text.strip(), style="dim"))
                 elif phase in {"finish", "error", "cancel"}:
                     self._stop_live()
             return
@@ -76,6 +78,19 @@ class ConsoleUI:
             self.console.print(Text.assemble(("→ ", "cyan"), event.text))
         elif event.kind == HostEventKind.TOOL_FINISH:
             self.console.print(Text.assemble(("✓ ", "green"), event.text))
+            edit_diff = event.meta.get("edit_diff")
+            if isinstance(edit_diff, str) and edit_diff.strip():
+                from noah_code.ui.transcript import render_inline_edit_diff
+
+                self.console.print(
+                    render_inline_edit_diff(
+                        str(event.meta.get("diff_path") or "file"),
+                        edit_diff,
+                        added=int(event.meta.get("added_lines", 0) or 0),
+                        removed=int(event.meta.get("removed_lines", 0) or 0),
+                        max_lines=14,
+                    )
+                )
         elif event.kind == HostEventKind.SHELL_CHUNK:
             stream = event.meta.get("stream", "stdout")
             style = "red" if stream == "stderr" else "white"

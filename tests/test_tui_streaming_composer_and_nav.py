@@ -592,7 +592,7 @@ async def test_unified_palette_executes_ui_action_without_clobbering_draft(tmp_p
         await pilot.press("ctrl+p")
         await pilot.pause()
         picker = app.screen
-        picker.query_one("#picker-filter", Input).value = "Work ledger"
+        picker.query_one("#palette-filter", Input).value = "Work ledger"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
