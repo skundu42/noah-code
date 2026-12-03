@@ -461,12 +461,36 @@ async def test_host_lifecycle_aclose_session_events_callbacks_and_commands(
         health_out = rendered[-1].text
         assert "Sandbox isolation" in health_out
         assert "env_scrubbing" in health_out
+        assert "filesystem_guard   True" in health_out
+        assert "network_guard      True" in health_out
         assert "NOOA 0.0.13 harness telemetry" in health_out
         assert "https://otel.local:4318 (upgraded to HTTPS, reachable)" in health_out
         assert "length_recoveries  2" in health_out
         assert "loop_guard_events  1" in health_out
         assert "tool_errors=2" in health_out
         assert "transport_errors=1" in health_out
+
+        # Unsafe in-process mode must report filesystem_guard=False and network_guard=False.
+        orig_sandbox_status = host.sandbox_isolation_status
+        monkeypatch.setattr(
+            host,
+            "sandbox_isolation_status",
+            lambda: {
+                **orig_sandbox_status(),
+                "enabled": False,
+                "mode": "inprocess (unsafe)",
+                "filesystem": True,
+                "network": False,
+                "env_scrubbing": False,
+            },
+        )
+        rendered.clear()
+        assert await host.handle_line("/health") == "handled"
+        unsafe_health_out = rendered[-1].text
+        assert "enabled            False" in unsafe_health_out
+        assert "filesystem_guard   False" in unsafe_health_out
+        assert "network_guard      False" in unsafe_health_out
+        monkeypatch.setattr(host, "sandbox_isolation_status", orig_sandbox_status)
 
         rendered.clear()
         assert await host.handle_line("/status") == "handled"

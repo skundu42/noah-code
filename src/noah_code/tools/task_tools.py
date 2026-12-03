@@ -1597,10 +1597,11 @@ def _attach_trace_context(
             pass
     if fallback_hooks is not None:
         with contextlib.suppress(Exception):
-            from nooa.runtime.hooks import get_hooks, set_hooks
+            from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 
-            if get_hooks() is None:
-                set_hooks(fallback_hooks)
+            combined = compose_hooks(get_hooks(), fallback_hooks)
+            if combined is not None:
+                set_hooks(combined)
 
 
 def _set_agent_trace_name(agent: Any, name: str) -> None:

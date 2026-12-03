@@ -1410,16 +1410,19 @@ class HostCommandsMixin:
             sandbox_status = self.sandbox_isolation_status()
             if sandbox_status:
                 allowlist = list(sandbox_status.get("env_allowlist") or ())
+                sb_enabled = bool(sandbox_status.get("enabled", False))
                 env_scrub = "enabled" if sandbox_status.get("env_scrubbing") else "disabled"
+                fs_guard = sb_enabled and bool(sandbox_status.get("filesystem", False))
+                net_guard = sb_enabled and not bool(sandbox_status.get("network", True))
                 rows.extend(
                     [
                         "",
                         "Sandbox isolation",
                         f"  mode               {sandbox_status.get('mode', 'unknown')}",
-                        f"  enabled            {bool(sandbox_status.get('enabled', False))}",
+                        f"  enabled            {sb_enabled}",
                         f"  env_scrubbing      {env_scrub} ({len(allowlist)} vars: {', '.join(allowlist) if allowlist else 'none'})",
-                        f"  filesystem_guard   {bool(sandbox_status.get('filesystem', False))}",
-                        f"  network_guard      {bool(sandbox_status.get('network', False))}",
+                        f"  filesystem_guard   {fs_guard}",
+                        f"  network_guard      {net_guard}",
                         f"  max_result_retries {sandbox_status.get('max_result_retries', 0)}",
                     ]
                 )

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from nooa import Agent, Context, hidden, strategy
+from nooa.agentdoc import spec
 from nooa.config import CodeActConfig, LoopGuardConfig, PredictConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.context_blocks.formatter import MarkdownBlockFormatter
@@ -1829,3 +1830,6 @@ class CodingAgent(InteractiveAgent):
 
 
 register_hint(RUN_COMMAND, "use `await self.ws.run(cmd)`", owner=CodingAgent)
+# InteractiveAgent.v -> SnapshotVars is inherited as a @property; hide it from doc(agent)
+# so SnapshotVars dict-method boilerplate does not inflate every system prompt.
+spec(CodingAgent, "v", hidden=True)
