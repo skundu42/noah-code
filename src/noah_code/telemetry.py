@@ -303,6 +303,45 @@ class PrivacyFilteringSpanExporter:
         return f"{target} ({content})"
 
 
+@dataclass(frozen=True)
+class ResolvedOtlpEndpoint:
+    """Result of resolving an OTLP endpoint through NOOA's HTTPS-fallback probe."""
+
+    configured: str | None
+    resolved: str | None
+    reachable: bool | None
+    upgraded_to_https: bool = False
+
+
+def resolve_otlp_target(
+    endpoint: str | None,
+    *,
+    timeout: float | None = None,
+) -> ResolvedOtlpEndpoint:
+    """Resolve an OTLP endpoint using ``nooa.tracing.resolve_otlp_endpoint``.
+
+    Upgrades ``http://`` endpoints to ``https://`` when the collector answers
+    that it speaks HTTPS only. Falls back to the configured endpoint when the
+    endpoint is currently unreachable or when ``nooa[tracing]`` is unavailable.
+    """
+
+    cleaned = str(endpoint or "").strip()
+    if not cleaned:
+        return ResolvedOtlpEndpoint(None, None, None, False)
+    try:
+        from nooa.tracing import resolve_otlp_endpoint
+    except ImportError:
+        return ResolvedOtlpEndpoint(cleaned, cleaned, None, False)
+    try:
+        probed = resolve_otlp_endpoint(cleaned, timeout=timeout)
+    except Exception:  # noqa: BLE001 - best-effort probe
+        return ResolvedOtlpEndpoint(cleaned, cleaned, False, False)
+    if probed:
+        upgraded = cleaned.startswith("http://") and probed.startswith("https://")
+        return ResolvedOtlpEndpoint(cleaned, probed, True, upgraded)
+    return ResolvedOtlpEndpoint(cleaned, cleaned, False, False)
+
+
 def _signal_endpoint(base: str, signal: str) -> str:
     """Turn an OTLP/HTTP base endpoint into a signal-specific endpoint."""
 
@@ -324,6 +363,43 @@ def _otlp_configured(config: TracingConfig) -> bool:
 def _signal_otlp_configured(config: TracingConfig, signal: str) -> bool:
     common = config.otlp_endpoint or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
     return bool(common or os.getenv(f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT"))
+
+
+def _resolve_config_otlp_endpoints(
+    config: TracingConfig,
+) -> tuple[str | None, dict[str, str], bool | None, bool]:
+    """Resolve configured/env OTLP endpoints (with HTTPS fallback) once per setup."""
+
+    probe_timeout = min(max(config.export_timeout_millis / 1000.0, 0.1), 2.0)
+    raw_base = config.otlp_endpoint or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    base_resolution = resolve_otlp_target(raw_base, timeout=probe_timeout) if raw_base else None
+
+    endpoints: dict[str, str] = {}
+    reachable: bool | None = base_resolution.reachable if base_resolution is not None else None
+    upgraded = base_resolution.upgraded_to_https if base_resolution is not None else False
+    primary: str | None = base_resolution.resolved if base_resolution is not None else None
+
+    for signal in ("traces", "logs", "metrics"):
+        signal_env = (
+            None
+            if config.otlp_endpoint
+            else os.getenv(f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT")
+        )
+        if signal_env:
+            res = resolve_otlp_target(signal_env, timeout=probe_timeout)
+            if res.resolved:
+                endpoints[signal] = res.resolved
+                if primary is None:
+                    primary = res.resolved
+                if res.reachable is True:
+                    reachable = True
+                elif reachable is None and res.reachable is False:
+                    reachable = False
+                upgraded = upgraded or res.upgraded_to_https
+        elif base_resolution is not None and base_resolution.resolved:
+            endpoints[signal] = _signal_endpoint(base_resolution.resolved, signal)
+
+    return primary, endpoints, reachable, upgraded
 
 
 def _provider_name(model: str) -> str:
@@ -355,6 +431,10 @@ class AgentTelemetry:
         self.session_id = ""
         self.model = ""
         self.capture_content = False
+        self.resolved_otlp_endpoint: str | None = None
+        self.otlp_endpoints: dict[str, str] = {}
+        self.otlp_reachable: bool | None = None
+        self.otlp_upgraded_to_https = False
         self._tracer: Any = None
         self._logger: Any = None
         self._logger_provider: Any = None
@@ -372,6 +452,22 @@ class AgentTelemetry:
         self._retries: Any = None
         self._tool_count: Any = None
         self._tool_duration: Any = None
+        self._harness_totals: dict[str, Any] = _empty_harness_totals()
+
+    def record_harness_metrics(self, metrics: Any) -> None:
+        """Accumulate counters from a completed NOOA ``HarnessMetrics`` instance."""
+
+        _merge_harness_totals(self._harness_totals, _extract_harness_metrics(metrics))
+
+    def harness_metrics_snapshot(
+        self,
+        *,
+        agent: Any | None = None,
+        metrics: Any | None = None,
+    ) -> dict[str, Any]:
+        """Return a structured NOOA 0.0.13 harness + MCP + OTLP telemetry snapshot."""
+
+        return harness_metrics_snapshot(metrics=metrics, telemetry=self, agent=agent)
 
     def start_turn(
         self,
@@ -704,7 +800,351 @@ class AgentTelemetry:
 _ROUTER_LOCK = threading.Lock()
 _SESSION_EXPORTERS: dict[str, list[Any]] = {}
 _TRACE_SESSIONS: dict[int, str] = {}
+_SESSION_HARNESS_COUNTERS: dict[str, dict[str, Any]] = {}
+_LAST_OTLP_STATUS: dict[str, Any] = {
+    "otlp_endpoint": None,
+    "otlp_endpoints": {},
+    "otlp_reachable": None,
+    "otlp_upgraded_to_https": False,
+}
 _ROUTER_EXPORTER: Any = None
+
+_HARNESS_INT_KEYS = (
+    "length_recoveries",
+    "loop_guard_nudges",
+    "loop_guard_stops",
+    "media_rejected_retries",
+    "media_image_limit_collapses",
+    "media_image_limit_events_collapsed",
+    "mcp_result_errors",
+    "return_result_invalid_retries",
+    "exec_python_total",
+    "exec_python_success",
+    "exec_errors",
+    "validation_errors",
+    "llm_api_errors",
+    "empty_responses",
+    "context_blocks_evicted",
+    "context_events_collapsed",
+    "context_tokens_archived",
+    "turn_count",
+)
+_HARNESS_LIST_KEYS = (
+    "length_continuation_models",
+    "media_rejected_kinds",
+    "mcp_result_error_calls",
+)
+_MAX_HARNESS_LIST_ITEMS = 64
+
+
+def _empty_harness_totals() -> dict[str, Any]:
+    totals: dict[str, Any] = {key: 0 for key in _HARNESS_INT_KEYS}
+    for key in _HARNESS_LIST_KEYS:
+        totals[key] = []
+    return totals
+
+
+def _merge_harness_totals(dest: dict[str, Any], delta: Mapping[str, Any]) -> None:
+    for key in _HARNESS_INT_KEYS:
+        value = delta.get(key, 0)
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            dest[key] = int(dest.get(key, 0)) + int(value)
+    for key in _HARNESS_LIST_KEYS:
+        items = delta.get(key)
+        if isinstance(items, Sequence) and not isinstance(items, str | bytes):
+            target_list = dest.setdefault(key, [])
+            for item in items:
+                if len(target_list) >= _MAX_HARNESS_LIST_ITEMS:
+                    break
+                target_list.append(str(item))
+
+
+def _extract_harness_metrics(metrics: Any) -> dict[str, Any]:
+    """Read core, media, and MCP counters from a NOOA ``HarnessMetrics`` without mutating it."""
+
+    totals = _empty_harness_totals()
+    if metrics is None:
+        return totals
+    try:
+        from nooa.runtime.harness_metrics import HarnessMetrics
+    except ImportError:
+        return totals
+    if not isinstance(metrics, HarnessMetrics):
+        return totals
+
+    totals["length_recoveries"] = int(getattr(metrics, "length_continuation_count", 0) or 0)
+    totals["length_continuation_models"] = [
+        str(m) for m in (getattr(metrics, "length_continuation_models", ()) or ())
+    ]
+    totals["loop_guard_nudges"] = int(getattr(metrics, "loop_guard_nudges_count", 0) or 0)
+    totals["loop_guard_stops"] = int(getattr(metrics, "loop_guard_stops_count", 0) or 0)
+    totals["return_result_invalid_retries"] = len(
+        getattr(metrics, "return_result_invalid_retries", ()) or ()
+    )
+    totals["exec_python_total"] = int(getattr(metrics, "exec_python_total", 0) or 0)
+    totals["exec_python_success"] = int(getattr(metrics, "exec_python_success", 0) or 0)
+    totals["exec_errors"] = len(getattr(metrics, "exec_errors", ()) or ())
+    totals["validation_errors"] = len(getattr(metrics, "validation_errors", ()) or ())
+    totals["llm_api_errors"] = len(getattr(metrics, "llm_api_errors", ()) or ())
+    totals["empty_responses"] = int(getattr(metrics, "empty_response_count", 0) or 0)
+    totals["context_blocks_evicted"] = int(
+        getattr(metrics, "context_limits_blocks_evicted", 0) or 0
+    )
+    totals["context_events_collapsed"] = int(
+        getattr(metrics, "context_limits_events_collapsed", 0) or 0
+    )
+    totals["context_tokens_archived"] = int(
+        getattr(metrics, "context_limits_tokens_archived", 0) or 0
+    )
+    totals["turn_count"] = int(getattr(metrics, "turn_count", 0) or 0)
+
+    # Read registered extensions read-only from `_extensions` so inspecting never mutates `metrics`.
+    extensions = getattr(metrics, "_extensions", {})
+    if isinstance(extensions, Mapping):
+        with contextlib.suppress(ImportError):
+            from nooa.runtime.media_recovery import MediaHarnessMetrics
+
+            media_ext = extensions.get(MediaHarnessMetrics)
+            if media_ext is not None:
+                rejected = list(getattr(media_ext, "rejected_retries", ()) or ())
+                collapses = list(getattr(media_ext, "image_limit_collapses", ()) or ())
+                totals["media_rejected_retries"] = len(rejected)
+                totals["media_rejected_kinds"] = [str(kind) for kind in rejected]
+                totals["media_image_limit_collapses"] = len(collapses)
+                totals["media_image_limit_events_collapsed"] = int(
+                    getattr(media_ext, "image_limit_events_collapsed", 0) or 0
+                )
+        with contextlib.suppress(ImportError):
+            from nooa.mcp.metrics import McpHarnessMetrics
+
+            mcp_ext = extensions.get(McpHarnessMetrics)
+            if mcp_ext is not None:
+                calls = [str(call) for call in (getattr(mcp_ext, "result_errors", ()) or ())]
+                totals["mcp_result_errors"] = len(calls)
+                totals["mcp_result_error_calls"] = calls
+
+    return totals
+
+
+def _extract_harness_span_attributes(attrs: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract NOOA ``harness.*`` attributes flushed onto a span."""
+
+    if not attrs or not any(str(k).startswith("harness.") for k in attrs):
+        return None
+    mapping = {
+        "harness.length_continuation.count": "length_recoveries",
+        "harness.loop_guard_nudges.count": "loop_guard_nudges",
+        "harness.loop_guard_stops.count": "loop_guard_stops",
+        "harness.media.rejected_retry.count": "media_rejected_retries",
+        "harness.media.image_limit_collapsed.count": "media_image_limit_collapses",
+        "harness.media.image_limit_collapsed.events": "media_image_limit_events_collapsed",
+        "harness.mcp.result_error.count": "mcp_result_errors",
+        "harness.return_result_invalid.count": "return_result_invalid_retries",
+        "harness.exec_python.total": "exec_python_total",
+        "harness.exec_python.success": "exec_python_success",
+        "harness.exec_error.count": "exec_errors",
+        "harness.validation_error.count": "validation_errors",
+        "harness.llm_api_error.count": "llm_api_errors",
+        "harness.empty_response.count": "empty_responses",
+        "harness.context_limits.blocks_evicted": "context_blocks_evicted",
+        "harness.context_limits.events_collapsed": "context_events_collapsed",
+        "harness.context_limits.tokens_archived": "context_tokens_archived",
+        "harness.turn_count": "turn_count",
+    }
+    list_mapping = {
+        "harness.length_continuation.models": "length_continuation_models",
+        "harness.media.rejected_retry.kinds": "media_rejected_kinds",
+        "harness.mcp.result_error.calls": "mcp_result_error_calls",
+    }
+    extracted = _empty_harness_totals()
+    found = False
+    for span_key, target_key in mapping.items():
+        val = attrs.get(span_key)
+        if isinstance(val, int | float) and not isinstance(val, bool) and val:
+            extracted[target_key] = int(val)
+            found = True
+    for span_key, target_key in list_mapping.items():
+        val = attrs.get(span_key)
+        if isinstance(val, Sequence) and not isinstance(val, str | bytes) and val:
+            extracted[target_key] = [str(item) for item in val]
+            found = True
+    return extracted if found else None
+
+
+def _record_session_harness_span(session_id: str, attrs: Mapping[str, Any]) -> None:
+    if not session_id:
+        return
+    delta = _extract_harness_span_attributes(attrs)
+    if delta is None:
+        return
+    with _ROUTER_LOCK:
+        bucket = _SESSION_HARNESS_COUNTERS.get(session_id)
+        if bucket is None:
+            while len(_SESSION_HARNESS_COUNTERS) >= _MAX_TRACE_SESSIONS:
+                _SESSION_HARNESS_COUNTERS.pop(next(iter(_SESSION_HARNESS_COUNTERS)))
+            bucket = _empty_harness_totals()
+            _SESSION_HARNESS_COUNTERS[session_id] = bucket
+        _merge_harness_totals(bucket, delta)
+
+
+def _agent_media_recovery_count(agent: Any | None) -> int:
+    if agent is None:
+        return 0
+    seen: set[int] = set()
+    cursor: Any = getattr(agent, "_llm", None)
+    best = 0
+    while cursor is not None and id(cursor) not in seen:
+        seen.add(id(cursor))
+        val = getattr(cursor, "media_recovery_count", None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            best = max(best, val)
+        cursor = getattr(cursor, "_inner", None) or getattr(cursor, "inner", None)
+    return best
+
+
+def harness_metrics_snapshot(
+    *,
+    metrics: Any | None = None,
+    telemetry: AgentTelemetry | None = None,
+    agent: Any | None = None,
+    config: TracingConfig | None = None,
+) -> dict[str, Any]:
+    """Return a structured NOOA 0.0.13 ``HarnessMetrics`` + ``McpHarnessMetrics`` + OTLP snapshot.
+
+    Safe to call at any time — including outside an active generation turn or
+    when optional tracing/MCP extras are not installed or not exporting.
+    """
+
+    available = False
+    active_session = False
+    live_metrics: Any = None
+    try:
+        from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
+
+        available = True
+        if metrics is not None:
+            live_metrics = metrics
+            active_session = isinstance(metrics, HarnessMetrics)
+        else:
+            current = get_harness_metrics()
+            if isinstance(current, HarnessMetrics):
+                live_metrics = current
+                active_session = True
+    except ImportError:
+        pass
+
+    totals = _empty_harness_totals()
+    if telemetry is not None:
+        _merge_harness_totals(totals, telemetry._harness_totals)
+        if telemetry.session_id:
+            with _ROUTER_LOCK:
+                routed_bucket = _SESSION_HARNESS_COUNTERS.get(telemetry.session_id)
+                if routed_bucket is not None:
+                    _merge_harness_totals(totals, routed_bucket)
+    if live_metrics is not None:
+        _merge_harness_totals(totals, _extract_harness_metrics(live_metrics))
+
+    # Merge Noah ResilientLLM rejected-media recovery count when an agent is supplied.
+    llm_media_recoveries = _agent_media_recovery_count(agent)
+    if llm_media_recoveries > totals["media_rejected_retries"]:
+        totals["media_rejected_retries"] = llm_media_recoveries
+
+    # Merge MCP server health (application-level tool_errors vs transport_errors vs result_errors).
+    mcp_calls = 0
+    mcp_tool_errors = 0
+    mcp_result_errors = int(totals["mcp_result_errors"])
+    mcp_transport_errors = 0
+    mcp_reconnects = 0
+    mcp_result_error_calls: list[str] = list(totals["mcp_result_error_calls"])
+    mcp_servers: dict[str, dict[str, Any]] = {}
+    with contextlib.suppress(Exception):
+        from noah_code.mcp_setup import mcp_health_totals
+
+        mcp_totals = mcp_health_totals(agent)
+        mcp_calls = int(mcp_totals.get("calls", 0) or 0)
+        mcp_tool_errors = int(mcp_totals.get("tool_errors", 0) or 0)
+        mcp_result_errors = max(mcp_result_errors, int(mcp_totals.get("result_errors", 0) or 0))
+        mcp_transport_errors = int(mcp_totals.get("transport_errors", 0) or 0)
+        mcp_reconnects = int(mcp_totals.get("reconnects", 0) or 0)
+        for call in mcp_totals.get("result_error_calls", ()):
+            text = str(call)
+            if text and text not in mcp_result_error_calls:
+                mcp_result_error_calls.append(text)
+        raw_servers = mcp_totals.get("servers", {})
+        if isinstance(raw_servers, dict):
+            mcp_servers = raw_servers
+
+    # OTLP endpoint & tracing status
+    if telemetry is not None:
+        tracing_enabled = bool(telemetry.enabled)
+        tracing_info = str(telemetry.info)
+        otlp_endpoint = telemetry.resolved_otlp_endpoint
+        otlp_endpoints = dict(telemetry.otlp_endpoints)
+        otlp_reachable = telemetry.otlp_reachable
+        otlp_upgraded = bool(telemetry.otlp_upgraded_to_https)
+    else:
+        with _ROUTER_LOCK:
+            last_otlp = dict(_LAST_OTLP_STATUS)
+        tracing_enabled = False
+        tracing_info = "disabled"
+        otlp_endpoint = last_otlp.get("otlp_endpoint")
+        otlp_endpoints = dict(last_otlp.get("otlp_endpoints") or {})
+        otlp_reachable = last_otlp.get("otlp_reachable")
+        otlp_upgraded = bool(last_otlp.get("otlp_upgraded_to_https", False))
+        if config is not None and config.otlp_endpoint:
+            otlp_endpoint = config.otlp_endpoint
+        elif otlp_endpoint is None:
+            env_ep = (
+                os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+                or os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                or os.getenv("OTLP_ENDPOINT")
+            )
+            if env_ep:
+                otlp_endpoint = env_ep
+
+    loop_nudges = int(totals["loop_guard_nudges"])
+    loop_stops = int(totals["loop_guard_stops"])
+    media_rejected = int(totals["media_rejected_retries"])
+    media_collapses = int(totals["media_image_limit_collapses"])
+
+    return {
+        "available": available,
+        "active_session": active_session,
+        "tracing_enabled": tracing_enabled,
+        "tracing_info": tracing_info,
+        "otlp_endpoint": otlp_endpoint,
+        "otlp_endpoints": otlp_endpoints,
+        "otlp_reachable": otlp_reachable,
+        "otlp_upgraded_to_https": otlp_upgraded,
+        "length_recoveries": int(totals["length_recoveries"]),
+        "length_continuation_models": list(totals["length_continuation_models"]),
+        "loop_guard_nudges": loop_nudges,
+        "loop_guard_stops": loop_stops,
+        "loop_guard_events": loop_nudges + loop_stops,
+        "media_rejected_retries": media_rejected,
+        "media_rejected_kinds": list(totals["media_rejected_kinds"]),
+        "media_image_limit_collapses": media_collapses,
+        "media_image_limit_events_collapsed": int(totals["media_image_limit_events_collapsed"]),
+        "media_recoveries": media_rejected + media_collapses,
+        "mcp_calls": mcp_calls,
+        "mcp_tool_errors": mcp_tool_errors,
+        "mcp_result_errors": mcp_result_errors,
+        "mcp_transport_errors": mcp_transport_errors,
+        "mcp_reconnects": mcp_reconnects,
+        "mcp_result_error_calls": mcp_result_error_calls,
+        "mcp_servers": mcp_servers,
+        "return_result_invalid_retries": int(totals["return_result_invalid_retries"]),
+        "exec_python_total": int(totals["exec_python_total"]),
+        "exec_python_success": int(totals["exec_python_success"]),
+        "exec_errors": int(totals["exec_errors"]),
+        "validation_errors": int(totals["validation_errors"]),
+        "llm_api_errors": int(totals["llm_api_errors"]),
+        "empty_responses": int(totals["empty_responses"]),
+        "context_blocks_evicted": int(totals["context_blocks_evicted"]),
+        "context_events_collapsed": int(totals["context_events_collapsed"]),
+        "context_tokens_archived": int(totals["context_tokens_archived"]),
+        "turn_count": int(totals["turn_count"]),
+    }
 
 
 def _span_trace_id(span: Any) -> int:
@@ -794,6 +1234,7 @@ class _SessionRoutingSpanExporter:
                 sid = fallback_sid
             if sid and sid in snapshot:
                 attrs = getattr(span, "attributes", None) or {}
+                _record_session_harness_span(sid, attrs)
                 routed = (
                     span
                     if attrs.get("session.id") == sid
@@ -816,6 +1257,7 @@ class _SessionRoutingSpanExporter:
             all_exporters = [exp for items in _SESSION_EXPORTERS.values() for exp in items]
             _SESSION_EXPORTERS.clear()
             _TRACE_SESSIONS.clear()
+            _SESSION_HARNESS_COUNTERS.clear()
         for exporter in all_exporters:
             with contextlib.suppress(Exception):
                 exporter.shutdown()
@@ -839,6 +1281,7 @@ def _unregister_session_exporters(
         registered = _SESSION_EXPORTERS.get(session_id)
         if registered is not None and (not expected or registered == expected):
             exporters = _SESSION_EXPORTERS.pop(session_id)
+            _SESSION_HARNESS_COUNTERS.pop(session_id, None)
         else:
             exporters = []
     for exporter in exporters:
@@ -881,6 +1324,36 @@ def setup_agent_telemetry(
             destinations.append(f"jsonl={jsonl_dir}/{session_id}.jsonl")
 
         otlp_enabled = _otlp_configured(config)
+        if otlp_enabled:
+            (
+                primary_otlp,
+                resolved_endpoints,
+                otlp_reachable,
+                otlp_upgraded,
+            ) = _resolve_config_otlp_endpoints(config)
+            telemetry.resolved_otlp_endpoint = primary_otlp
+            telemetry.otlp_endpoints = resolved_endpoints
+            telemetry.otlp_reachable = otlp_reachable
+            telemetry.otlp_upgraded_to_https = otlp_upgraded
+            with _ROUTER_LOCK:
+                _LAST_OTLP_STATUS.update(
+                    {
+                        "otlp_endpoint": primary_otlp,
+                        "otlp_endpoints": dict(resolved_endpoints),
+                        "otlp_reachable": otlp_reachable,
+                        "otlp_upgraded_to_https": otlp_upgraded,
+                    }
+                )
+        else:
+            with _ROUTER_LOCK:
+                _LAST_OTLP_STATUS.update(
+                    {
+                        "otlp_endpoint": None,
+                        "otlp_endpoints": {},
+                        "otlp_reachable": None,
+                        "otlp_upgraded_to_https": False,
+                    }
+                )
         resource = filtered_resource_attributes(
             {
                 "service.name": _AGENT_NAME,
@@ -894,14 +1367,21 @@ def setup_agent_telemetry(
             try:
                 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-                trace_endpoint = (
+                trace_endpoint = telemetry.otlp_endpoints.get("traces") or (
                     _signal_endpoint(config.otlp_endpoint, "traces")
                     if config.otlp_endpoint
                     else None
                 )
                 remote = OTLPSpanExporter(endpoint=trace_endpoint)
                 span_exporters.append(_filtered_exporter(remote, config))
-                destinations.append(f"otlp={config.otlp_endpoint or 'environment'}")
+                display_target = (
+                    telemetry.resolved_otlp_endpoint
+                    or trace_endpoint
+                    or config.otlp_endpoint
+                    or "environment"
+                )
+                suffix = " (https-fallback)" if telemetry.otlp_upgraded_to_https else ""
+                destinations.append(f"otlp={display_target}{suffix}")
             except Exception as exc:
                 destinations.append(f"otlp-traces=unavailable({type(exc).__name__})")
 
@@ -963,7 +1443,9 @@ def _setup_otlp_logs_and_metrics(
         from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
-        endpoint = _signal_endpoint(config.otlp_endpoint, "logs") if config.otlp_endpoint else None
+        endpoint = telemetry.otlp_endpoints.get("logs") or (
+            _signal_endpoint(config.otlp_endpoint, "logs") if config.otlp_endpoint else None
+        )
         logger_provider = LoggerProvider(resource=resource)
         logger_provider.add_log_record_processor(
             BatchLogRecordProcessor(
@@ -986,7 +1468,7 @@ def _setup_otlp_logs_and_metrics(
             View,
         )
 
-        endpoint = (
+        endpoint = telemetry.otlp_endpoints.get("metrics") or (
             _signal_endpoint(config.otlp_endpoint, "metrics") if config.otlp_endpoint else None
         )
         reader = PeriodicExportingMetricReader(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import contextvars
 import inspect
 import json
 import os
@@ -331,6 +332,7 @@ class TaskTools(Skill):
         runner = self._runner or _default_runner(self._parent)
         if runner is None:
             raise RuntimeError("subagent runner is not configured")
+        trace_context = _capture_trace_context()
         job = asyncio.create_task(
             self._execute(
                 spec,
@@ -338,6 +340,7 @@ class TaskTools(Skill):
                 runner,
                 semaphore=self._slots if semaphore is None else semaphore,
                 task_id=task_id,
+                trace_context=trace_context,
             ),
             name=f"noah-child-{task_id}",
         )
@@ -1043,8 +1046,16 @@ class TaskTools(Skill):
         *,
         semaphore: Any = None,
         task_id: str | None = None,
+        trace_context: Any = None,
     ) -> str:
-        result = await self._execute_result(spec, prompt, runner, semaphore=semaphore, task_id=task_id)
+        result = await self._execute_result(
+            spec,
+            prompt,
+            runner,
+            semaphore=semaphore,
+            task_id=task_id,
+            trace_context=trace_context,
+        )
         return result.text
 
     async def _execute_result(
@@ -1061,6 +1072,7 @@ class TaskTools(Skill):
         task_id: str | None = None,
         title: str = "",
         isolated: bool = False,
+        trace_context: Any = None,
     ) -> TaskResult:
         resolved_id = task_id or uuid.uuid4().hex[:12]
         existing_rec = self._records.get(resolved_id, {})
@@ -1095,7 +1107,13 @@ class TaskTools(Skill):
         effective_semaphore = semaphore if semaphore is not None else self._slots
         try:
             async with effective_semaphore:
-                result = await self._run_activity(activity, spec, prompt, runner)
+                result = await self._run_activity(
+                    activity,
+                    spec,
+                    prompt,
+                    runner,
+                    trace_context=trace_context,
+                )
             activity.state = result.status if isinstance(result, TaskResult) else "completed"
             text = result.text if isinstance(result, TaskResult) else result
             activity.result_preview = " ".join(text.split())[:500]
@@ -1137,6 +1155,8 @@ class TaskTools(Skill):
         spec: AgentSpec,
         prompt: str,
         runner: TaskRunner,
+        *,
+        trace_context: Any = None,
     ) -> str | TaskResult:
         record = self._records[activity.task_id]
         lane = contextlib.nullcontext() if record["isolated"] else self._agent_lane(spec)
@@ -1170,6 +1190,7 @@ class TaskTools(Skill):
                     directory=Path(record["directory"]),
                     isolated=bool(record["isolated"]),
                     on_step=_on_step,
+                    trace_context=trace_context,
                 )
             extra_kwargs: dict[str, Any] = {}
             with contextlib.suppress(TypeError, ValueError):
@@ -1548,6 +1569,60 @@ def _apply_patch_changes_fallback(
             target.write_text(content, encoding="utf-8")
 
 
+def _capture_trace_context() -> Any:
+    """Capture the parent cell/method OTel trace context when nooa[tracing] is available."""
+
+    try:
+        from nooa.tracing import capture_trace_context
+
+        return capture_trace_context()
+    except Exception:  # noqa: BLE001 - tracing extra is optional
+        return None
+
+
+def _attach_trace_context(
+    captured: Any,
+    *,
+    attributes: dict[str, Any] | None = None,
+    fallback_hooks: Any = None,
+) -> None:
+    """Attach a captured parent trace context inside a fresh subagent Context."""
+
+    if captured is not None:
+        try:
+            from nooa.tracing import attach_trace_context
+
+            attach_trace_context(captured, attributes=attributes)
+        except Exception:  # noqa: BLE001 - tracing extra is optional
+            pass
+    if fallback_hooks is not None:
+        with contextlib.suppress(Exception):
+            from nooa.runtime.hooks import get_hooks, set_hooks
+
+            if get_hooks() is None:
+                set_hooks(fallback_hooks)
+
+
+def _set_agent_trace_name(agent: Any, name: str) -> None:
+    """Name a subagent instance in OTel spans without adding a snapshot attribute."""
+
+    try:
+        from nooa.tracing import set_agent_trace_name
+
+        set_agent_trace_name(agent, name)
+    except Exception:  # noqa: BLE001 - tracing extra is optional
+        pass
+
+
+def _current_runtime_hooks() -> Any:
+    try:
+        from nooa.runtime.hooks import get_hooks
+
+        return get_hooks()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def run_subagent(parent: Any, spec: AgentSpec, prompt: str) -> str:
     """Return a nested agent's report as text for existing callers."""
     return (await _run_subagent(parent, spec, prompt)).text
@@ -1562,14 +1637,68 @@ async def _run_subagent(
     directory: Path | None = None,
     isolated: bool = False,
     on_step: Callable[[str], None] | None = None,
+    trace_context: Any = None,
 ) -> TaskResult:
-    """Start a nested CodingAgent with isolated storage and a per-run permission engine."""
+    """Start a nested CodingAgent in an isolated Context with parent OTel trace linkage."""
+
+    captured_trace = trace_context if trace_context is not None else _capture_trace_context()
+    parent_hooks = _current_runtime_hooks()
+    child_ctx = contextvars.Context()
+    runner_task = asyncio.create_task(
+        _run_subagent_in_context(
+            parent,
+            spec,
+            prompt,
+            task_id=task_id,
+            directory=directory,
+            isolated=isolated,
+            on_step=on_step,
+            trace_context=captured_trace,
+            fallback_hooks=parent_hooks,
+        ),
+        context=child_ctx,
+    )
+    try:
+        return await runner_task
+    except asyncio.CancelledError:
+        runner_task.cancel()
+        await asyncio.gather(runner_task, return_exceptions=True)
+        raise
+
+
+async def _run_subagent_in_context(
+    parent: Any,
+    spec: AgentSpec,
+    prompt: str,
+    *,
+    task_id: str | None = None,
+    directory: Path | None = None,
+    isolated: bool = False,
+    on_step: Callable[[str], None] | None = None,
+    trace_context: Any = None,
+    fallback_hooks: Any = None,
+) -> TaskResult:
+    """Run a nested CodingAgent inside its own ContextVar scope."""
 
     from nooa.interactive import Done, NeedInput, Waiting
     from nooa.storage.in_memory import InMemoryStorageManager
 
     from noah_code.agent import CodingAgent
     from noah_code.config import NoahCodeConfig
+
+    trace_attrs: dict[str, str | int | float | bool] = {
+        "noah.subagent.name": spec.name,
+        "noah.subagent.mode": spec.mode,
+        "noah.subagent.readonly": bool(spec.readonly),
+        "noah.subagent.isolated": bool(isolated),
+    }
+    if task_id:
+        trace_attrs["noah.subagent.task_id"] = task_id
+    _attach_trace_context(
+        trace_context,
+        attributes=trace_attrs,
+        fallback_hooks=fallback_hooks,
+    )
 
     parent_cap = getattr(parent._config, "max_iterations", 40)  # noqa: SLF001
     child_cap = None if parent_cap is None else min(int(parent_cap), 16)
@@ -1665,6 +1794,7 @@ async def _run_subagent(
         child_approvals._ui_lock = parent_approvals._ui_lock  # noqa: SLF001
     checkpoints = None
     step_unsub: Callable[[], None] | None = None
+    message_unsub: Callable[[], None] | None = None
     try:
         child = CodingAgent(
             child_workspace,
@@ -1692,6 +1822,7 @@ async def _run_subagent(
             nested=True,
             nested_prompt=spec.prompt,
         )
+        _set_agent_trace_name(child, f"subagent:{spec.name}")
         if on_step is not None:
             def _on_child_tool_call(event: Any) -> None:
                 if getattr(event, "result", None) is not None:
@@ -1734,7 +1865,17 @@ async def _run_subagent(
         if spec.todos:
             child.todos.add("Complete the assigned task", notes=prompt[:500])
         child.inject_status_snapshot(force=True)
-        child._render_message = lambda text, **_kwargs: messages.append(str(text))  # noqa: SLF001, ARG005
+
+        # NOOA 0.0.13 emits AgentMessage events from InteractiveAgent.message()
+        # instead of calling child._render_message directly.
+        def _on_child_agent_message(event: Any) -> None:
+            content = str(getattr(event, "content", "") or "")
+            if content:
+                messages.append(content)
+
+        with contextlib.suppress(Exception):
+            message_unsub = child.event_manager.on("AgentMessage", _on_child_agent_message)
+
         wake = asyncio.Event()
         child.processes.set_lifecycle_handler(
             lambda _id, _name, _message, terminal=False: wake.set() if terminal else None
@@ -1774,15 +1915,23 @@ async def _run_subagent(
                 "A background process changed state. Inspect its status and logs, "
                 "then continue the assigned task.",
             )
-        explanation = str(
-            (result.reason or result.question) if isinstance(result, NeedInput) else getattr(result, "explanation", "") or ""
-        ).strip()
         needs_input = isinstance(result, NeedInput)
-        reply_text = (
-            str(result.question or "").strip()
-            if isinstance(result, NeedInput)
-            else str(getattr(result, "message", "") or "").strip()
-        )
+        if needs_input:
+            explanation = str(
+                getattr(result, "reason", None)
+                or getattr(result, "explanation", None)
+                or getattr(result, "question", "")
+                or ""
+            ).strip()
+            reply_text = str(
+                getattr(result, "question", None)
+                or getattr(result, "message", None)
+                or getattr(result, "explanation", "")
+                or ""
+            ).strip()
+        else:
+            explanation = str(getattr(result, "explanation", "") or "").strip()
+            reply_text = str(getattr(result, "message", "") or "").strip()
         if reply_text and (not messages or messages[-1].strip() != reply_text):
             messages.append(reply_text)
         prefix = "[NEED_INPUT] " if needs_input else ""
@@ -1796,6 +1945,9 @@ async def _run_subagent(
         )
         return TaskResult(text, "needs_input" if needs_input else "completed")
     finally:
+        if message_unsub is not None:
+            with contextlib.suppress(Exception):
+                message_unsub()
         if step_unsub is not None:
             with contextlib.suppress(Exception):
                 step_unsub()

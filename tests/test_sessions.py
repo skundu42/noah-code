@@ -534,3 +534,103 @@ def test_session_store_export_markdown_and_json(tmp_path: Path) -> None:
     assert len(parsed["events"]) == 3
     assert len(parsed["checkpoints"]) == 1
     assert parsed["checkpoints"][0]["label"] == "before auth edit"
+
+
+def test_open_storage_must_exist_refuses_missing_and_typo_without_ghost_files(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    ws = Workspace(root=tmp_path.resolve())
+
+    # 1) Nonexistent/typo'd session id fails cleanly without creating directory, DB, or lock file.
+    missing_id = "deadbeefcafe"
+    with pytest.raises(SessionError, match="session database not found"):
+        store.open_storage(missing_id)
+    assert not (store.session_dir / missing_id).exists()
+
+    with pytest.raises(SessionError, match="session database not found"):
+        store.open_existing_storage(missing_id)
+    assert not (store.session_dir / missing_id).exists()
+
+    # 2) Existing session directory/meta without session.db fails under must_exist=True
+    # without leaving behind ghost session.db or session.lock files.
+    meta = store.create(ws, model="m")
+    session_path = store.session_dir / meta.session_id
+    assert not (session_path / "session.db").exists()
+    with pytest.raises(SessionError, match="session database not found"):
+        store.open_storage(meta.session_id, must_exist=True)
+    assert not (session_path / "session.db").exists()
+    assert not (session_path / "session.lock").exists()
+
+    # 3) Normal open creates session.db; subsequent open_existing_storage succeeds.
+    with store.open_storage(meta.session_id) as created:
+        assert created is not None
+    assert (session_path / "session.db").is_file()
+    with store.open_existing_storage(meta.session_id) as reopened:
+        assert reopened is not None
+
+
+def test_session_lock_owner_and_contention_diagnostics(tmp_path: Path) -> None:
+    import os
+    import socket
+
+    from noah_code.sessions import SessionLockedError, SessionLockOwner
+
+    store = SessionStore(tmp_path / "sessions")
+    ws = Workspace(root=tmp_path.resolve())
+    meta = store.create(ws, model="m")
+    expected_pid = os.getpid()
+    expected_host = socket.gethostname()
+    expected_label = f"{expected_pid}@{expected_host}"
+
+    # Unlocked before first open.
+    assert store.session_lock_owner(meta.session_id) is None
+    assert store.session_lock_owner_label(meta.session_id) == ""
+
+    with store.open_storage(meta.session_id):
+        owner = store.session_lock_owner(meta.session_id)
+        assert isinstance(owner, SessionLockOwner)
+        assert owner.session_id == meta.session_id
+        assert owner.pid == expected_pid
+        assert owner.host == expected_host
+        assert owner.active is True
+        assert owner.label == expected_label
+        assert str(owner) == expected_label
+        assert store.session_lock_owner_label(meta.session_id, check_active=True) == expected_label
+
+        # Contention on open_storage / open_existing_storage raises SessionLockedError with pid@host.
+        with pytest.raises(SessionLockedError) as open_exc:
+            store.open_existing_storage(meta.session_id)
+        assert isinstance(open_exc.value, SessionError)
+        assert open_exc.value.session_id == meta.session_id
+        assert open_exc.value.owner_pid == expected_pid
+        assert open_exc.value.owner_host == expected_host
+        assert open_exc.value.owner == expected_label
+        assert expected_label in str(open_exc.value)
+
+        # Contention on delete also raises SessionLockedError with pid@host.
+        with pytest.raises(SessionLockedError) as del_exc:
+            store.delete(meta.session_id)
+        assert del_exc.value.owner == expected_label
+        assert expected_label in str(del_exc.value)
+
+    # Clean close blanks the lock file -> unlocked again.
+    assert store.session_lock_owner(meta.session_id) is None
+    assert store.session_lock_owner_label(meta.session_id) == ""
+
+    # Remote-host lock record (shared mount) reports active=True and pid@host.
+    lock_file = store.session_dir / meta.session_id / "session.lock"
+    lock_file.write_text("4242 remote-worker\n", encoding="utf-8")
+    remote_owner = store.session_lock_owner(meta.session_id)
+    assert remote_owner is not None
+    assert remote_owner.pid == 4242
+    assert remote_owner.host == "remote-worker"
+    assert remote_owner.label == "4242@remote-worker"
+    assert remote_owner.active is True
+
+    # Stale local lock record (crashed local process without flock) reports active=False.
+    lock_file.write_text(f"999999 {expected_host}\n", encoding="utf-8")
+    stale_owner = store.session_lock_owner(meta.session_id)
+    assert stale_owner is not None
+    assert stale_owner.active is False
+    assert store.session_lock_owner(meta.session_id, check_active=True) is None

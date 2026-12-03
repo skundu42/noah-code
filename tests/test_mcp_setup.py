@@ -380,3 +380,254 @@ async def test_stdio_mcp_pools_persistent_session_reconnects_on_pipe_error_and_c
     # Closing from a separate task cleanly exits the anyio task group without error!
     await asyncio.create_task(close_mcp_servers(agent))
     assert connect_exits == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_error_keeps_stdio_pool_alive_and_tracks_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from nooa.mcp.tool import MCPToolError
+
+    from noah_code.mcp_setup import (
+        _is_stdio_transport_error,
+        classify_mcp_error,
+        get_mcp_server_health,
+        is_mcp_tool_error,
+        mcp_health_totals,
+    )
+
+    # Even when an MCPToolError message includes transport-like text ("broken pipe",
+    # "connection closed", "EOF"), it MUST be classified as an application-level tool error.
+    app_err = MCPToolError(
+        "github",
+        "fetch_pr",
+        "upstream HTTP connection closed (EOF / broken pipe / process exited 1)",
+    )
+    assert is_mcp_tool_error(app_err) is True
+    assert _is_stdio_transport_error(app_err) is False
+    assert classify_mcp_error(app_err) == "tool_error"
+    assert classify_mcp_error(BrokenPipeError("pipe closed")) == "transport_error"
+
+    fake = ModuleType("nooa.mcp")
+    connect_entries = 0
+    connect_exits = 0
+    call_attempts = 0
+    mode = "ok"
+
+    class FakeSession:
+        def __init__(self, session_num: int) -> None:
+            self.session_num = session_num
+
+        async def call_tool(self, tool_name: str, args: dict[str, object]) -> dict[str, object]:
+            nonlocal call_attempts, mode
+            call_attempts += 1
+            if mode == "tool_error":
+                raise MCPToolError(
+                    "github",
+                    tool_name,
+                    "connection closed by upstream repo (EOF)",
+                )
+            if mode == "transport_error":
+                mode = "ok"
+                raise BrokenPipeError("broken pipe from crashed stdio process")
+            return {"session": self.session_num, "tool": tool_name, "args": args}
+
+    class FakeStdioClient:
+        transport = "stdio"
+
+        @asynccontextmanager
+        async def connect_to_server(self):
+            nonlocal connect_entries, connect_exits
+            connect_entries += 1
+            current = connect_entries
+            try:
+                yield FakeSession(current)
+            finally:
+                connect_exits += 1
+
+    class FakeTool:
+        def __init__(self) -> None:
+            self._client = FakeStdioClient()
+
+        async def _call_tool(self, tool_name: str, arguments: dict[str, object]) -> object:
+            async with self._client.connect_to_server() as session:
+                return await session.call_tool(tool_name, arguments)
+
+    class FakeManager:
+        @staticmethod
+        def create_from_server(_name: str, **_spec: object) -> FakeTool:
+            return FakeTool()
+
+    fake.MCPManager = FakeManager
+    monkeypatch.setitem(sys.modules, "nooa.mcp", fake)
+    agent = SimpleNamespace(_sandbox_approved_roots=set())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES)
+
+    attr = await attach_mcp_server(
+        agent,
+        "github",
+        {"command": "npx", "args": ["@modelcontextprotocol/server-github"]},
+        engine=engine,
+        approvals=ApprovalBroker(engine),
+        startup=True,
+    )
+    attached = getattr(agent, attr)
+
+    first = await attached._call_tool("get_issue", {"id": 1})
+    assert first == {"session": 1, "tool": "get_issue", "args": {"id": 1}}
+    assert connect_entries == 1
+    assert connect_exits == 0
+
+    # Application-level MCPToolError must NOT tear down the stdio pool or retry.
+    mode = "tool_error"
+    with pytest.raises(MCPToolError, match="connection closed by upstream repo"):
+        await attached._call_tool("get_issue", {"id": 2})
+    assert call_attempts == 2  # no automatic retry!
+    assert connect_entries == 1
+    assert connect_exits == 0
+
+    # Pool stayed alive: next call still reuses session #1.
+    mode = "ok"
+    after_err = await attached._call_tool("get_issue", {"id": 3})
+    assert after_err["session"] == 1
+    assert connect_entries == 1
+
+    health = get_mcp_server_health(agent)
+    assert health["github"]["tool_errors"] == 1
+    assert health["github"]["transport_errors"] == 0
+    assert health["github"]["reconnects"] == 0
+    assert health["github"]["pool_connected"] is True
+    assert health["github"]["last_error_kind"] == "tool_error"
+
+    # Real transport disconnect tears down session #1, reconnects session #2, and increments transport_errors.
+    mode = "transport_error"
+    recovered = await attached._call_tool("get_issue", {"id": 4})
+    assert recovered["session"] == 2
+    assert connect_entries == 2
+    assert connect_exits == 1
+
+    totals = mcp_health_totals(agent)
+    assert totals["tool_errors"] == 1
+    assert totals["transport_errors"] == 1
+    assert totals["reconnects"] == 1
+    assert totals["servers"]["github"]["last_error_kind"] == "transport_error"
+
+    await asyncio.create_task(close_mcp_servers(agent))
+    assert get_mcp_server_health(agent)["github"]["pool_connected"] is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_structured_content_preserves_dict_logs_preview_and_combines_harness_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nooa.mcp.metrics import McpHarnessMetrics
+    from nooa.mcp.tool import MCPToolError
+    from nooa.runtime.harness_metrics import harness_metrics_session
+
+    from noah_code.mcp_setup import (
+        format_mcp_result_preview,
+        get_mcp_server_health,
+        mcp_health_totals,
+    )
+
+    assert format_mcp_result_preview({"b": 2, "a": "line1\nline2"}) == '{"a": "line1\\nline2", "b": 2}'
+    assert format_mcp_result_preview("line1\nline2") == "line1 line2"
+    long_preview = format_mcp_result_preview({"payload": "x" * 300}, max_chars=40)
+    assert len(long_preview) <= 40
+    assert long_preview.endswith("…")
+
+    fake = ModuleType("nooa.mcp")
+    mode = "ok"
+
+    class FakeTool:
+        async def _call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            if mode == "tool_error":
+                raise MCPToolError("issues", name, "validation failed")
+            if mode == "result_error":
+                return {"ok": False, "error": "rate limit exceeded", "retry_after": 30}
+            return {"id": 42, "title": arguments["title"], "nested": {"ok": True}}
+
+    class FakeManager:
+        @staticmethod
+        def create_from_server(_name: str, **_spec: object) -> FakeTool:
+            return FakeTool()
+
+    fake.MCPManager = FakeManager
+    monkeypatch.setitem(sys.modules, "nooa.mcp", fake)
+    runtime = RuntimeStateStore(tmp_path / "session")
+    agent = SimpleNamespace(_runtime=runtime, _sandbox_approved_roots=set())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES)
+
+    attr = await attach_mcp_server(
+        agent,
+        "issues",
+        {"command": "true"},
+        engine=engine,
+        approvals=ApprovalBroker(engine),
+        startup=True,
+    )
+    attached = getattr(agent, attr)
+
+    # Typed dict preserved on fresh call and cached durable replay.
+    result = await attached._call_tool("create_issue", {"title": "Structured"})
+    assert isinstance(result, dict)
+    assert result == {"id": 42, "title": "Structured", "nested": {"ok": True}}
+    cached = await attached._call_tool("create_issue", {"title": "Structured"})
+    assert isinstance(cached, dict)
+    assert cached == result
+
+    # Concise preview logged in runtime events.
+    import sqlite3
+
+    def _runtime_events(kind: str) -> list[dict[str, object]]:
+        with sqlite3.connect(runtime.path) as conn:
+            rows = conn.execute(
+                "SELECT payload FROM runtime_events WHERE kind = ? ORDER BY sequence ASC",
+                (kind,),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    completed_events = _runtime_events("mcp.effect.completed")
+    assert completed_events
+    assert completed_events[-1]["result_type"] == "dict"
+    assert '"id": 42' in str(completed_events[-1]["preview"])
+
+    # Structured result with error field + NOOA McpHarnessMetrics combined cleanly without double-counting.
+    with harness_metrics_session() as hm:
+        mode = "result_error"
+        err_dict = await attached._call_tool("get_quota", {})
+        assert isinstance(err_dict, dict)
+        assert err_dict["error"] == "rate limit exceeded"
+        hm.extension(McpHarnessMetrics).result_error("issues.get_quota")
+        hm.extension(McpHarnessMetrics).result_error("external.lookup")
+
+        # Mutating MCPToolError logs [tool_error] classification in durable failure record.
+        mode = "tool_error"
+        with pytest.raises(MCPToolError, match="validation failed"):
+            await attached._call_tool("create_issue", {"title": "WillFail"})
+
+        health = get_mcp_server_health(agent)
+        assert health["issues"]["result_errors"] == 1  # max(local=1, harness=1), not 2
+        assert health["issues"]["tool_errors"] == 1
+        assert health["issues"]["transport_errors"] == 0
+        assert health["external"]["result_errors"] == 1
+
+        totals = mcp_health_totals(agent)
+        assert totals["tool_errors"] == 1
+        assert totals["result_errors"] == 2
+        assert totals["transport_errors"] == 0
+        assert "issues.get_quota" in totals["result_error_calls"]
+        assert "external.lookup" in totals["result_error_calls"]
+
+    failed_events = _runtime_events("mcp.effect.failed")
+    assert failed_events
+    assert failed_events[-1]["error_kind"] == "tool_error"
+    with sqlite3.connect(runtime.path) as conn:
+        effect_errors = [
+            row[0] for row in conn.execute("SELECT error FROM effects WHERE state = 'failed'").fetchall()
+        ]
+    assert any("[tool_error]" in err and "validation failed" in err for err in effect_errors)
+    runtime.close()

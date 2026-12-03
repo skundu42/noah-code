@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 from noah_code.approvals import ApprovalBroker, ApprovalChoice
 from noah_code.config import DEFAULT_PERMISSION_RULES
@@ -441,8 +442,6 @@ async def test_subagent_handles_wait_and_input_outcomes(
     import asyncio
     import json
 
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
-
     from noah_code.agent import CodingAgent
     from noah_code.agents import builtin_agents
     from noah_code.config import NoahCodeConfig
@@ -538,3 +537,240 @@ async def test_task_lifecycle_uses_typed_outcome(tmp_path: Path, outcome: str) -
     else:
         assert isinstance(await tasks.run("explore", "inspect"), str)
     assert tasks.snapshot()[-1]["state"] == ("completed" if outcome == "prose" else outcome)
+
+
+@pytest.mark.asyncio
+async def test_subagent_agent_message_subscription_need_input_explanation_and_unsub(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    from noah_code.agent import CodingAgent
+    from noah_code.agents import builtin_agents
+    from noah_code.config import NoahCodeConfig
+    from noah_code.tools.task_tools import run_subagent
+
+    # 1) Multiple self.message() calls arrive via AgentMessage event subscription (no _render_message).
+    llm_done = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="0",
+                        name="execute_python",
+                        arguments=json.dumps(
+                            {
+                                "code": (
+                                    'self.message("progress note alpha")\n'
+                                    'self.message("progress note beta")\n'
+                                    'return_result(Done(explanation="finished cleanly"))'
+                                )
+                            }
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    parent = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(auto_approve=True, unsafe_inprocess_code_execution=True),
+        llm=llm_done,
+        nested=True,
+    )
+    explore = next(spec for spec in builtin_agents() if spec.name == "explore")
+    try:
+        out = await asyncio.wait_for(run_subagent(parent, explore, "check notes"), timeout=5)
+    finally:
+        await parent.close_tools()
+    assert "progress note alpha" in out
+    assert "progress note beta" in out
+    assert "finished cleanly" in out
+
+    # 2) NeedInput.explanation is preserved as fallback status text when reason is omitted.
+    llm_need = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="0",
+                        name="execute_python",
+                        arguments=json.dumps(
+                            {
+                                "code": (
+                                    'return_result(NeedInput('
+                                    'question="Deploy to staging or prod?", '
+                                    'explanation="blocked on environment choice"))'
+                                )
+                            }
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    parent2 = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(auto_approve=True, unsafe_inprocess_code_execution=True),
+        llm=llm_need,
+        nested=True,
+    )
+    tasks = TaskTools(parent2.ws._workspace, parent2.engine, parent2.approvals, parent=parent2)
+    try:
+        need_out = await asyncio.wait_for(tasks.run("explore", "deploy"), timeout=5)
+    finally:
+        await parent2.close_tools()
+    assert need_out.startswith("[NEED_INPUT] ")
+    assert "Deploy to staging or prod?" in need_out
+    assert "blocked on environment choice" in need_out
+    assert tasks.snapshot()[-1]["state"] == "needs_input"
+
+    # 3) Duck-typed NeedInput with only explanation falls back cleanly & AgentMessage unsub runs on teardown.
+    from nooa.interactive import NeedInput as _NeedInput
+
+    unsub_called = False
+    created_children: list[object] = []
+    real_coding_agent = CodingAgent
+
+    class _TrackingCodingAgent(real_coding_agent):  # type: ignore[misc]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_children.append(self)
+            real_on = self.event_manager.on
+
+            def _wrapped_on(event_type, callback):
+                real_unsub = real_on(event_type, callback)
+                if event_type == "AgentMessage":
+                    def _tracked_unsub():
+                        nonlocal unsub_called
+                        unsub_called = True
+                        real_unsub()
+
+                    return _tracked_unsub
+                return real_unsub
+
+            self.event_manager.on = _wrapped_on  # type: ignore[method-assign]
+
+        async def handle(self, _notification):  # type: ignore[override]
+            fake = _NeedInput.model_construct(question="", reason=None, explanation="need confirmation details")
+            return fake
+
+    import noah_code.agent as _agent_mod
+
+    orig_cls = _agent_mod.CodingAgent
+    _agent_mod.CodingAgent = _TrackingCodingAgent  # type: ignore[misc]
+    parent3 = real_coding_agent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(auto_approve=True, unsafe_inprocess_code_execution=True),
+        llm=FakeLLMClient(),
+        nested=True,
+    )
+    try:
+        fallback_out = await asyncio.wait_for(run_subagent(parent3, explore, "confirm"), timeout=5)
+    finally:
+        _agent_mod.CodingAgent = orig_cls  # type: ignore[misc]
+        await parent3.close_tools()
+    assert fallback_out == "[NEED_INPUT] need confirmation details"
+    assert unsub_called is True
+    assert created_children and not hasattr(created_children[0], "_render_message")
+
+
+@pytest.mark.asyncio
+async def test_subagent_distributed_tracing_nests_under_parent_cell_and_isolates_context(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    from nooa.runtime.hooks import get_hooks, set_hooks
+    from nooa.tracing import get_span_attributes, session_scope
+    from nooa.tracing._hooks_impl import OpenInferenceHooks, _current_code_execution
+    from nooa.tracing._session_processor import SessionSpanProcessor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from noah_code.agent import CodingAgent
+    from noah_code.agents import builtin_agents
+    from noah_code.config import NoahCodeConfig
+    from noah_code.tools.task_tools import run_subagent
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SessionSpanProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test.subagent.tracing")
+    hooks = OpenInferenceHooks(tracer=tracer)
+
+    llm = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="0",
+                        name="execute_python",
+                        arguments=json.dumps(
+                            {"code": 'return_result(Done(explanation="traced ok"))'}
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    parent = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(auto_approve=True, unsafe_inprocess_code_execution=True),
+        llm=llm,
+        nested=True,
+    )
+    explore = next(spec for spec in builtin_agents() if spec.name == "explore")
+    prev_hooks = get_hooks()
+    set_hooks(hooks)
+    try:
+        with session_scope("sess-parent-trace"):
+            parent_cell_span = tracer.start_span("code_execution")
+            token = _current_code_execution.set((parent_cell_span, None))
+            try:
+                out = await asyncio.wait_for(
+                    run_subagent(parent, explore, "trace me"), timeout=5
+                )
+            finally:
+                _current_code_execution.reset(token)
+                parent_cell_span.end()
+            # Subagent span attributes must NOT leak into the parent context!
+            assert "noah.subagent.name" not in get_span_attributes()
+    finally:
+        set_hooks(prev_hooks)
+        await parent.close_tools()
+        provider.shutdown()
+
+    assert "traced ok" in out
+    spans = exporter.get_finished_spans()
+    child_handle_spans = [
+        span
+        for span in spans
+        if span.name == "method.handle"
+        and (span.attributes or {}).get("agent.name") == "subagent:explore"
+    ]
+    assert child_handle_spans, f"expected subagent:explore method.handle span in {[s.name for s in spans]}"
+    child_span = child_handle_spans[0]
+    parent_ctx = parent_cell_span.get_span_context()
+    assert child_span.context.trace_id == parent_ctx.trace_id
+    assert child_span.parent is not None
+    assert child_span.parent.span_id == parent_ctx.span_id
+    attrs = dict(child_span.attributes or {})
+    assert attrs["agent.name"] == "subagent:explore"
+    assert attrs["session.id"] == "sess-parent-trace"
+    assert attrs["noah.subagent.name"] == "explore"
+    assert attrs["noah.subagent.mode"] == "plan"
+    assert attrs["noah.subagent.readonly"] is True

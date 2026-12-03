@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import json
 import os
 import re
+import socket
 import sqlite3
 import tempfile
 import time
@@ -28,6 +30,85 @@ if TYPE_CHECKING:
 
 class SessionError(RuntimeError):
     """Session load/create failure."""
+
+
+def format_lock_owner(pid: int | None, host: str | None) -> str:
+    """Format a NOOA session lock owner as ``pid@host`` (or ``pid <n>``)."""
+
+    if pid is not None and host:
+        return f"{pid}@{host}"
+    if pid is not None:
+        return f"pid {pid}"
+    if host:
+        return host
+    return ""
+
+
+class SessionLockedError(SessionError):
+    """Raised when a session SQLite database is actively locked by another process."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        session_id: str,
+        owner_pid: int | None = None,
+        owner_host: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.owner_pid = owner_pid
+        self.owner_host = owner_host
+
+    @property
+    def owner(self) -> str:
+        return format_lock_owner(self.owner_pid, self.owner_host)
+
+
+@dataclass(frozen=True)
+class SessionLockOwner:
+    """Owner metadata read from a session's NOOA SQLite ``.lock`` file."""
+
+    session_id: str
+    pid: int | None
+    host: str | None
+    active: bool = True
+
+    @property
+    def label(self) -> str:
+        return format_lock_owner(self.pid, self.host)
+
+    def __str__(self) -> str:
+        return self.label
+
+
+def _lock_is_actively_held(lock_path: Path, *, host: str | None) -> bool:
+    """Non-destructively probe whether ``lock_path`` has an active flock or remote owner."""
+
+    if not lock_path.is_file():
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return bool(host)
+
+    try:
+        descriptor = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        return isinstance(exc, BlockingIOError) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}
+    else:
+        with contextlib.suppress(OSError):
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        # On a shared mount across hosts, flock is kernel-local; treat a foreign
+        # hostname written in the lock file as actively owned by that host.
+        return bool(host and host != socket.gethostname())
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -106,6 +187,43 @@ class SessionStore:
 
     def _db_path(self, session_id: str) -> Path:
         return self._session_path(session_id) / "session.db"
+
+    def _lock_path(self, session_id: str) -> Path:
+        return self._db_path(session_id).with_suffix(".lock")
+
+    def session_lock_owner(
+        self,
+        session_id: str,
+        *,
+        check_active: bool = False,
+    ) -> SessionLockOwner | None:
+        """Read NOOA's SQLite session lock owner (``pid@host``) without modifying the lock file.
+
+        Returns ``None`` when no lock file exists, the lock file was cleanly
+        blanked on close, or (when ``check_active=True``) the recorded local
+        process no longer holds the kernel flock.
+        """
+
+        lock_path = self._lock_path(session_id)
+        if not lock_path.is_file():
+            return None
+        from nooa.storage import read_lock_owner
+
+        pid, host = read_lock_owner(str(lock_path))
+        if pid is None and host is None:
+            if check_active and _lock_is_actively_held(lock_path, host=None):
+                return SessionLockOwner(session_id=session_id, pid=None, host=None, active=True)
+            return None
+        active = _lock_is_actively_held(lock_path, host=host)
+        if check_active and not active:
+            return None
+        return SessionLockOwner(session_id=session_id, pid=pid, host=host, active=active)
+
+    def session_lock_owner_label(self, session_id: str, *, check_active: bool = False) -> str:
+        """Return ``pid@host`` (or ``""`` if unlocked) for UI status/modals."""
+
+        owner = self.session_lock_owner(session_id, check_active=check_active)
+        return owner.label if owner is not None else ""
 
     def open_runtime(
         self, session_id: str, *, max_events: int = 20_000
@@ -238,20 +356,61 @@ class SessionStore:
             )
         return meta
 
-    def open_storage(self, session_id: str) -> SQLiteStorageManager:
+    def open_storage(
+        self,
+        session_id: str,
+        *,
+        must_exist: bool = False,
+    ) -> SQLiteStorageManager:
         # Importing NOOA eagerly pulls in LiteLLM and every provider adapter. Keep
         # session discovery and CLI startup lightweight; the runtime is only
         # needed once a session is actually opened.
-        from nooa.storage import SQLiteStorageManager
+        from nooa.storage import (
+            SessionAlreadyActiveError,
+            SQLiteStorageManager,
+            read_lock_owner,
+        )
 
         db = self._db_path(session_id)
-        db.parent.mkdir(parents=True, exist_ok=True)
+        meta_path = self._meta_path(session_id)
+        # Never create a ghost directory or empty SQLite file for a missing/typo'd
+        # session id, or when opening an existing DB for resume/inspection.
+        effective_must_exist = must_exist or (not db.exists() and not meta_path.is_file())
+        if not effective_must_exist:
+            db.parent.mkdir(parents=True, exist_ok=True)
         storage = None
         try:
-            storage = SQLiteStorageManager(db)
+            storage = SQLiteStorageManager(db, must_exist=effective_must_exist)
             if db.exists():
                 db.chmod(0o600)
             return storage
+        except SessionAlreadyActiveError as exc:
+            if storage is not None:
+                with contextlib.suppress(Exception):
+                    storage.close()
+            pid, host = read_lock_owner(str(self._lock_path(session_id)))
+            if pid is None:
+                pid = exc.owner_pid
+            owner = format_lock_owner(pid, host)
+            holder = f" ({owner})" if owner else ""
+            raise SessionLockedError(
+                f"session {session_id} is already active in another process{holder}",
+                session_id=session_id,
+                owner_pid=pid,
+                owner_host=host,
+            ) from exc
+        except sqlite3.OperationalError as exc:
+            if storage is not None:
+                with contextlib.suppress(Exception):
+                    storage.close()
+            if effective_must_exist and not db.exists():
+                raise SessionError(
+                    f"session database not found for {session_id}: {db}"
+                ) from exc
+            raise SessionError(
+                f"cannot open session database {db}: {exc}. "
+                f"If damaged, delete with: noah-code sessions delete {session_id}"
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - surface recovery path
             if storage is not None:
                 with contextlib.suppress(Exception):
@@ -260,6 +419,11 @@ class SessionStore:
                 f"cannot open session database {db}: {exc}. "
                 f"If damaged, delete with: noah-code sessions delete {session_id}"
             ) from exc
+
+    def open_existing_storage(self, session_id: str) -> SQLiteStorageManager:
+        """Open an existing session DB with ``must_exist=True`` (refuses missing DBs)."""
+
+        return self.open_storage(session_id, must_exist=True)
 
     def list_sessions(self, workspace: Workspace | None = None) -> list[SessionMeta]:
         items: list[SessionMeta] = []
@@ -475,7 +639,7 @@ class SessionStore:
     def delete(self, session_id: str) -> None:
         import shutil
 
-        from nooa.storage.sqlite import delete_sqlite_database
+        from nooa.storage import SessionAlreadyActiveError, delete_sqlite_database, read_lock_owner
 
         path = self._session_path(session_id)
         if not path.exists():
@@ -498,6 +662,18 @@ class SessionStore:
                             child_sessions = parsed
         try:
             delete_sqlite_database(self._db_path(session_id))
+        except SessionAlreadyActiveError as exc:
+            pid, host = read_lock_owner(str(self._lock_path(session_id)))
+            if pid is None:
+                pid = exc.owner_pid
+            owner = format_lock_owner(pid, host)
+            holder = f" ({owner})" if owner else ""
+            raise SessionLockedError(
+                f"cannot delete active session {session_id}{holder}: {exc}",
+                session_id=session_id,
+                owner_pid=pid,
+                owner_host=host,
+            ) from exc
         except Exception as exc:
             raise SessionError(f"cannot delete active session {session_id}: {exc}") from exc
 

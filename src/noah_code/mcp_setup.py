@@ -10,12 +10,13 @@ import os
 import re
 import shlex
 import tempfile
+import threading
 import types
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from noah_code.approvals import ApprovalBroker
@@ -61,6 +62,7 @@ _RESERVED_AGENT_ATTRS = frozenset(
         "_journal",
         "_llm",
         "_lightweight_llm",
+        "_mcp_health",
         "_mcp_stdio_pools",
         "_observability_event_manager",
         "_observability_unsubs",
@@ -132,7 +134,245 @@ def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
     return found
 
 
+def is_mcp_tool_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is an application-level MCP ``MCPToolError`` (``isError``).
+
+    Application-level tool errors mean the MCP server responded cleanly and
+    reported a tool failure; they must never be treated as stdio transport
+    disconnects or trigger pool teardown/retries.
+    """
+
+    mcp_tool_error_cls: type[BaseException] | None = None
+    with suppress(ImportError, AttributeError):
+        from nooa.mcp.tool import MCPToolError
+
+        if isinstance(MCPToolError, type) and issubclass(MCPToolError, BaseException):
+            mcp_tool_error_cls = MCPToolError
+    if mcp_tool_error_cls is None:
+        with suppress(ImportError, AttributeError):
+            from nooa.mcp import MCPToolError as _MCPToolError
+
+            if isinstance(_MCPToolError, type) and issubclass(_MCPToolError, BaseException):
+                mcp_tool_error_cls = _MCPToolError
+
+    for item in _iter_exception_chain(exc):
+        if mcp_tool_error_cls is not None and isinstance(item, mcp_tool_error_cls):
+            return True
+        if type(item).__name__ == "MCPToolError":
+            return True
+    return False
+
+
+def classify_mcp_error(exc: BaseException) -> Literal["tool_error", "transport_error"]:
+    """Distinguish application-level MCP tool errors from transport failures."""
+
+    return "tool_error" if is_mcp_tool_error(exc) else "transport_error"
+
+
+def format_mcp_result_preview(value: Any, *, max_chars: int = 200) -> str:
+    """Format a concise single-line preview of an MCP result for logs and UI status.
+
+    Typed ``dict`` results from ``structuredContent`` stay untouched for CodeAct
+    cells; this helper only builds bounded human-readable summaries.
+    """
+
+    if max_chars <= 0:
+        return ""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        try:
+            raw = json.dumps(
+                value,
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                sort_keys=True,
+                default=str,
+            )
+        except Exception:  # noqa: BLE001
+            raw = str(value)
+    elif isinstance(value, list | tuple):
+        try:
+            raw = json.dumps(
+                list(value),
+                ensure_ascii=False,
+                separators=(", ", ": "),
+                default=str,
+            )
+        except Exception:  # noqa: BLE001
+            raw = str(value)
+    else:
+        raw = str(value)
+    cleaned = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", raw).split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars == 1:
+        return cleaned[:1]
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def _format_mcp_error_message(exc: BaseException, *, max_chars: int = 400) -> str:
+    if is_mcp_tool_error(exc):
+        server = getattr(exc, "server", None)
+        tool = getattr(exc, "tool", None)
+        detail = getattr(exc, "message", None)
+        if detail and server and tool:
+            raw = f"{server}.{tool}: {detail}"
+        elif detail:
+            raw = str(detail)
+        else:
+            raw = str(exc)
+    else:
+        raw = str(exc) or type(exc).__name__
+    return format_mcp_result_preview(raw, max_chars=max_chars)
+
+
+@dataclass
+class MCPServerHealth:
+    """Per-server MCP runtime health distinguishing tool vs transport errors."""
+
+    name: str
+    transport: str = "unknown"
+    calls: int = 0
+    tool_errors: int = 0
+    result_errors: int = 0
+    transport_errors: int = 0
+    reconnects: int = 0
+    last_tool: str = ""
+    last_error_kind: str = ""
+    last_error: str = ""
+    last_result_preview: str = ""
+    pool_connected: bool | None = None
+
+    @property
+    def total_errors(self) -> int:
+        return self.tool_errors + self.result_errors + self.transport_errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "transport": self.transport,
+            "calls": self.calls,
+            "tool_errors": self.tool_errors,
+            "result_errors": self.result_errors,
+            "transport_errors": self.transport_errors,
+            "reconnects": self.reconnects,
+            "total_errors": self.total_errors,
+            "last_tool": self.last_tool,
+            "last_error_kind": self.last_error_kind,
+            "last_error": self.last_error,
+            "last_result_preview": self.last_result_preview,
+            "pool_connected": self.pool_connected,
+        }
+
+
+_MCP_HEALTH_LOCK = threading.Lock()
+_GLOBAL_MCP_HEALTH: dict[str, MCPServerHealth] = {}
+
+
+def reset_mcp_health_registry() -> None:
+    """Clear the process-level MCP health registry (primarily for test isolation)."""
+
+    with _MCP_HEALTH_LOCK:
+        _GLOBAL_MCP_HEALTH.clear()
+
+
+def _read_nooa_mcp_result_errors() -> list[str]:
+    """Read live NOOA ``McpHarnessMetrics.result_errors`` without mutating metrics state."""
+
+    try:
+        from nooa.mcp.metrics import McpHarnessMetrics
+        from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
+    except ImportError:
+        return []
+    hm = get_harness_metrics()
+    if not isinstance(hm, HarnessMetrics):
+        return []
+    ext = getattr(hm, "_extensions", {}).get(McpHarnessMetrics)
+    if ext is None:
+        return []
+    raw = getattr(ext, "result_errors", ())
+    return [str(item) for item in raw if item]
+
+
+def get_mcp_server_health(agent: Any | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured per-server MCP health combining local tracking & NOOA McpHarnessMetrics."""
+
+    source: dict[str, MCPServerHealth] = {}
+    pools: dict[str, Any] = {}
+    if agent is not None:
+        tracked = getattr(agent, "_mcp_health", None)
+        if isinstance(tracked, dict):
+            source = {
+                str(key): value
+                for key, value in tracked.items()
+                if isinstance(value, MCPServerHealth)
+            }
+        raw_pools = getattr(agent, "_mcp_stdio_pools", None)
+        if isinstance(raw_pools, dict):
+            pools = dict(raw_pools)
+    else:
+        with _MCP_HEALTH_LOCK:
+            source = dict(_GLOBAL_MCP_HEALTH)
+
+    snapshot: dict[str, dict[str, Any]] = {}
+    for srv_name, health in sorted(source.items()):
+        row = health.to_dict()
+        attr = re_attr(srv_name)
+        pool = pools.get(attr)
+        if isinstance(pool, _PersistentStdioSession):
+            row["pool_connected"] = pool.is_connected
+        snapshot[srv_name] = row
+
+    # Merge live NOOA McpHarnessMetrics result_errors (calls formatted as "<server>.<tool>").
+    harness_calls = _read_nooa_mcp_result_errors()
+    harness_by_server: dict[str, list[str]] = {}
+    for call in harness_calls:
+        server_name = call.partition(".")[0].strip() or "unknown"
+        harness_by_server.setdefault(server_name, []).append(call)
+
+    for srv_name, calls in harness_by_server.items():
+        if srv_name in snapshot:
+            merged_result_errors = max(int(snapshot[srv_name]["result_errors"]), len(calls))
+            snapshot[srv_name]["result_errors"] = merged_result_errors
+            snapshot[srv_name]["total_errors"] = (
+                int(snapshot[srv_name]["tool_errors"])
+                + merged_result_errors
+                + int(snapshot[srv_name]["transport_errors"])
+            )
+            snapshot[srv_name]["result_error_calls"] = list(calls)
+        else:
+            synthetic = MCPServerHealth(
+                name=srv_name,
+                result_errors=len(calls),
+                last_error_kind="result_error",
+                last_tool=calls[-1].partition(".")[2] if "." in calls[-1] else calls[-1],
+            ).to_dict()
+            synthetic["result_error_calls"] = list(calls)
+            snapshot[srv_name] = synthetic
+
+    return snapshot
+
+
+def mcp_health_totals(agent: Any | None = None) -> dict[str, Any]:
+    """Return aggregate MCP error & call counters distinguishing tool vs transport errors."""
+
+    servers = get_mcp_server_health(agent)
+    harness_calls = _read_nooa_mcp_result_errors()
+    return {
+        "calls": sum(int(row["calls"]) for row in servers.values()),
+        "tool_errors": sum(int(row["tool_errors"]) for row in servers.values()),
+        "result_errors": sum(int(row["result_errors"]) for row in servers.values()),
+        "transport_errors": sum(int(row["transport_errors"]) for row in servers.values()),
+        "reconnects": sum(int(row["reconnects"]) for row in servers.values()),
+        "result_error_calls": harness_calls,
+        "servers": servers,
+    }
+
+
 def _is_stdio_transport_error(exc: BaseException) -> bool:
+    if is_mcp_tool_error(exc):
+        return False
     for item in _iter_exception_chain(exc):
         if isinstance(
             item,
@@ -238,7 +478,9 @@ class _PersistentStdioSession:
             try:
                 yield session
             except BaseException as exc:
-                if self.runner_failed or _is_stdio_transport_error(exc):
+                if self.runner_failed or (
+                    not is_mcp_tool_error(exc) and _is_stdio_transport_error(exc)
+                ):
                     await self._teardown_locked()
                 raise
 
@@ -298,6 +540,12 @@ async def close_mcp_servers(agent: Any) -> None:
 
     if pools:
         await asyncio.gather(*(pool.aclose() for pool in pools), return_exceptions=True)
+
+    health_map = getattr(agent, "_mcp_health", None)
+    if isinstance(health_map, dict):
+        for entry in health_map.values():
+            if isinstance(entry, MCPServerHealth) and entry.transport == "stdio":
+                entry.pool_connected = False
 
 
 _REAL_PATH_HOME = Path.home
@@ -832,16 +1080,64 @@ async def attach_mcp_server(
     except ImportError as exc:
         raise RuntimeError("MCP support is not installed; run: uv sync --extra mcp") from exc
 
+    normalized_spec = _normalized_spec(spec)
     tool = await asyncio.to_thread(
         MCPManager.create_from_server,
         name,
-        **_normalized_spec(spec),
+        **normalized_spec,
     )
     stdio_pool = _install_persistent_stdio_pool(tool)
+    transport = str(
+        normalized_spec.get("transport")
+        or ("stdio" if normalized_spec.get("command") else "streamable-http")
+    )
+    health = MCPServerHealth(
+        name=name,
+        transport=transport,
+        pool_connected=False if stdio_pool is not None else None,
+    )
+    with suppress(Exception):
+        tool._noah_mcp_health = health
+    with suppress(Exception):
+        agent_health = getattr(agent, "_mcp_health", None)
+        if not isinstance(agent_health, dict):
+            agent_health = {}
+            agent._mcp_health = agent_health
+        agent_health[name] = health
+    with _MCP_HEALTH_LOCK:
+        _GLOBAL_MCP_HEALTH[name] = health
+
     runtime = getattr(agent, "_runtime", None)
     if callable(getattr(tool, "_call_tool", None)):
         original_call = tool._call_tool
         browser_effect_lock = asyncio.Lock()
+
+        def _sync_pool_state() -> None:
+            if stdio_pool is not None:
+                health.pool_connected = stdio_pool.is_connected
+
+        def _record_success(tool_name: str, value: Any) -> Any:
+            preview = format_mcp_result_preview(value)
+            health.last_tool = tool_name
+            health.last_result_preview = preview
+            if isinstance(value, dict) and value.get("error"):
+                health.result_errors += 1
+                health.last_error_kind = "result_error"
+                health.last_error = format_mcp_result_preview(value.get("error"), max_chars=240)
+            _sync_pool_state()
+            return value
+
+        def _record_failure(tool_name: str, exc: BaseException) -> Literal["tool_error", "transport_error"]:
+            kind = classify_mcp_error(exc)
+            health.last_tool = tool_name
+            health.last_error_kind = kind
+            health.last_error = _format_mcp_error_message(exc)
+            if kind == "tool_error":
+                health.tool_errors += 1
+            else:
+                health.transport_errors += 1
+            _sync_pool_state()
+            return kind
 
         async def _call_once(
             tool_name: str,
@@ -857,17 +1153,34 @@ async def attach_mcp_server(
             clean: dict[str, Any],
             preserve_none: set[str] | frozenset[str],
         ) -> Any:
+            health.calls += 1
+            health.last_tool = tool_name
             was_connected = stdio_pool.is_connected if stdio_pool is not None else False
             try:
-                return await _call_once(tool_name, clean, preserve_none)
+                value = await _call_once(tool_name, clean, preserve_none)
+                return _record_success(tool_name, value)
             except Exception as exc:
+                if is_mcp_tool_error(exc):
+                    # Application-level MCP tool error (isError=True): keep stdio pool
+                    # alive and never retry automatically.
+                    _record_failure(tool_name, exc)
+                    raise
                 if (
                     stdio_pool is not None
                     and was_connected
                     and _is_stdio_transport_error(exc)
                 ):
+                    _record_failure(tool_name, exc)
+                    health.reconnects += 1
                     await stdio_pool.aclose()
-                    return await _call_once(tool_name, clean, preserve_none)
+                    _sync_pool_state()
+                    try:
+                        value = await _call_once(tool_name, clean, preserve_none)
+                        return _record_success(tool_name, value)
+                    except Exception as retry_exc:
+                        _record_failure(tool_name, retry_exc)
+                        raise
+                _record_failure(tool_name, exc)
                 raise
 
         async def _invoke(
@@ -912,9 +1225,32 @@ async def attach_mcp_server(
             try:
                 value = await _call_underlying(tool_name, clean, preserve_none)
             except Exception as exc:
-                runtime.fail_effect(effect_key, str(exc))
+                error_kind = classify_mcp_error(exc)
+                error_summary = _format_mcp_error_message(exc)
+                runtime.fail_effect(effect_key, f"[{error_kind}] {error_summary}")
+                with suppress(Exception):
+                    runtime.event(
+                        "mcp.effect.failed",
+                        {
+                            "server": name,
+                            "tool": tool_name,
+                            "error_kind": error_kind,
+                            "error": error_summary,
+                        },
+                    )
                 raise
             runtime.complete_effect(effect_key, value)
+            with suppress(Exception):
+                runtime.event(
+                    "mcp.effect.completed",
+                    {
+                        "server": name,
+                        "tool": tool_name,
+                        "result_type": type(value).__name__,
+                        "preview": format_mcp_result_preview(value),
+                        "has_result_error": bool(isinstance(value, dict) and value.get("error")),
+                    },
+                )
             return value
 
         async def _durable_mcp_call(
