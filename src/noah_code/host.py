@@ -28,10 +28,10 @@ from noah_code.config import (
 )
 from noah_code.custom_commands import CustomCommand, discover_custom_commands
 from noah_code.event_bridge import install_event_bridge
-from noah_code.events import HostEvent, HostEventKind
+from noah_code.events import HostEvent, HostEventKind, StatusNoticeKind
 from noah_code.host_commands import HostCommandsMixin, _command_output
 from noah_code.redaction import safe_error_message
-from noah_code.sessions import SessionEventRecord, SessionMeta, SessionStore
+from noah_code.sessions import SessionEventRecord, SessionLockedError, SessionMeta, SessionStore
 from noah_code.steer import (
     SAFE_SLASH_WHILE_BUSY,
     STEER_QUEUE_CAP,
@@ -39,7 +39,7 @@ from noah_code.steer import (
     SteerQueue,
     expansion_failed,
 )
-from noah_code.telemetry import AgentTelemetry, setup_agent_telemetry
+from noah_code.telemetry import AgentTelemetry, harness_metrics_snapshot, setup_agent_telemetry
 from noah_code.themes import THEME_NAMES, get_theme
 from noah_code.ui.console import ConsoleUI
 from noah_code.ui.protocol import HostUI
@@ -84,10 +84,89 @@ _MEMORY_CUE = re.compile(
 )
 
 
+def _nooa_typed_errors() -> tuple[type[BaseException], ...]:
+    """Resolve NOOA 0.0.13 typed CodeAct exceptions without eager heavy imports."""
+
+    found: list[type[BaseException]] = []
+    with contextlib.suppress(ImportError):
+        from nooa.errors import CodeSyntaxError, IterationLimitExceeded, RetryLimitExceeded
+
+        for cls in (IterationLimitExceeded, RetryLimitExceeded, CodeSyntaxError):
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                found.append(cls)
+    return tuple(found)
+
+
+def _format_session_locked_error(exc: SessionLockedError) -> str:
+    """Format a SessionLockedError with its pid@host owner and recovery guidance."""
+
+    owner = getattr(exc, "owner", "") or ""
+    if owner:
+        return (
+            f"Session {exc.session_id} is locked by {owner}. "
+            "Close the other Noah process or use /worktree create for a separate checkout."
+        )
+    return safe_error_message(exc)
+
+
 def _friendly_agent_error(exc: Exception) -> str:
     """Turn framework/provider failures into bounded, actionable UI copy."""
 
+    if isinstance(exc, SessionLockedError):
+        return _format_session_locked_error(exc)
+
     raw = safe_error_message(exc)
+    exc_name = type(exc).__name__
+
+    iter_cls: type[BaseException] | None = None
+    retry_cls: type[BaseException] | None = None
+    syntax_cls: type[BaseException] | None = None
+    with contextlib.suppress(ImportError):
+        from nooa.errors import CodeSyntaxError, IterationLimitExceeded, RetryLimitExceeded
+
+        iter_cls = IterationLimitExceeded
+        retry_cls = RetryLimitExceeded
+        syntax_cls = CodeSyntaxError
+
+    if (iter_cls is not None and isinstance(exc, iter_cls)) or exc_name == "IterationLimitExceeded":
+        iteration = re.search(
+            r"Generation failed after (\d+) iterations \(max_iterations=(\d+)\)", raw
+        )
+        if iteration:
+            used, limit = iteration.groups()
+            return (
+                f"Reached the iteration limit ({used}/{limit} turns). "
+                "Continue with a narrower follow-up, or relaunch with "
+                "`--max-iterations N` / NOAH_CODE_MAX_ITERATIONS to raise the cap."
+            )
+        return (
+            "Reached the iteration limit without finishing the turn. "
+            "Continue with a narrower follow-up, or relaunch with "
+            "`--max-iterations N` / NOAH_CODE_MAX_ITERATIONS to raise the cap."
+        )
+
+    if (retry_cls is not None and isinstance(exc, retry_cls)) or exc_name == "RetryLimitExceeded":
+        retries = re.search(r"Generation failed after (\d+) errors", raw)
+        if retries:
+            return (
+                f"The model produced invalid tool code {retries.group(1)} times. "
+                "Try again; if it repeats, switch models with /model."
+            )
+        return (
+            "The model hit the retry limit after repeated invalid tool code or results. "
+            "Try again; if it repeats, switch models with /model."
+        )
+
+    if (syntax_cls is not None and isinstance(exc, syntax_cls)) or exc_name == "CodeSyntaxError":
+        orig = getattr(exc, "original_exception", None)
+        line_no = getattr(exc, "line_number", None) or getattr(orig, "lineno", None)
+        detail = safe_error_message(orig or exc, limit=240)
+        loc = f" at line {line_no}" if line_no else ""
+        return (
+            f"Generated tool code had a Python syntax error{loc}: {detail}. "
+            "Retry the turn, or switch models with /model if this repeats."
+        )
+
     iteration = re.search(r"Generation failed after (\d+) iterations \(max_iterations=(\d+)\)", raw)
     if iteration:
         used, limit = iteration.groups()
@@ -162,7 +241,13 @@ def _turn_outcome(result: Any) -> tuple[str, str, str | None]:
     if isinstance(result, Done):
         return "DONE", result.explanation or "", result.message
     if isinstance(result, NeedInput):
-        return "NEED_INPUT", result.reason or result.question or "", result.question
+        explanation = (
+            getattr(result, "reason", None)
+            or getattr(result, "explanation", None)
+            or getattr(result, "question", None)
+            or ""
+        )
+        return "NEED_INPUT", str(explanation), getattr(result, "question", None)
     if isinstance(result, Waiting):
         return "WAIT", result.explanation or "", result.message
     explanation = getattr(result, "explanation", "") or ""
@@ -238,6 +323,57 @@ async def _aclose_llm_chain(llm: Any) -> None:
                 if inspect.isawaitable(result):
                     await result
         current = getattr(current, "_inner", None)
+
+
+async def _aclose_agent(agent: Any) -> None:
+    """Close a NOOA 0.0.13 agent, its wrapped LLM clients, and its host tools."""
+
+    aclose = getattr(agent, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            res = aclose()
+            if inspect.isawaitable(res):
+                await res
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        main_llm = getattr(agent, "_llm", None)
+        await _aclose_llm_chain(main_llm)
+        light_llm = getattr(agent, "_lightweight_llm", None)
+        if light_llm is not main_llm:
+            await _aclose_llm_chain(light_llm)
+    close_tools = getattr(agent, "close_tools", None)
+    if callable(close_tools):
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            res = close_tools()
+            if inspect.isawaitable(res):
+                await res
+
+
+def _emit_nooa_session_event(
+    agent: Any,
+    event_kind: Literal["resumed", "cleared"],
+    *,
+    session_id: str | None = None,
+    restored: bool = False,
+) -> None:
+    """Emit NOOA 0.0.13 SessionResumed / SessionCleared runtime lifecycle events."""
+
+    em = getattr(agent, "event_manager", None)
+    add_fn = getattr(em, "add", None)
+    if not callable(add_fn):
+        return
+    with contextlib.suppress(Exception):
+        from nooa.events import SessionCleared, SessionResumed
+
+        if event_kind == "resumed":
+            if not session_id:
+                return
+            event: Any = SessionResumed(session_id=session_id, restored=bool(restored))
+        else:
+            event = SessionCleared(session_id=session_id)
+        try:
+            add_fn(event, record=False)
+        except TypeError:
+            add_fn(event)
 
 
 @dataclass
@@ -390,6 +526,7 @@ class AgentHost(HostCommandsMixin):
     async def start(self) -> SessionMeta:
         from noah_code.worktree import infer_worktree_name, repo_id_for, worktree_storage_root
 
+        resuming_existing = self.meta is not None
         loaded_meta_updated_at = self.meta.updated_at if self.meta is not None else None
         if self.meta is None:
             repo_id = await asyncio.to_thread(repo_id_for, self.workspace.root)
@@ -435,14 +572,14 @@ class AgentHost(HostCommandsMixin):
             )
             self._lease_shared = shared
         try:
-            return await self._start_with_lease(loaded_meta_updated_at)
+            return await self._start_with_lease(
+                loaded_meta_updated_at,
+                resuming_existing=resuming_existing,
+            )
         except BaseException:
             self._teardown_event_bridge()
             if self._agent is not None:
-                with contextlib.suppress(Exception):
-                    await _aclose_llm_chain(self._agent._llm)
-                with contextlib.suppress(Exception):
-                    await self._agent.close_tools()
+                await _aclose_agent(self._agent)
                 self._agent = None
             if self._storage is not None:
                 with contextlib.suppress(Exception):
@@ -469,7 +606,27 @@ class AgentHost(HostCommandsMixin):
             return self.store._session_path(self.meta.session_id) / "blobs"
         return None
 
-    async def _start_with_lease(self, loaded_meta_updated_at: float | None) -> SessionMeta:
+    def _open_session_storage(
+        self,
+        session_id: str,
+        *,
+        resuming_existing: bool = False,
+    ) -> Any:
+        """Open SQLite storage, preferring must_exist=True when resuming an existing DB."""
+
+        open_existing = getattr(self.store, "open_existing_storage", None)
+        if resuming_existing and callable(open_existing):
+            db_path_fn = getattr(self.store, "_db_path", None)
+            if not callable(db_path_fn) or db_path_fn(session_id).is_file():
+                return open_existing(session_id)
+        return self.store.open_storage(session_id)
+
+    async def _start_with_lease(
+        self,
+        loaded_meta_updated_at: float | None,
+        *,
+        resuming_existing: bool = False,
+    ) -> SessionMeta:
         assert self.meta is not None
         self._runtime = await asyncio.to_thread(
             self.store.open_runtime,
@@ -611,7 +768,13 @@ class AgentHost(HostCommandsMixin):
         await self._setup_tracing_async(meta.session_id)
         # SQLiteStorageManager binds its sqlite3 connection to the creating thread,
         # so open_storage and CodingAgent initialization must stay on the event-loop thread.
-        self._storage = self.store.open_storage(meta.session_id)
+        self._storage = self._open_session_storage(
+            meta.session_id,
+            resuming_existing=resuming_existing,
+        )
+        self._attach_media_recovery_callback(llm)
+        if lightweight_llm is not llm:
+            self._attach_media_recovery_callback(lightweight_llm)
         agent = agent_class(
             self.workspace,
             self.config,
@@ -653,6 +816,9 @@ class AgentHost(HostCommandsMixin):
         agent._approvals.set_handler(self.ui.ask_approval)
         agent.ask.set_handler(self.ui.ask_questions)
         agent.ws.set_shell_chunk_handler(self._on_shell_chunk)
+        set_handover = getattr(agent.ws, "set_deadline_handover_handler", None)
+        if callable(set_handover):
+            set_handover(self._on_deadline_handover)
         agent.processes.set_lifecycle_handler(self._on_process_lifecycle)
         if getattr(agent, "task", None) is not None:
             agent.task.set_lifecycle_handler(self._on_subagent_lifecycle)
@@ -771,6 +937,12 @@ class AgentHost(HostCommandsMixin):
         if self.on_session_changed:
             with contextlib.suppress(Exception):
                 self.on_session_changed(self.meta)
+        _emit_nooa_session_event(
+            agent,
+            "resumed",
+            session_id=self.meta.session_id,
+            restored=bool(restored),
+        )
         await self._run_lifecycle("session_start")
         return self.meta
 
@@ -903,6 +1075,109 @@ class AgentHost(HostCommandsMixin):
 
     def _on_shell_chunk(self, stream: str, text: str) -> None:
         self.ui.render(HostEvent(HostEventKind.SHELL_CHUNK, text, meta={"stream": stream}))
+
+    def _on_media_recovery(self, payload: dict[str, Any]) -> None:
+        """Surface NOOA 0.0.13 rejected-media recovery & image-limit collapse notices."""
+
+        kind = str(payload.get("kind", "media") or "media").strip()
+        replaced = int(payload.get("replaced_count", 0) or 0)
+        model = str(payload.get("model", "") or "").strip()
+        error = str(payload.get("error", "") or "").strip()
+        total = int(payload.get("total_recoveries", 0) or 0)
+        if self._runtime is not None:
+            with contextlib.suppress(Exception):
+                self._runtime.event("llm.media_recovery", payload)
+        with contextlib.suppress(Exception):
+            self._telemetry.event(
+                "noah.media_recovery",
+                {
+                    "media.kind": kind,
+                    "media.replaced_count": replaced,
+                    "media.total_recoveries": total,
+                    "error.type": error,
+                },
+            )
+        target = model or "model"
+        count_label = replaced if replaced > 0 else 1
+        if "limit" in kind.lower() or kind.lower() == "image_limit":
+            msg = (
+                f"Media recovery: collapsed {count_label} older image(s) "
+                f"for {target} image limit"
+            )
+        else:
+            msg = (
+                f"Media recovery: replaced {count_label} unsupported {kind} "
+                f"attachment(s) for {target} and retried"
+            )
+        detail = msg + (f" ({error})" if error else "")
+        self.ui.render(
+            HostEvent.status_notice(
+                msg,
+                notice_kind=StatusNoticeKind.MEDIA_RECOVERY,
+                detail=detail,
+                model=model,
+                media_kind=kind,
+                replaced_count=replaced,
+                total_recoveries=total,
+                error=error,
+            )
+        )
+
+    def _on_deadline_handover(self, info: dict[str, Any]) -> None:
+        """Surface CellDeadline command handover to background ProcessTools with /work hint."""
+
+        job_id = str(info.get("job_id", "") or "").strip()
+        name = str(info.get("name", "") or "command").strip()
+        command = str(info.get("command", "") or "").strip()
+        timeout = info.get("timeout")
+        summary = str(info.get("summary", "") or "").strip()
+        if self._runtime is not None:
+            with contextlib.suppress(Exception):
+                self._runtime.event(
+                    "shell.deadline_handover",
+                    {
+                        "job_id": job_id,
+                        "name": name,
+                        "reason": str(info.get("reason", "cell_deadline")),
+                        "timeout": timeout,
+                    },
+                )
+        with contextlib.suppress(Exception):
+            self._telemetry.event(
+                "noah.deadline_handover",
+                {
+                    "job.id": job_id,
+                    "job.name": name,
+                    "deadline.timeout": timeout if isinstance(timeout, (int, float)) else 0.0,
+                },
+            )
+        timeout_part = f" after {float(timeout):.0f}s" if isinstance(timeout, (int, float)) else ""
+        ref = f"{job_id} ({name})" if job_id and job_id != name else (job_id or name)
+        msg = f"Handed off {ref}{timeout_part} to background · open /work"
+        self.ui.render(
+            HostEvent.status_notice(
+                msg,
+                notice_kind=StatusNoticeKind.DEADLINE_HANDOVER,
+                detail=summary or msg,
+                job_id=job_id,
+                name=name,
+                command=command[:200],
+                timeout=timeout,
+            )
+        )
+
+    def _attach_media_recovery_callback(self, llm: Any) -> None:
+        """Walk wrapped LLM layers and install ResilientLLM.set_on_media_recovery."""
+
+        seen: set[int] = set()
+        current = llm
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            setter = getattr(current, "set_on_media_recovery", None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    setter(self._on_media_recovery)
+            current = getattr(current, "_inner", None)
 
     def _on_process_lifecycle(
         self, job_id: str, name: str, message: str, terminal: bool = False
@@ -1079,12 +1354,7 @@ class AgentHost(HostCommandsMixin):
                 await self._cancel_background_tasks()
             self._teardown_event_bridge()
             if self._agent is not None:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await _aclose_llm_chain(self._agent._llm)
-                    if self._agent._lightweight_llm is not self._agent._llm:
-                        await _aclose_llm_chain(self._agent._lightweight_llm)
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await self._agent.close_tools()
+                await _aclose_agent(self._agent)
             if self._storage is not None:
                 self._storage.close()
                 self._storage = None
@@ -1430,15 +1700,13 @@ class AgentHost(HostCommandsMixin):
             await self._persist_async()
             if self._agent is not None:
                 await self._run_lifecycle("session_end")
+                _emit_nooa_session_event(self._agent, "cleared", session_id=None)
             if validated_workspace is not None:
                 self.workspace = validated_workspace
             self._pending_worktree_name = worktree_name
             self._teardown_event_bridge()
             if self._agent is not None:
-                with contextlib.suppress(Exception):
-                    await _aclose_llm_chain(self._agent._llm)
-                with contextlib.suppress(Exception):
-                    await self._agent.close_tools()
+                await _aclose_agent(self._agent)
             if self._storage is not None:
                 self._storage.close()
                 self._storage = None
@@ -1448,7 +1716,14 @@ class AgentHost(HostCommandsMixin):
             self._usage = UsageTracker()
             self.meta = None
             self._exit_requested = False
-            return await self.start()
+            new_meta = await self.start()
+            if self._agent is not None:
+                _emit_nooa_session_event(
+                    self._agent,
+                    "cleared",
+                    session_id=new_meta.session_id,
+                )
+            return new_meta
 
     async def switch_session(self, session_id: str) -> SessionMeta:
         """Persist current session and resume another."""
@@ -1459,6 +1734,18 @@ class AgentHost(HostCommandsMixin):
             rebound = await asyncio.to_thread(
                 self.store.workspace_for_resume, meta, self.workspace
             )
+            if self.meta is None or session_id != self.meta.session_id:
+                lock_fn = getattr(self.store, "session_lock_owner", None)
+                if callable(lock_fn):
+                    owner = await asyncio.to_thread(lock_fn, session_id, check_active=True)
+                    if owner is not None:
+                        holder = f" ({owner.label})" if getattr(owner, "label", "") else ""
+                        raise SessionLockedError(
+                            f"session {session_id} is already active in another process{holder}",
+                            session_id=session_id,
+                            owner_pid=getattr(owner, "pid", None),
+                            owner_host=getattr(owner, "host", None),
+                        )
             self._clear_steer_state()
             self._active_context_paths.clear()
             await self._cancel_background_tasks()
@@ -1467,10 +1754,7 @@ class AgentHost(HostCommandsMixin):
                 await self._run_lifecycle("session_end")
             self._teardown_event_bridge()
             if self._agent is not None:
-                with contextlib.suppress(Exception):
-                    await _aclose_llm_chain(self._agent._llm)
-                with contextlib.suppress(Exception):
-                    await self._agent.close_tools()
+                await _aclose_agent(self._agent)
             if self._storage is not None:
                 self._storage.close()
                 self._storage = None
@@ -1681,6 +1965,76 @@ class AgentHost(HostCommandsMixin):
         from noah_code.skills_setup import list_skills
 
         return list_skills(self.agent.skills)
+
+    def skill_diagnostics(self) -> Any:
+        """Return SkillRegistry conflict & notice diagnostics for the active session."""
+
+        from noah_code.skills_setup import SkillDiagnostics, skill_diagnostics
+
+        if self._agent is None:
+            return SkillDiagnostics()
+        skills = getattr(self._agent, "skills", None)
+        if skills is None:
+            return SkillDiagnostics()
+        diag_fn = getattr(skills, "diagnostics", None)
+        if callable(diag_fn):
+            with contextlib.suppress(Exception):
+                result = diag_fn()
+                if isinstance(result, SkillDiagnostics):
+                    return result
+        return skill_diagnostics(skills)
+
+    def sandbox_isolation_status(self) -> dict[str, Any]:
+        """Return read-only CodeAct sandbox & env-scrubbing posture."""
+
+        if self._agent is None:
+            return {}
+        fn = getattr(self._agent, "sandbox_isolation_status", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                status = fn()
+                if isinstance(status, dict):
+                    return status
+        return {}
+
+    def harness_metrics_snapshot(self) -> dict[str, Any]:
+        """Return the NOOA 0.0.13 harness, MCP, media & OTLP telemetry snapshot."""
+
+        return harness_metrics_snapshot(
+            telemetry=self._telemetry,
+            agent=self._agent,
+            config=self.config.tracing,
+        )
+
+    def mcp_server_health(self) -> dict[str, dict[str, Any]]:
+        """Return per-server MCPServerHealth distinguishing tool vs transport errors."""
+
+        from noah_code.mcp_setup import get_mcp_server_health
+
+        with contextlib.suppress(Exception):
+            return get_mcp_server_health(self._agent)
+        return {}
+
+    def session_lock_owner_label(
+        self,
+        session_id: str,
+        *,
+        check_active: bool = True,
+    ) -> str:
+        """Return ``pid@host`` when another process actively locks ``session_id``."""
+
+        if self.meta is not None and session_id == self.meta.session_id:
+            return ""
+        fn = getattr(self.store, "session_lock_owner_label", None)
+        if not callable(fn):
+            return ""
+        with contextlib.suppress(Exception):
+            try:
+                label = fn(session_id, check_active=check_active)
+            except TypeError:
+                label = fn(session_id)
+            return str(label) if isinstance(label, str) else ""
+        return ""
 
     def add_skill_from_path(self, path: str) -> Any:
         """Copy a compatible skill folder and discover it in this session."""
@@ -2234,7 +2588,15 @@ class AgentHost(HostCommandsMixin):
 
         from noah_code.llm import ResilientLLM
 
-        return ResilientLLM(client, retry_config, fallbacks=fallbacks, on_retry=self._record_retry)
+        resilient = ResilientLLM(
+            client,
+            retry_config,
+            fallbacks=fallbacks,
+            on_retry=self._record_retry,
+            on_media_recovery=self._on_media_recovery,
+        )
+        resilient.set_on_media_recovery(self._on_media_recovery)
+        return resilient
 
     async def _build_fallback_clients(
         self,
@@ -2626,7 +2988,14 @@ class AgentHost(HostCommandsMixin):
                     run_state = "failed"
                     telemetry_error_type = type(exc).__name__
                     explanation = _friendly_agent_error(exc)
-                    self.ui.render(HostEvent(HostEventKind.ERROR, explanation))
+                    typed_errors = _nooa_typed_errors()
+                    error_meta: dict[str, Any] = {}
+                    if (
+                        (typed_errors and isinstance(exc, typed_errors))
+                        or isinstance(exc, SessionLockedError)
+                    ):
+                        error_meta["error_type"] = telemetry_error_type
+                    self.ui.render(HostEvent(HostEventKind.ERROR, explanation, meta=error_meta))
                     logger.debug("handle() failed", exc_info=True)
                     break
 

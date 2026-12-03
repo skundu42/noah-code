@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import json
 import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from noah_code.events import HostEvent, HostEventKind
+from noah_code.events import HostEvent, HostEventKind, StatusNoticeKind
 from noah_code.permissions import is_secret_path
 
 Unsubscribe = Callable[[], None]
@@ -410,6 +411,179 @@ def _combine_edit_diff_meta(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return meta
 
 
+_MCP_TRANSPORT_MARKERS = (
+    "[transport_error]",
+    "transport",
+    "connection closed",
+    "connection reset",
+    "connection refused",
+    "broken pipe",
+    "end of file",
+    "eof",
+    "timed out",
+    "timeout",
+    "disconnect",
+    "stdio",
+    "closedresourceerror",
+    "stream closed",
+)
+
+
+def _format_mcp_preview(value: Any, *, max_chars: int = 160) -> str:
+    """Format a bounded single-line preview for structured MCP dict/list results."""
+
+    with contextlib.suppress(ImportError):
+        from noah_code.mcp_setup import format_mcp_result_preview
+
+        return format_mcp_result_preview(value, max_chars=max_chars)
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        try:
+            raw = json.dumps(value, ensure_ascii=False, separators=(", ", ": "), sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001
+            raw = str(value)
+    else:
+        raw = str(value)
+    return _shorten(raw, max_chars)
+
+
+def _classify_mcp_activity_error(
+    error: Any,
+    *,
+    is_mcp: bool,
+    agent: Any = None,
+    server: str = "",
+) -> str:
+    """Distinguish NOOA 0.0.13 MCPToolError (app-level, pool alive) vs transport failure."""
+
+    if not error:
+        return ""
+    if isinstance(error, BaseException):
+        with contextlib.suppress(ImportError):
+            from noah_code.mcp_setup import is_mcp_tool_error
+
+            if is_mcp_tool_error(error):
+                return "tool_error"
+        if type(error).__name__ == "MCPToolError":
+            return "tool_error"
+        return "transport_error" if is_mcp else ""
+
+    text = str(error).strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if (
+        "mcptoolerror" in lowered
+        or "[tool_error]" in lowered
+        or ("mcp tool" in lowered and "returned an error" in lowered)
+    ):
+        return "tool_error"
+    if "[transport_error]" in lowered:
+        return "transport_error"
+    if not is_mcp:
+        return ""
+    if server and agent is not None:
+        health_map = getattr(agent, "_mcp_health", None)
+        if isinstance(health_map, dict):
+            record = health_map.get(server)
+            last_kind = str(getattr(record, "last_error_kind", "") or "").lower()
+            if last_kind in {"tool_error", "transport_error"}:
+                return last_kind
+    if any(marker in lowered for marker in _MCP_TRANSPORT_MARKERS):
+        return "transport_error"
+    return ""
+
+
+def _extract_captured_media(event: Any) -> tuple[list[dict[str, str]], str]:
+    """Extract safe metadata and a concise badge for captured show(Image(...)) media."""
+
+    raw_images: Any = None
+    if isinstance(event, dict):
+        raw_images = event.get("images") or event.get("media")
+    else:
+        raw_images = getattr(event, "images", None) or getattr(event, "media", None)
+    if not isinstance(raw_images, (list, tuple)) or not raw_images:
+        return [], ""
+
+    items: list[dict[str, str]] = []
+    counts_by_kind: dict[str, int] = {}
+    formats_by_kind: dict[str, set[str]] = {}
+
+    for block in raw_images:
+        kind = "image"
+        fmt = ""
+        if isinstance(block, dict):
+            btype = str(block.get("type", "") or "").lower()
+            if btype == "input_audio":
+                kind = "audio"
+                audio_info = block.get("input_audio")
+                if isinstance(audio_info, dict):
+                    fmt = str(audio_info.get("format", "") or "")
+            elif btype == "video_url":
+                kind = "video"
+                vid_info = block.get("video_url")
+                if isinstance(vid_info, dict):
+                    fmt = str(vid_info.get("format", "") or "")
+            elif btype == "file":
+                kind = "file"
+                file_info = block.get("file")
+                if isinstance(file_info, dict):
+                    fmt = str(file_info.get("format", "") or file_info.get("filename", "") or "")
+            else:
+                kind = "image"
+                img_info = block.get("image_url")
+                if isinstance(img_info, dict):
+                    fmt = str(img_info.get("format", "") or "")
+                    if not fmt:
+                        url = str(img_info.get("url", "") or "")
+                        match = re.match(r"^data:image/([A-Za-z0-9.+-]+);", url, re.IGNORECASE)
+                        if match:
+                            fmt = match.group(1).lower()
+        clean_fmt = fmt.split("/", 1)[-1].lower().strip() if fmt else ""
+        if len(clean_fmt) > 16:
+            clean_fmt = clean_fmt[:16]
+        items.append({"kind": kind, "format": clean_fmt})
+        counts_by_kind[kind] = counts_by_kind.get(kind, 0) + 1
+        if clean_fmt:
+            formats_by_kind.setdefault(kind, set()).add(clean_fmt)
+
+    if not items:
+        return [], ""
+
+    parts: list[str] = []
+    for kind, count in counts_by_kind.items():
+        noun = kind if count == 1 else f"{kind}s"
+        fmts = sorted(formats_by_kind.get(kind, set()))
+        fmt_tag = f" ({'/'.join(fmts[:2])})" if fmts else ""
+        parts.append(f"{count} {noun}{fmt_tag}")
+    return items, ", ".join(parts)
+
+
+def _is_mcp_tool_name(name: str, agent: Any) -> tuple[bool, str]:
+    """Return (is_mcp, server_name) for direct non-Python tool calls."""
+
+    raw = (name or "").strip()
+    if not raw or raw == "execute_python":
+        return False, ""
+    if "." in raw:
+        server = raw.split(".", 1)[0]
+        if server.lower() not in _KNOWN_ROOTS:
+            return True, server
+    health_map = getattr(agent, "_mcp_health", None)
+    if isinstance(health_map, dict):
+        for server_name in health_map:
+            prefix = f"{server_name}."
+            alt_prefix = f"{server_name}_"
+            if raw.startswith(prefix) or raw.startswith(alt_prefix):
+                return True, str(server_name)
+    if raw.startswith("mcp_"):
+        rest = raw.removeprefix("mcp_")
+        server = rest.split("_", 1)[0] if "_" in rest else rest
+        return True, server
+    return False, ""
+
+
 def install_event_bridge(
     agent: Any,
     emit: EmitFn,
@@ -424,6 +598,7 @@ def install_event_bridge(
     em = agent.event_manager
     unsubs: list[Unsubscribe] = []
     pending_watermarks: dict[str, tuple[int | None, int | None, dict[str, Any]]] = {}
+    pending_mcp_servers: dict[str, str] = {}
     last_watermark: tuple[int | None, int | None, dict[str, Any]] | None = None
 
     def _capture_watermark(args: dict[str, Any]) -> tuple[int | None, int | None, dict[str, Any]]:
@@ -501,6 +676,10 @@ def install_event_bridge(
         activity_id = str(getattr(event, "tool_call_id", "") or getattr(event, "id", ""))
         if result is not None:
             if name != "execute_python":
+                tracked_server = pending_mcp_servers.pop(activity_id, "") if activity_id else ""
+                is_mcp_name, inferred_server = _is_mcp_tool_name(name, agent)
+                is_mcp = bool(tracked_server) or is_mcp_name
+                mcp_server = tracked_server or inferred_server
                 status_raw = (
                     result.get("result_status") or result.get("status")
                     if isinstance(result, dict)
@@ -511,6 +690,8 @@ def install_event_bridge(
                     if isinstance(result, dict)
                     else getattr(result, "error", None)
                 )
+                if error is None and isinstance(result, BaseException):
+                    error = result
                 status = str(status_raw or ("failed" if error else "success")).lower()
                 observe("tool_finish", name, activity_id, status)
                 finish_meta: dict[str, Any] = {
@@ -519,11 +700,55 @@ def install_event_bridge(
                     "state": "finished",
                     "result_status": status,
                 }
+                mcp_error_kind = _classify_mcp_activity_error(
+                    error,
+                    is_mcp=is_mcp,
+                    agent=agent,
+                    server=mcp_server,
+                )
+                finish_text = status
+                if mcp_error_kind:
+                    finish_meta["mcp_error_kind"] = mcp_error_kind
+                    finish_meta["mcp_pool_alive"] = mcp_error_kind == "tool_error"
+                    if mcp_server:
+                        finish_meta["mcp_server"] = mcp_server
+                    err_label = (
+                        "MCP tool error (pool alive)"
+                        if mcp_error_kind == "tool_error"
+                        else "MCP transport error"
+                    )
+                    err_snippet = _shorten(str(error), 140)
+                    finish_text = f"{status} · {err_label}" + (
+                        f" · {err_snippet}" if err_snippet else ""
+                    )
+                elif isinstance(result, dict):
+                    structured: Any = None
+                    if isinstance(result.get("structuredContent"), dict):
+                        structured = result["structuredContent"]
+                    elif (
+                        is_mcp
+                        and not error
+                        and "diff" not in result
+                        and "edit_diff" not in result
+                    ):
+                        structured = result
+                    if structured is not None:
+                        preview = _format_mcp_preview(structured, max_chars=160)
+                        if preview:
+                            finish_meta["structured_content"] = True
+                            finish_meta["result_preview"] = preview
+                            finish_text = f"{status} · {preview}"
+                media_items, media_summary = _extract_captured_media(result)
+                if media_items:
+                    finish_meta["media_count"] = len(media_items)
+                    finish_meta["media_summary"] = media_summary
+                    finish_meta["captured_media"] = media_items
+                    finish_text = f"{finish_text} · media: {media_summary}"
                 finish_meta.update(_collect_edit_diff_meta(activity_id, name, result=result))
                 emit(
                     HostEvent(
                         HostEventKind.TOOL_FINISH,
-                        status,
+                        finish_text,
                         meta=finish_meta,
                     )
                 )
@@ -539,8 +764,21 @@ def install_event_bridge(
             last_watermark = watermark
         if name == "execute_python":
             code = str(args.get("code", ""))
+            actions = _collect_actions(code)
+            mcp_actions = [target for _start, verb, target in actions if verb == "MCP" and target]
+            if mcp_actions and activity_id:
+                if len(pending_mcp_servers) >= 128:
+                    oldest_mcp = next(iter(pending_mcp_servers))
+                    del pending_mcp_servers[oldest_mcp]
+                pending_mcp_servers[activity_id] = mcp_actions[0].partition(".")[0]
             text = _describe_code_activity(code)
         else:
+            is_mcp_name, inferred_server = _is_mcp_tool_name(name, agent)
+            if is_mcp_name and activity_id:
+                if len(pending_mcp_servers) >= 128:
+                    oldest_mcp = next(iter(pending_mcp_servers))
+                    del pending_mcp_servers[oldest_mcp]
+                pending_mcp_servers[activity_id] = inferred_server
             cleaned = name.replace("_", " ").strip().capitalize() or "Working"
             text = f"{cleaned}{(' · ' + _brief_args(args)) if args else ''}"
         observe("tool_start", name, activity_id)
@@ -560,44 +798,98 @@ def install_event_bridge(
     def on_python_output(event: Any) -> None:
         if usage is not None:
             usage.tool_output(event)
-        status = str(getattr(event, "execution_status", "") or "")
-        status_value = getattr(getattr(event, "execution_status", None), "value", status)
-        err = (getattr(event, "error", "") or "").strip()
+        raw_status = getattr(event, "execution_status", None)
+        status = str(raw_status or "")
+        status_value = getattr(raw_status, "value", status)
+        status_lower = str(status_value or "").lower().strip()
+        is_cancelled = status_lower == "cancelled" or bool(getattr(event, "cancelled", False))
+        if is_cancelled:
+            status_value = "cancelled"
+            status_lower = "cancelled"
+        raw_error = getattr(event, "error", "")
+        err = (str(raw_error) if raw_error else "").strip()
         stdout = (getattr(event, "stdout", "") or "").strip()
         stderr = (getattr(event, "stderr", "") or "").strip()
+        activity_id = str(getattr(event, "tool_call_id", "") or getattr(event, "id", ""))
+        mcp_server = pending_mcp_servers.pop(activity_id, "") if activity_id else ""
+        is_mcp = bool(mcp_server)
+        mcp_error_kind = _classify_mcp_activity_error(
+            raw_error if isinstance(raw_error, BaseException) else err,
+            is_mcp=is_mcp,
+            agent=agent,
+            server=mcp_server,
+        )
+        media_items, media_summary = _extract_captured_media(event)
+
+        result_value = getattr(event, "value", None)
+        structured_preview = ""
+        if (
+            isinstance(result_value, dict)
+            and not err
+            and not is_cancelled
+            and (is_mcp or isinstance(result_value.get("structuredContent"), dict))
+        ):
+            payload = (
+                result_value["structuredContent"]
+                if isinstance(result_value.get("structuredContent"), dict)
+                else result_value
+            )
+            structured_preview = _format_mcp_preview(payload, max_chars=160)
+
         parts = [str(status_value or "complete")]
-        if err:
+        if is_cancelled:
+            if stdout or stderr:
+                parts.append("partial output")
+                first_line = (stderr or stdout).splitlines()[0][:80]
+                if first_line:
+                    parts.append(first_line)
+        elif err:
+            if mcp_error_kind == "tool_error":
+                parts.append("MCP tool error (pool alive)")
+            elif mcp_error_kind == "transport_error":
+                parts.append("MCP transport error")
             parts.append(err[:200])
         elif stderr:
             parts.append(stderr[:200])
         elif stdout:
             line = stdout.splitlines()[0][:80]
             parts.append(line)
-        activity_id = str(getattr(event, "tool_call_id", "") or getattr(event, "id", ""))
-        observe("tool_finish", "execute_python", activity_id, str(status_value).lower())
-        # Stream truncated stdout/stderr as shell-like chunks when present.
+        elif structured_preview:
+            parts.append(structured_preview)
+        if media_summary:
+            parts.append(f"media: {media_summary}")
+
+        observe("tool_finish", "execute_python", activity_id, status_lower or "complete")
+        # Stream truncated stdout/stderr as shell-like chunks when present
+        # (including partial output captured before a ResultStatus.CANCELLED interrupt).
         if stdout:
+            stdout_meta: dict[str, Any] = {
+                "activity_id": activity_id,
+                "stream": "stdout",
+                "source": "codeact",
+            }
+            if is_cancelled:
+                stdout_meta["partial"] = True
             emit(
                 HostEvent(
                     HostEventKind.SHELL_CHUNK,
                     _truncate(stdout, 4000),
-                    meta={
-                        "activity_id": activity_id,
-                        "stream": "stdout",
-                        "source": "codeact",
-                    },
+                    meta=stdout_meta,
                 )
             )
         if stderr:
+            stderr_meta: dict[str, Any] = {
+                "activity_id": activity_id,
+                "stream": "stderr",
+                "source": "codeact",
+            }
+            if is_cancelled:
+                stderr_meta["partial"] = True
             emit(
                 HostEvent(
                     HostEventKind.SHELL_CHUNK,
                     _truncate(stderr, 2000),
-                    meta={
-                        "activity_id": activity_id,
-                        "stream": "stderr",
-                        "source": "codeact",
-                    },
+                    meta=stderr_meta,
                 )
             )
         finish_meta: dict[str, Any] = {
@@ -605,14 +897,71 @@ def install_event_bridge(
             "kind": "python_output",
             "tool": "execute_python",
             "state": "finished",
-            "result_status": str(status_value).lower(),
+            "result_status": status_lower or "complete",
         }
+        if is_cancelled:
+            finish_meta["cancelled"] = True
+            finish_meta["partial_output"] = bool(stdout or stderr)
+            if stdout:
+                finish_meta["partial_stdout"] = _truncate(stdout, 1000)
+            if stderr:
+                finish_meta["partial_stderr"] = _truncate(stderr, 1000)
+        if mcp_error_kind:
+            finish_meta["mcp_error_kind"] = mcp_error_kind
+            finish_meta["mcp_pool_alive"] = mcp_error_kind == "tool_error"
+            if mcp_server:
+                finish_meta["mcp_server"] = mcp_server
+        if structured_preview:
+            finish_meta["structured_content"] = True
+            finish_meta["result_preview"] = structured_preview
+        if media_items:
+            finish_meta["media_count"] = len(media_items)
+            finish_meta["media_summary"] = media_summary
+            finish_meta["captured_media"] = media_items
         finish_meta.update(_collect_edit_diff_meta(activity_id, "execute_python"))
         emit(
             HostEvent(
                 HostEventKind.TOOL_FINISH,
                 " · ".join(p for p in parts if p),
                 meta=finish_meta,
+            )
+        )
+
+    def on_loop_guard(event: Any) -> None:
+        action = str(getattr(event, "action", "") or "nudged").strip().lower()
+        tool_name = str(getattr(event, "tool_name", "") or "").strip()
+        tool_call_id = str(getattr(event, "tool_call_id", "") or "").strip()
+        repeats = int(getattr(event, "repeats", 0) or 0)
+        window = int(getattr(event, "window", 0) or 0)
+        content = str(getattr(event, "content", "") or "").strip()
+        summary_parts = [f"Loop guard {action}"]
+        if tool_name:
+            summary_parts.append(f"repeated {tool_name}")
+        if repeats > 0 and window > 0:
+            summary_parts.append(f"{repeats}/{window} calls")
+        elif repeats > 0:
+            summary_parts.append(f"{repeats} repeats")
+        summary = " · ".join(summary_parts)
+        observe(
+            "event",
+            "noah.loop_guard",
+            {
+                "loop_guard.action": action,
+                "loop_guard.tool": tool_name,
+                "loop_guard.repeats": repeats,
+                "loop_guard.window": window,
+            },
+        )
+        emit(
+            HostEvent.status_notice(
+                summary,
+                notice_kind=StatusNoticeKind.LOOP_GUARD,
+                detail=content or summary,
+                action=action,
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                repeats=repeats,
+                window=window,
             )
         )
 
@@ -680,6 +1029,7 @@ def install_event_bridge(
     for etype, handler in (
         ("ToolCallEvent", on_tool_call),
         ("PythonOutput", on_python_output),
+        ("LoopGuardTriggered", on_loop_guard),
         ("Error", on_error),
         ("LLMCallStart", on_llm_start),
         ("LLMCallEnd", on_llm_end),

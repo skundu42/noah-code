@@ -269,6 +269,10 @@ class ActivityRecord:
     result: str = ""
     thought: str = ""
     detail: str = ""
+    media_count: int = 0
+    media_summary: str = ""
+    mcp_error_kind: str = ""
+    partial_output: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
     line_count: int = 0
@@ -431,7 +435,13 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         "YOU": palette.accent,
         "NOAH": palette.success,
         "COMMAND": palette.text,
-        "ACTIVITY": palette.error if entry.text.startswith("✗") else palette.muted,
+        "ACTIVITY": (
+            palette.error
+            if entry.text.startswith("✗")
+            else palette.warning
+            if entry.text.startswith("⊘")
+            else palette.muted
+        ),
         "REASONING": palette.muted,
         "ERROR": palette.error,
         "SUMMARY": palette.accent,
@@ -543,10 +553,23 @@ _PROGRESSIVE_ACTIVITY = (
 )
 
 
-def _completed_activity_label(label: str, *, failed: bool) -> str | None:
+def _completed_activity_label(
+    label: str,
+    *,
+    failed: bool,
+    cancelled: bool = False,
+    partial_output: bool = False,
+    mcp_error_kind: str = "",
+    media_summary: str = "",
+) -> str | None:
     """Collapse internal activity into one OpenCode-style transcript line."""
 
-    if label in _HIDDEN_ACTIVITY:
+    if (
+        label in _HIDDEN_ACTIVITY
+        and not cancelled
+        and not mcp_error_kind
+        and not media_summary
+    ):
         return None
     completed = label
     for prefix, replacement in _PROGRESSIVE_ACTIVITY:
@@ -555,7 +578,24 @@ def _completed_activity_label(label: str, *, failed: bool) -> str | None:
             continue
         completed = completed.replace(prefix, replacement)
     completed = completed.strip()
-    return f"✗ {completed} · failed · F2 details" if failed else f"✓ {completed}"
+    if cancelled:
+        base = (
+            f"⊘ {completed} · cancelled (partial output) · F2 details"
+            if partial_output
+            else f"⊘ {completed} · cancelled · F2 details"
+        )
+    elif failed:
+        if mcp_error_kind == "tool_error":
+            base = f"✗ {completed} · MCP tool error (pool alive) · F2 details"
+        elif mcp_error_kind == "transport_error":
+            base = f"✗ {completed} · MCP transport error · F2 details"
+        else:
+            base = f"✗ {completed} · failed · F2 details"
+    else:
+        base = f"✓ {completed}"
+    if media_summary:
+        return f"{base} · [media: {media_summary}]"
+    return base
 
 
 def _truncate_middle(value: str, limit: int) -> str:
@@ -1131,10 +1171,30 @@ class FilteredPicker(ModalScreen[str | None]):
         option_list.clear_options()
         options = []
         for value, label, description in self._filtered:
-            prompt = Text.assemble(
-                (label, f"bold {palette.accent}"),
-                (f"  {description}" if description else "", palette.muted),
+            label_style = (
+                f"bold {palette.warning}"
+                if label.startswith(("! ", "⚠ "))
+                else f"bold {palette.accent}"
             )
+            prompt = Text()
+            prompt.append(label, style=label_style)
+            if description:
+                prompt.append("  ")
+                for idx, segment in enumerate(description.split(" · ")):
+                    if idx > 0:
+                        prompt.append(" · ", style=palette.muted)
+                    seg_lower = segment.lower()
+                    if (
+                        "locked by " in seg_lower
+                        or "conflict" in seg_lower
+                        or "transport_errors=" in seg_lower
+                        and "transport_errors=0" not in seg_lower
+                    ):
+                        prompt.append(segment, style=f"bold {palette.warning}")
+                    elif "tool_errors=" in seg_lower and "tool_errors=0" not in seg_lower:
+                        prompt.append(segment, style=palette.warning)
+                    else:
+                        prompt.append(segment, style=palette.muted)
             options.append(Option(prompt, id=value))
         if options:
             option_list.add_options(options)
@@ -1310,6 +1370,22 @@ class SessionPickerScreen(FilteredPicker):
         resolved_rows = self._rows_from_host() if rows is None else list(rows)
         super().__init__(title, resolved_rows, hint)
 
+    def _lock_owner_for(self, session_id: str, active_id: str | None) -> str:
+        if active_id and session_id == active_id:
+            return ""
+        for target in (self.host, getattr(self.host, "store", None)):
+            fn = getattr(target, "session_lock_owner_label", None)
+            if not callable(fn):
+                continue
+            with contextlib.suppress(Exception):
+                try:
+                    raw = fn(session_id, check_active=True)
+                except TypeError:
+                    raw = fn(session_id)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        return ""
+
     def _rows_from_metas(self, sessions: list[Any]) -> list[PickerItem]:
         active_id = getattr(getattr(self.host, "meta", None), "session_id", None)
         built: list[PickerItem] = []
@@ -1324,6 +1400,9 @@ class SessionPickerScreen(FilteredPicker):
             parts = []
             if sid == active_id:
                 parts.append("current")
+            lock_owner = self._lock_owner_for(sid, active_id)
+            if lock_owner:
+                parts.append(f"locked by {lock_owner}")
             if wt:
                 parts.append(str(wt))
             parts.append(str(getattr(session, "mode", "build")))
@@ -2595,6 +2674,8 @@ class ActivityHistoryScreen(ModalScreen[None]):
                     record.detail,
                     record.output,
                     record.result,
+                    record.media_summary,
+                    record.mcp_error_kind,
                 )
             ).casefold()
         ]
@@ -2605,6 +2686,8 @@ class ActivityHistoryScreen(ModalScreen[None]):
                 if record.state == "complete"
                 else "×"
                 if record.state == "error"
+                else "⊘"
+                if record.state == "cancelled"
                 else "!"
                 if record.state == "waiting"
                 else "◆"
@@ -2614,10 +2697,19 @@ class ActivityHistoryScreen(ModalScreen[None]):
                 extras.append("✎")
             if record.detail:
                 extras.append("⋮")
-            suffix = f"  {''.join(extras)}" if extras else ""
+            if record.media_count > 0:
+                extras.append(f"▣ {record.media_summary or f'{record.media_count} image(s)'}")
+            suffix = f"  {' '.join(extras)}" if extras else ""
+            row_style = (
+                palette.error
+                if record.state == "error"
+                else palette.warning
+                if record.state == "cancelled"
+                else palette.text
+            )
             prompt = Text(
                 f"{icon} {record.state.upper()} · {record.label}  {record.duration:.1f}s{suffix}",
-                style=palette.error if record.state == "error" else palette.text,
+                style=row_style,
             )
             options.append(Option(prompt, id=record.activity_id))
         option_list = self.query_one("#activity-list", OptionList)
@@ -2721,14 +2813,26 @@ class ActivityHistoryScreen(ModalScreen[None]):
         self._selected = record
         detail = self.query_one("#activity-detail", RichLog)
         detail.clear()
+        meta_parts = [
+            record.tool,
+            record.state,
+            f"{record.duration:.2f}s",
+            f"{record.line_count} lines",
+        ]
+        if record.partial_output:
+            meta_parts.append("partial output preserved")
+        if record.mcp_error_kind == "tool_error":
+            meta_parts.append("MCP tool error (pool alive)")
+        elif record.mcp_error_kind == "transport_error":
+            meta_parts.append("MCP transport error")
+        if record.media_count > 0:
+            meta_parts.append(
+                f"media: {record.media_summary or f'{record.media_count} image(s)'}"
+            )
         detail.write(
             Text.assemble(
                 (f"{record.label}\n", f"bold {palette.accent}"),
-                (
-                    f"{record.tool} · {record.state} · {record.duration:.2f}s · "
-                    f"{record.line_count} lines\n\n",
-                    palette.muted,
-                ),
+                (" · ".join(meta_parts) + "\n\n", palette.muted),
             )
         )
         sections = self._sections_for(record)

@@ -14,6 +14,7 @@ from noah_code.commands import config_text, help_text, parse_slash
 from noah_code.config import REASONING_EFFORTS
 from noah_code.events import HostEvent, HostEventKind
 from noah_code.redaction import safe_error_message
+from noah_code.sessions import SessionLockedError
 from noah_code.steer import SAFE_SLASH_WHILE_BUSY
 from noah_code.themes import AUTO_THEME_NAME, available_themes, get_theme
 from noah_code.workspace import Workspace
@@ -36,6 +37,74 @@ def _command_output(text: str) -> HostEvent:
         text,
         meta={"format": "plain", "source": "command"},
     )
+
+
+def _format_otlp_status(snapshot: dict[str, Any]) -> str:
+    """Render the resolved OTLP endpoint with HTTPS-upgrade and reachability notes."""
+
+    endpoint = str(snapshot.get("otlp_endpoint") or "").strip()
+    if not endpoint:
+        return "none (session jsonl)"
+    notes: list[str] = []
+    if snapshot.get("otlp_upgraded_to_https"):
+        notes.append("upgraded to HTTPS")
+    reachable = snapshot.get("otlp_reachable")
+    if reachable is True:
+        notes.append("reachable")
+    elif reachable is False:
+        notes.append("unreachable")
+    return f"{endpoint} ({', '.join(notes)})" if notes else endpoint
+
+
+def _format_mcp_server_health_line(health: dict[str, Any] | None) -> str:
+    """Format MCPServerHealth cleanly distinguishing tool_errors vs transport_errors."""
+
+    if not isinstance(health, dict):
+        return ""
+    calls = int(health.get("calls", 0) or 0)
+    tool_errors = int(health.get("tool_errors", 0) or 0)
+    result_errors = int(health.get("result_errors", 0) or 0)
+    transport_errors = int(health.get("transport_errors", 0) or 0)
+    reconnects = int(health.get("reconnects", 0) or 0)
+    parts = [
+        f"calls={calls}",
+        f"tool_errors={tool_errors}",
+        f"transport_errors={transport_errors}",
+    ]
+    if result_errors:
+        parts.append(f"result_errors={result_errors}")
+    if reconnects:
+        parts.append(f"reconnects={reconnects}")
+    last_kind = str(health.get("last_error_kind", "") or "").strip()
+    if last_kind:
+        parts.append(f"last={last_kind}")
+    return " · ".join(parts)
+
+
+def _format_harness_telemetry_lines(snapshot: dict[str, Any]) -> list[str]:
+    """Render NOOA 0.0.13 harness metrics cleanly for /health and /tokens."""
+
+    length_rec = int(snapshot.get("length_recoveries", 0) or 0)
+    loop_events = int(snapshot.get("loop_guard_events", 0) or 0)
+    loop_nudges = int(snapshot.get("loop_guard_nudges", 0) or 0)
+    loop_stops = int(snapshot.get("loop_guard_stops", 0) or 0)
+    media_rec = int(snapshot.get("media_recoveries", 0) or 0)
+    media_rej = int(snapshot.get("media_rejected_retries", 0) or 0)
+    media_col = int(snapshot.get("media_image_limit_collapses", 0) or 0)
+    mcp_calls = int(snapshot.get("mcp_calls", 0) or 0)
+    mcp_tool_err = int(snapshot.get("mcp_tool_errors", 0) or 0)
+    mcp_res_err = int(snapshot.get("mcp_result_errors", 0) or 0)
+    mcp_trans_err = int(snapshot.get("mcp_transport_errors", 0) or 0)
+    return [
+        f"  otlp_endpoint      {_format_otlp_status(snapshot)}",
+        f"  length_recoveries  {length_rec}",
+        f"  loop_guard_events  {loop_events} (nudges={loop_nudges}, stops={loop_stops})",
+        f"  media_recoveries   {media_rec} (rejected={media_rej}, image_limit_collapses={media_col})",
+        (
+            f"  mcp_errors         tool_errors={mcp_tool_err}, "
+            f"result_errors={mcp_res_err}, transport_errors={mcp_trans_err} (calls={mcp_calls})"
+        ),
+    ]
 
 
 class HostCommandsMixin:
@@ -116,6 +185,13 @@ class HostCommandsMixin:
             self, limit: int = 3
         ) -> list[tuple[SessionMeta, str]]: ...
         def list_skill_infos(self) -> list[Any]: ...
+        def skill_diagnostics(self) -> Any: ...
+        def sandbox_isolation_status(self) -> dict[str, Any]: ...
+        def harness_metrics_snapshot(self) -> dict[str, Any]: ...
+        def mcp_server_health(self) -> dict[str, dict[str, Any]]: ...
+        def session_lock_owner_label(
+            self, session_id: str, *, check_active: bool = True
+        ) -> str: ...
         def add_skill_from_path(self, path: str) -> Any: ...
         async def diff_review(self) -> Any: ...
         async def undo_last_turn_async(
@@ -874,6 +950,17 @@ class HostCommandsMixin:
                         from noah_code.skills_setup import format_skills
 
                         text = format_skills(skills)
+                        diag = self.skill_diagnostics()
+                        if getattr(diag, "has_issues", False):
+                            badges: list[str] = []
+                            c_count = int(getattr(diag, "conflict_count", 0) or 0)
+                            n_count = int(getattr(diag, "notice_count", 0) or 0)
+                            if c_count:
+                                badges.append(f"{c_count} conflict{'s' if c_count != 1 else ''}")
+                            if n_count:
+                                badges.append(f"{n_count} notice{'s' if n_count != 1 else ''}")
+                            if badges:
+                                text = f"Skill diagnostics: [{' · '.join(badges)}]\n\n{text}"
                 except Exception as exc:  # noqa: BLE001
                     text = f"skills error: {exc}"
                 self.ui.render(_command_output(text if text else "(empty)"))
@@ -886,14 +973,22 @@ class HostCommandsMixin:
                 if not parts:
                     rows = await asyncio.to_thread(self.list_mcp_infos)
                     importable = await asyncio.to_thread(self.list_importable_mcp_servers)
+                    health_map = self.mcp_server_health()
                     text = "MCP servers"
                     if rows:
                         for row in rows:
                             state = "connected" if row.name in self._mcp_attached else "available"
+                            health_info = health_map.get(row.name)
+                            health_line = _format_mcp_server_health_line(health_info)
+                            err_note = self._mcp_errors.get(row.name, "")
                             text += (
                                 f"\n\n  {row.name}  [{state}]\n"
                                 f"    {row.transport} · {row.target}\n    {row.source}"
                             )
+                            if health_line:
+                                text += f"\n    health: {health_line}"
+                            if err_note:
+                                text += f"\n    error: {err_note}"
                     else:
                         text += "\n\n  None configured"
                     if importable:
@@ -1098,19 +1193,29 @@ class HostCommandsMixin:
                 try:
                     await self.switch_session(sid)
                     self.ui.render(HostEvent(HostEventKind.STATUS, f"switched to session {sid}"))
+                except SessionLockedError as exc:
+                    self.ui.render(
+                        HostEvent(HostEventKind.ERROR, _host_mod._format_session_locked_error(exc))
+                    )
                 except Exception as exc:  # noqa: BLE001
                     self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
                 return "handled"
             rows = await asyncio.to_thread(self.store.list_sessions, self.workspace)
-            text = (
-                "\n".join(
+            session_lines: list[str] = []
+            for s in rows:
+                lock_label = await asyncio.to_thread(
+                    self.session_lock_owner_label,
+                    s.session_id,
+                    check_active=True,
+                )
+                lock_tag = f"  [locked by {lock_label}]" if lock_label else ""
+                session_lines.append(
                     f"{s.session_id}  {s.mode:5}  {s.title}"
                     + (f"  {s.worktree_name}" if s.worktree_name else "")
                     + ("  ← current" if self.meta and s.session_id == self.meta.session_id else "")
-                    for s in rows
+                    + lock_tag
                 )
-                or "(none)"
-            )
+            text = "\n".join(session_lines) or "(none)"
             text += "\n\nSwitch with: /sessions SESSION_ID"
             self.ui.render(_command_output(text))
             return "handled"
@@ -1252,6 +1357,25 @@ class HostCommandsMixin:
                 warn = " last_turn=NOT_FULLY_REVERSIBLE(shell)"
             elif self._last_turn_shell_bypass:
                 warn = " last_turn=shell_bypass"
+            sandbox_status = self.sandbox_isolation_status()
+            sandbox_part = ""
+            if sandbox_status:
+                sb_mode = str(sandbox_status.get("mode", "unknown"))
+                sb_scrub = "on" if sandbox_status.get("env_scrubbing") else "off"
+                sb_allow = len(sandbox_status.get("env_allowlist") or ())
+                sandbox_part = f" sandbox={sb_mode} env_scrub={sb_scrub}({sb_allow})"
+            harness = self.harness_metrics_snapshot()
+            harness_part = (
+                f" length_recoveries={int(harness.get('length_recoveries', 0) or 0)}"
+                f" loop_guard={int(harness.get('loop_guard_events', 0) or 0)}"
+                f" media_recoveries={int(harness.get('media_recoveries', 0) or 0)}"
+                f" mcp_errors=tool:{int(harness.get('mcp_tool_errors', 0) or 0)}"
+                f"/transport:{int(harness.get('mcp_transport_errors', 0) or 0)}"
+            )
+            otlp_ep = str(harness.get("otlp_endpoint") or "").strip()
+            if otlp_ep:
+                otlp_suffix = " (HTTPS-upgraded)" if harness.get("otlp_upgraded_to_https") else ""
+                harness_part += f" otlp={otlp_ep}{otlp_suffix}"
             self.ui.render(
                 HostEvent(
                     HostEventKind.STATUS,
@@ -1260,7 +1384,7 @@ class HostCommandsMixin:
                     f"session={self.meta.session_id if self.meta else '?'} "
                     f"title={self.meta.title if self.meta else '?'} "
                     f"undo={'yes' if agent.journal.can_undo() else 'no'} "
-                    f"reversible={reversible}{warn}",
+                    f"reversible={reversible}{warn}{sandbox_part}{harness_part}",
                 )
             )
             return "handled"
@@ -1283,15 +1407,34 @@ class HostCommandsMixin:
             )
             rows = ["Durable runtime health"]
             rows.extend(f"  {key}  {value}" for key, value in health.items())
+            sandbox_status = self.sandbox_isolation_status()
+            if sandbox_status:
+                allowlist = list(sandbox_status.get("env_allowlist") or ())
+                env_scrub = "enabled" if sandbox_status.get("env_scrubbing") else "disabled"
+                rows.extend(
+                    [
+                        "",
+                        "Sandbox isolation",
+                        f"  mode               {sandbox_status.get('mode', 'unknown')}",
+                        f"  enabled            {bool(sandbox_status.get('enabled', False))}",
+                        f"  env_scrubbing      {env_scrub} ({len(allowlist)} vars: {', '.join(allowlist) if allowlist else 'none'})",
+                        f"  filesystem_guard   {bool(sandbox_status.get('filesystem', False))}",
+                        f"  network_guard      {bool(sandbox_status.get('network', False))}",
+                        f"  max_result_retries {sandbox_status.get('max_result_retries', 0)}",
+                    ]
+                )
+            harness = self.harness_metrics_snapshot()
+            rows.extend(["", "NOOA 0.0.13 harness telemetry", *_format_harness_telemetry_lines(harness)])
             self.ui.render(_command_output("\n".join(rows)))
             return "handled"
         if name == "tokens":
-            self.ui.render(_command_output(self.usage_snapshot().format()))
+            parts = [self.usage_snapshot().format()]
             evicted = nooa_compat.evicted_output_chars(self.agent)
             if evicted:
-                self.ui.render(
-                    _command_output(f"  compaction savings {evicted:,} chars (pointer eviction)")
-                )
+                parts.append(f"  compaction savings {evicted:,} chars (pointer eviction)")
+            harness = self.harness_metrics_snapshot()
+            parts.extend(["", "NOOA 0.0.13 harness telemetry", *_format_harness_telemetry_lines(harness)])
+            self.ui.render(_command_output("\n".join(parts)))
             return "handled"
         if name == "efficiency":
             profile = args.strip().lower()
@@ -1367,7 +1510,17 @@ class HostCommandsMixin:
                 self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
             return "handled"
         if name == "trace":
-            self.ui.render(HostEvent(HostEventKind.STATUS, f"trace: {self._trace_info}"))
+            harness = self.harness_metrics_snapshot()
+            otlp_status = _format_otlp_status(harness)
+            trace_summary = (
+                f"trace: {self._trace_info} · otlp={otlp_status} · "
+                f"length_recoveries={int(harness.get('length_recoveries', 0) or 0)} · "
+                f"loop_guard={int(harness.get('loop_guard_events', 0) or 0)} · "
+                f"media_recoveries={int(harness.get('media_recoveries', 0) or 0)} · "
+                f"mcp_errors=tool:{int(harness.get('mcp_tool_errors', 0) or 0)}"
+                f"/transport:{int(harness.get('mcp_transport_errors', 0) or 0)}"
+            )
+            self.ui.render(HostEvent(HostEventKind.STATUS, trace_summary))
             return "handled"
         if name == "checkpoints":
             manager = getattr(self, "_checkpoints", None)
@@ -1558,9 +1711,16 @@ class HostCommandsMixin:
                     current_tag = (
                         "  ← current" if self.meta and s.session_id == self.meta.session_id else ""
                     )
+                    lock_label = await asyncio.to_thread(
+                        self.session_lock_owner_label,
+                        s.session_id,
+                        check_active=True,
+                    )
+                    lock_tag = f"  [locked by {lock_label}]" if lock_label else ""
                     wt_tag = f" · wt:{s.worktree_name}" if s.worktree_name else ""
                     lines.append(
-                        f"\n  {idx}. {s.title}  ({s.session_id[:8]} · {s.mode} · {s.model}{wt_tag}){current_tag}"
+                        f"\n  {idx}. {s.title}  ({s.session_id[:8]} · {s.mode} · {s.model}{wt_tag})"
+                        f"{current_tag}{lock_tag}"
                     )
                     if preview:
                         lines.append(f"     “{preview}”")
@@ -1593,6 +1753,11 @@ class HostCommandsMixin:
                     return "handled"
                 try:
                     resumed = await self.switch_session(chosen.session_id)
+                except SessionLockedError as exc:
+                    self.ui.render(
+                        HostEvent(HostEventKind.ERROR, _host_mod._format_session_locked_error(exc))
+                    )
+                    return "handled"
                 except Exception as exc:  # noqa: BLE001
                     self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
                     return "handled"
@@ -1629,6 +1794,11 @@ class HostCommandsMixin:
                 return "handled"
             try:
                 resumed = await self.switch_session(target_id)
+            except SessionLockedError as exc:
+                self.ui.render(
+                    HostEvent(HostEventKind.ERROR, _host_mod._format_session_locked_error(exc))
+                )
+                return "handled"
             except Exception as exc:  # noqa: BLE001
                 self.ui.render(HostEvent(HostEventKind.ERROR, str(exc)))
                 return "handled"
@@ -1649,7 +1819,13 @@ class HostCommandsMixin:
             if self.meta and latest.session_id == self.meta.session_id:
                 self.ui.render(HostEvent(HostEventKind.STATUS, "already on the latest session"))
                 return "handled"
-            await self.switch_session(latest.session_id)
+            try:
+                await self.switch_session(latest.session_id)
+            except SessionLockedError as exc:
+                self.ui.render(
+                    HostEvent(HostEventKind.ERROR, _host_mod._format_session_locked_error(exc))
+                )
+                return "handled"
             self.ui.render(
                 HostEvent(HostEventKind.STATUS, f"continued session {latest.session_id}")
             )

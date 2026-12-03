@@ -1699,6 +1699,8 @@ class NoahCodeApp(App[None]):
             tail = compact.rsplit(" · ", 1)[-1] if " · " in compact else ""
             if "open /model" in tail:
                 tail = "open /model to retry"
+            elif "/work" in compact:
+                tail = "open /work"
             if tail and len(tail) + len(suffix) + 6 < available:
                 head_limit = available - len(tail) - len(suffix) - 4
                 compact = compact[:head_limit].rstrip() + f"… · {tail}"
@@ -1777,6 +1779,18 @@ class NoahCodeApp(App[None]):
         except Exception as exc:  # noqa: BLE001
             self._pending_submit = None
             self._set_agent_state(AgentDisplayState.ERROR, "Startup failed")
+            from noah_code.sessions import SessionLockedError
+
+            if isinstance(exc, SessionLockedError):
+                owner = getattr(exc, "owner", "") or ""
+                lock_msg = (
+                    f"Session {exc.session_id[:8]} locked by {owner} · use /worktree create"
+                    if owner
+                    else str(exc)
+                )
+                self._pre_prompt_status = lock_msg
+                self._show_notice(lock_msg, kind="error", detail=str(exc))
+                return
             self._pre_prompt_status = "Startup failed · open /model to retry"
             self._show_notice(
                 f"Agent could not start: {exc} · open /model to configure a provider and retry",
@@ -3323,6 +3337,57 @@ class NoahCodeApp(App[None]):
                 self._rail_dirty = True
             elif kind == "background_job":
                 self._append_entry(TranscriptEntry("ACTIVITY", text))
+            elif kind == "loop_guard":
+                action = str(event.meta.get("action", "nudged") or "nudged").lower()
+                detail = str(event.meta.get("detail", "") or text)
+                self._timeline_milestone(
+                    text or "Loop guard triggered",
+                    "loop_guard",
+                    state="error" if action == "stopped" else "waiting",
+                )
+                self._set_agent_state(
+                    AgentDisplayState.ERROR
+                    if action == "stopped"
+                    else AgentDisplayState.RETRYING,
+                    text or "Loop guard triggered",
+                )
+                self._show_notice(
+                    text or "Loop guard triggered",
+                    kind="error" if action == "stopped" else "update",
+                    temporary=True,
+                    detail=detail,
+                )
+                if self._session_has_prompt and text:
+                    self._append_entry(TranscriptEntry("STATUS", text))
+            elif kind == "media_recovery":
+                detail = str(event.meta.get("detail", "") or text)
+                self._timeline_milestone(
+                    text or "Media recovery applied",
+                    "media_recovery",
+                    state="complete",
+                )
+                if self.ui.busy:
+                    self._set_agent_state(AgentDisplayState.RETRYING, text or "Media recovery")
+                self._show_notice(
+                    text or "Media recovery applied",
+                    kind="update",
+                    temporary=True,
+                    detail=detail,
+                )
+                if self._session_has_prompt and text:
+                    self._append_entry(TranscriptEntry("STATUS", text))
+            elif kind == "deadline_handover":
+                toast_text = text if "/work" in text else f"{text} · open /work"
+                detail = str(event.meta.get("detail", "") or toast_text)
+                self._timeline_milestone(toast_text, "background_job", state="waiting")
+                self._show_notice(
+                    toast_text,
+                    kind="update",
+                    temporary=True,
+                    detail=detail,
+                )
+                self._append_entry(TranscriptEntry("ACTIVITY", toast_text))
+                self._rail_dirty = True
             elif kind == "llm_start":
                 self._begin_thinking_timeline()
                 self._set_agent_state(AgentDisplayState.THINKING)
@@ -3489,8 +3554,28 @@ class NoahCodeApp(App[None]):
             )
             self._timeline_history.append(record)
         result_status = str(event.meta.get("result_status", "complete")).lower().strip()
-        record.state = "error" if result_status in {"error", "failed", "fail"} else "complete"
+        cancelled = result_status == "cancelled" or bool(event.meta.get("cancelled", False))
+        record.state = (
+            "cancelled"
+            if cancelled
+            else "error"
+            if result_status in {"error", "failed", "fail"}
+            else "complete"
+        )
         record.result = event.text
+        record.media_count = int(event.meta.get("media_count", 0) or 0)
+        record.media_summary = str(event.meta.get("media_summary", "") or "")
+        record.mcp_error_kind = str(event.meta.get("mcp_error_kind", "") or "").lower().strip()
+        if cancelled and not record.output:
+            p_out = str(event.meta.get("partial_stdout", "") or "")
+            p_err = str(event.meta.get("partial_stderr", "") or "")
+            if p_out:
+                record.append(p_out, self.host.config.max_output_chars)
+            if p_err:
+                record.append(p_err, self.host.config.max_output_chars)
+        record.partial_output = bool(
+            event.meta.get("partial_output", False) or (cancelled and bool(record.output))
+        )
         record.finished_at = time.monotonic()
         self._activity_history.append(record)
         if self._active_activity_id == activity_id:
@@ -3499,7 +3584,20 @@ class NoahCodeApp(App[None]):
         completion = _completed_activity_label(
             record.label,
             failed=record.state == "error",
+            cancelled=cancelled,
+            partial_output=record.partial_output,
+            mcp_error_kind=record.mcp_error_kind,
+            media_summary=record.media_summary,
         )
+        result_preview = str(event.meta.get("result_preview", "") or "").strip()
+        if (
+            completion
+            and result_preview
+            and record.state == "complete"
+            and event.meta.get("structured_content")
+            and result_preview not in completion
+        ):
+            completion = f"{completion} · {result_preview}"
         raw_edit_diff = event.meta.get("edit_diff")
         edit_diff = raw_edit_diff if isinstance(raw_edit_diff, str) else ""
         diff_path = str(event.meta.get("diff_path") or "")
@@ -4711,13 +4809,51 @@ class NoahCodeApp(App[None]):
             return
         try:
             infos = self.host.list_skill_infos()
-            rows = [
+            diag_conflicts: list[Any] = []
+            diag_notices: list[str] = []
+            diag_fn = getattr(self.host, "skill_diagnostics", None)
+            if callable(diag_fn):
+                with contextlib.suppress(Exception):
+                    raw_diag = diag_fn()
+                    if raw_diag is not None and not _is_mock_object(raw_diag):
+                        raw_c = getattr(raw_diag, "conflicts", ()) or ()
+                        raw_n = getattr(raw_diag, "notices", ()) or ()
+                        if isinstance(raw_c, (list, tuple)):
+                            diag_conflicts = [c for c in raw_c if not _is_mock_object(c)]
+                        if isinstance(raw_n, (list, tuple)):
+                            diag_notices = [
+                                str(n) for n in raw_n if isinstance(n, str) and n.strip()
+                            ]
+            conflict_names = {
+                str(getattr(item, "name", "") or "").lower()
+                for item in diag_conflicts
+                if getattr(item, "name", "")
+            }
+            conflict_names.update(
+                str(getattr(item, "registry_name", "") or "").lower()
+                for item in diag_conflicts
+                if getattr(item, "registry_name", "")
+            )
+            rows: list[tuple[str, str, str]] = [
                 (
                     "__add_skill__",
                     "+ Add skill from folder",
                     "Import a Codex/Claude SKILL.md directory",
                 )
             ]
+            diag_detail_map: dict[str, tuple[str, str]] = {}
+            for idx, conflict in enumerate(diag_conflicts):
+                cname = str(getattr(conflict, "name", "skill") or "skill")
+                cmsg = str(getattr(conflict, "message", "") or "name conflict")
+                csrc = str(getattr(conflict, "source", "") or "")
+                row_id = f"__skill_conflict__:{idx}"
+                desc = f"conflict · {cmsg}" + (f" · {csrc}" if csrc else "")
+                rows.append((row_id, f"! Conflict: {cname}", desc))
+                diag_detail_map[row_id] = (f"Skill conflict ({cname}): {cmsg}", desc)
+            for idx, notice in enumerate(diag_notices):
+                row_id = f"__skill_notice__:{idx}"
+                rows.append((row_id, "⚠ Skill notice", notice))
+                diag_detail_map[row_id] = (f"Skill notice: {notice}", notice)
             for info in infos:
                 label = f"${info.name}" if info.document_skill else info.name
                 state = "active" if info.active else "available"
@@ -4732,21 +4868,48 @@ class NoahCodeApp(App[None]):
                     origin_badge = " · Cursor skill"
                 elif ".agents" in source_lower:
                     origin_badge = " · Portable skill"
+                conflict_badge = (
+                    " · [conflict]"
+                    if (
+                        info.name.lower() in conflict_names
+                        or info.registry_name.lower() in conflict_names
+                    )
+                    else ""
+                )
                 rows.append(
                     (
                         f"skill:{info.registry_name}",
                         label,
-                        f"{state}{origin_badge} · {info.description} · {source_text}",
+                        f"{state}{origin_badge}{conflict_badge} · {info.description} · {source_text}",
                     )
                 )
+            title_badges: list[str] = []
+            if diag_conflicts:
+                n = len(diag_conflicts)
+                title_badges.append(f"{n} conflict{'s' if n != 1 else ''}")
+            if diag_notices:
+                n = len(diag_notices)
+                title_badges.append(f"{n} notice{'s' if n != 1 else ''}")
+            picker_title = (
+                f"Skills · {' · '.join(title_badges)}" if title_badges else "Skills"
+            )
             choice = await self.push_screen_wait(
                 FilteredPicker(
-                    "Skills",
+                    picker_title,
                     rows,
                     "Type to search (try 'claude') · Enter use · Add imports SKILL.md folders · Esc close",
                 )
             )
             if not choice:
+                return
+            if choice in diag_detail_map:
+                banner_msg, full_detail = diag_detail_map[choice]
+                self._show_notice(
+                    banner_msg,
+                    kind="update",
+                    temporary=True,
+                    detail=full_detail,
+                )
                 return
             if choice == "__add_skill__":
                 source = await self.push_screen_wait(
@@ -4837,13 +5000,38 @@ class NoahCodeApp(App[None]):
                     ("__add_http__", "+ Add HTTP server", "Streamable HTTP endpoint"),
                 ]
             )
+            health_map: dict[str, dict[str, Any]] = {}
+            health_fn = getattr(self.host, "mcp_server_health", None)
+            if callable(health_fn):
+                with contextlib.suppress(Exception):
+                    raw_health = health_fn()
+                    if isinstance(raw_health, dict) and not _is_mock_object(raw_health):
+                        health_map = {
+                            str(k): v
+                            for k, v in raw_health.items()
+                            if isinstance(v, dict) and not _is_mock_object(v)
+                        }
             for info in infos:
                 state = "connected" if info.name in self.host._mcp_attached else "available"
+                health = health_map.get(info.name)
+                health_parts: list[str] = []
+                if isinstance(health, dict):
+                    t_err = int(health.get("tool_errors", 0) or 0)
+                    r_err = int(health.get("result_errors", 0) or 0)
+                    x_err = int(health.get("transport_errors", 0) or 0)
+                    calls = int(health.get("calls", 0) or 0)
+                    health_parts.append(f"tool_errors={t_err}")
+                    health_parts.append(f"transport_errors={x_err}")
+                    if r_err:
+                        health_parts.append(f"result_errors={r_err}")
+                    if calls:
+                        health_parts.append(f"calls={calls}")
+                health_suffix = f" · {' · '.join(health_parts)}" if health_parts else ""
                 rows.append(
                     (
                         f"mcp:{info.name}",
                         info.name,
-                        f"{state} · {info.transport} · {info.target} · {info.source}",
+                        f"{state}{health_suffix} · {info.transport} · {info.target} · {info.source}",
                     )
                 )
             choice = await self.push_screen_wait(
@@ -5812,6 +6000,30 @@ class NoahCodeApp(App[None]):
         self.ui.set_busy(True)
         self._start_host()
 
+    def _session_lock_badge(self, session_id: str, active_id: str | None) -> str:
+        """Return ``locked by pid@host`` when another process holds ``session_id``'s lock."""
+
+        if active_id and session_id == active_id:
+            return ""
+        for target in (self.host, getattr(self.host, "store", None)):
+            if target is None or _is_mock_object(target):
+                fn = getattr(target, "session_lock_owner_label", None) if target is not None else None
+                # Allow explicitly configured MagicMock return values that are real strings.
+                if not callable(fn):
+                    continue
+            else:
+                fn = getattr(target, "session_lock_owner_label", None)
+                if not callable(fn):
+                    continue
+            with contextlib.suppress(Exception):
+                try:
+                    raw = fn(session_id, check_active=True)
+                except TypeError:
+                    raw = fn(session_id)
+                if isinstance(raw, str) and raw.strip():
+                    return f"locked by {raw.strip()}"
+        return ""
+
     @work(exclusive=True, group="sessions")
     async def action_sessions(self) -> None:
         if not self._agent_ready:
@@ -5878,18 +6090,30 @@ class NoahCodeApp(App[None]):
                     await self.host.switch_session(session_id)
                 return
             sessions = await asyncio.to_thread(self.host.list_session_metas)
-            rows = [
-                (
-                    session.session_id,
-                    session.title if session.title != "untitled" else session.session_id[:8],
-                    (
-                        f"{session.worktree_name} · {session.mode} · {session.model}"
-                        if session.worktree_name
-                        else f"{session.mode} · {session.model}"
-                    ),
+            current = self.host.meta.session_id if self.host.meta else None
+            rows = []
+            for session in sessions:
+                lock_badge = await asyncio.to_thread(
+                    self._session_lock_badge, session.session_id, current
                 )
-                for session in sessions
-            ]
+                desc_parts = [
+                    p
+                    for p in (
+                        "current" if session.session_id == current else "",
+                        lock_badge,
+                        session.worktree_name,
+                        session.mode,
+                        session.model,
+                    )
+                    if p
+                ]
+                rows.append(
+                    (
+                        session.session_id,
+                        session.title if session.title != "untitled" else session.session_id[:8],
+                        " · ".join(desc_parts),
+                    )
+                )
             session_id = await self.push_screen_wait(
                 FilteredPicker("Sessions", rows, "↑/↓ select · Enter resume · Esc close")
             )
@@ -5897,7 +6121,11 @@ class NoahCodeApp(App[None]):
                 return
             await self.host.switch_session(session_id)
         except Exception as exc:  # noqa: BLE001
-            self._append_entry(TranscriptEntry("ERROR", str(exc)))
+            from noah_code.host import _friendly_agent_error
+
+            msg = _friendly_agent_error(exc)
+            self._show_notice(msg, kind="error", temporary=True)
+            self._append_entry(TranscriptEntry("ERROR", msg))
 
     @work(exclusive=True, group="sessions")
     async def action_continue_session(self) -> None:
@@ -5925,12 +6153,16 @@ class NoahCodeApp(App[None]):
                     else session.session_id[:8]
                 )
                 state = "current" if session.session_id == current else _relative_age(session.updated_at)
+                lock_badge = await asyncio.to_thread(
+                    self._session_lock_badge, session.session_id, current
+                )
+                lock_part = f" · {lock_badge}" if lock_badge else ""
                 workspace = f" · {session.worktree_name}" if session.worktree_name else ""
                 rows.append(
                     (
                         session.session_id,
                         title,
-                        f"{state} · {session.mode} · {session.model}{workspace} · {session.session_id[:8]}",
+                        f"{state}{lock_part} · {session.mode} · {session.model}{workspace} · {session.session_id[:8]}",
                     )
                 )
             session_id = await self.push_screen_wait(
@@ -6142,14 +6374,19 @@ class NoahCodeApp(App[None]):
                         else "recent"
                     )
                 )
+                lock_badge = await asyncio.to_thread(
+                    self._session_lock_badge, item["session_id"], current
+                )
+                lock_part = f" · {lock_badge}" if lock_badge else ""
                 workspace = f" · {item['worktree_name']}" if item["worktree_name"] else ""
                 if item["preview"]:
                     subtitle = (
-                        f'{age} · "{item["preview"]}" · {item["mode"]} · {item["model"]}{workspace}'
+                        f'{age}{lock_part} · "{item["preview"]}" · {item["mode"]} · '
+                        f"{item['model']}{workspace}"
                     )
                 else:
                     subtitle = (
-                        f"{age} · {item['mode']} · {item['model']}{workspace} · "
+                        f"{age}{lock_part} · {item['mode']} · {item['model']}{workspace} · "
                         f"{item['session_id'][:8]}"
                     )
                 rows.append((item["session_id"], f"{idx}. {item['title']}", subtitle))
@@ -6173,7 +6410,11 @@ class NoahCodeApp(App[None]):
             self.query_one("#composer", ComposerTextArea).focus()
             self._show_notice(f"Resumed · {chosen_title}", temporary=True)
         except Exception as exc:  # noqa: BLE001
-            self._append_entry(TranscriptEntry("ERROR", f"Could not resume chat: {exc}"))
+            from noah_code.host import _friendly_agent_error
+
+            msg = _friendly_agent_error(exc)
+            self._show_notice(msg, kind="error", temporary=True)
+            self._append_entry(TranscriptEntry("ERROR", f"Could not resume chat: {msg}"))
 
     @work(exclusive=True, group="sessions")
     async def action_new_session(self) -> None:

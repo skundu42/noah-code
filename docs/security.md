@@ -1,23 +1,33 @@
 # Generated-code security
 
-NOOA CodeAct lets a model express a turn as Python, so Noah Code treats that interpreter as
-untrusted. Generated cells always execute in a separate, brokered worker.
+NOOA `0.0.13` CodeAct lets a model express a turn as Python, so Noah Code treats that interpreter
+as untrusted. Generated cells always execute in a separate, brokered worker.
 
 On Linux, the worker uses:
 
 - Landlock filesystem confinement.
 - seccomp network isolation.
+- Environment secret scrubbing via `SandboxConfig.env_allowlist` (`PATH`, `LANG`, `LC_ALL`,
+  `LC_CTYPE`, `TERM`, `TMPDIR`, `PYTHONUTF8`, `NO_COLOR`), clearing provider API keys and tokens
+  from `os.environ` and zeroing `/proc/self/environ`.
 - Memory, CPU, and execution-time limits.
-- Restricted imports.
+- Restricted imports with custom validator hints (`register_hint`) guiding cells to
+  `await self.ws.run(cmd)`.
+- Bounded media capture (`max_media_attachments`) for sandboxed `show(Image(...))` calls.
 - No direct workspace mount.
 - A narrow broker exposing only permission-gated workspace, Git, message, mode, and todo
   operations.
 
 On macOS, the worker starts with Python's clean `spawn` process model rather than forking the
-multithreaded TUI, then installs a native deny-by-default Sandbox profile. It blocks repository file
-contents and outbound networking, permits reads only from the managed Python runtime, and applies
-CPU and execution-time limits. The workspace is never mounted directly, and approved work still
-crosses the same narrow parent broker. Linux additionally enforces an address-space memory limit.
+multithreaded TUI, applies the same strict `env_allowlist` environment scrubbing before running
+user code, then installs a native deny-by-default Sandbox profile. It blocks repository file
+contents and outbound networking, permits reads only from the managed Python runtime, applies CPU
+and execution-time limits, and forwards `max_media_attachments` over the worker init handshake.
+The workspace is never mounted directly, and approved work still crosses the same narrow parent
+broker. Linux additionally enforces an address-space memory limit.
+
+Inspect the active sandbox mode, guard flags, and `env_allowlist` scrubbing posture at any time
+with `/health` or `/status`.
 
 Execution fails closed if these controls cannot be installed. For trusted development tests only,
 containment can be disabled with either of the following:

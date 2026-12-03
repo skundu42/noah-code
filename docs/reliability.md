@@ -32,14 +32,21 @@ Inside the TUI, use `Ctrl+O`, `/continue`, or `/sessions SESSION_ID`.
 At startup Noah performs recovery before accepting a new turn:
 
 1. By default it acquires an exclusive lease for the canonical checkout. A second process must use
-   a separate Git worktree, created with `/worktree create` or `noah worktree create`.
-2. It restores the latest atomic host-state generation, including usage and budget counters.
-3. It rolls back workspace-tool file operations whose durable intent was recorded but never
+   a separate Git worktree, created with `/worktree create` or `noah worktree create`. Resuming an
+   existing session opens the NOOA `0.0.13` SQLite database with `must_exist=True` (refusing to
+   create ghost directories or empty DBs for missing session IDs) and inspects NOOA's lock owner
+   (`read_lock_owner`), surfacing `locked by pid@host` in `/sessions`, `/resume`, and
+   `SessionLockedError` messages on contention.
+2. On startup/resume and `/new`, the host emits NOOA `0.0.13` `SessionResumed` and
+   `SessionCleared` runtime lifecycle events and calls `await agent.aclose()` on teardown before
+   closing LLM transports, tools, and SQLite storage.
+3. It restores the latest atomic host-state generation, including usage and budget counters.
+4. It rolls back workspace-tool file operations whose durable intent was recorded but never
    committed.
-4. It verifies process identity before terminating orphaned background process groups. Durable logs
+5. It verifies process identity before terminating orphaned background process groups. Durable logs
    remain readable after restart.
-5. It expires approval or question prompts that belonged to the old process.
-6. It restores queued steering and discovers the newest non-terminal run.
+6. It expires approval or question prompts that belonged to the old process.
+7. It restores queued steering and discovers the newest non-terminal run.
 
 Running, recovering, retrying, and process-waiting runs continue automatically. A run that was
 waiting for user input stays paused; the next user message continues that run instead of creating a
@@ -91,7 +98,18 @@ noah checkpoints restore REF .
 Structured GitHub calls and MCP calls whose tool names are classified as mutating use a durable
 effect ledger. A completed identical call returns its recorded result. GitHub PR creation and
 comments inspect the remote state after an ambiguous interruption; classified MCP mutations refuse
-automatic replay and require the remote system to be checked first.
+automatic replay and require the remote system to be checked first. Under NOOA `0.0.13`, MCP tools
+returning `structuredContent` preserve typed `dict` values for CodeAct cells while showing concise
+previews in the UI, and application-level `MCPToolError` (`isError`) failures are separated from
+stdio transport disconnects so the server pool stays alive without spurious teardown or retries.
+Per-server `tool_errors` vs. `transport_errors` health is surfaced in `/mcp`, `/health`, and
+activity cards.
+
+Long-running foreground shell commands approaching a CodeAct `CellDeadline` (`cell_timeout`) can
+cleanly hand over to managed `ProcessTools` background jobs instead of losing work, emitting a TUI
+toast pointing to `/work` (`F4`) and preserving clean `BashSession` recovery. When a turn is
+interrupted mid-cell, NOOA `0.0.13` `ResultStatus.CANCELLED` partial stdout/stderr is preserved on
+the activity card and in `F2` instead of being dropped.
 
 Arbitrary shell commands cannot be made transactionally reversible. Noah marks turns that ran a
 mutating shell command as potentially incomplete for `/undo`, and the pre-command Git checkpoint
@@ -103,7 +121,10 @@ state that Git cannot restore; inspect those effects explicitly after a crash.
 Model requests have a deadline and retry only failures classified as transient, such as timeouts,
 connection failures, rate limits, and supported 5xx responses. Noah uses exponential backoff with
 jitter, respects numeric `Retry-After` values, and never retries authentication, invalid-request,
-content-policy, or context-window errors through this path.
+content-policy, or context-window errors through this path. Unsupported attachment formats and
+provider image-count limits bypass transient retries and failover so NOOA `0.0.13` rejected-media
+recovery and `ImageLimitRecovery` image collapse run immediately and surface a live recovery notice
+in the TUI.
 
 Fallback models are tried in configured order after the primary exhausts its attempts:
 
@@ -120,12 +141,15 @@ fallback_models = ["openrouter/anthropic/claude-sonnet-4", "openai/gpt-5-mini"]
 A successful model response is not replayed by the retry wrapper. Tool execution begins only after
 that response returns, and tool-side durability handles structured external mutations separately.
 
-If a CodeAct response consumes its output allowance without producing text or a tool call, Noah
-adds an explicitly host-authored continuation notice instead of immediately abandoning the task.
-The original response, finish reason, reasoning and usage remain available for audit. Continuation
-uses the same session and unchanged output limit, counts toward the existing iteration and budget
-limits, and stops after three consecutive incomplete responses. No additional provider request is
-made inside the response adapter.
+NOOA `0.0.13` CodeAct natively auto-continues truncated cells (`finish_reason == "length"`) up to
+`MAX_LENGTH_RECOVERIES`, separates invalid `return_result` retries (`max_result_retries = 3`) from
+transient provider retries, detects repeated tool calls via `LoopGuardTriggered` (surfaced as a
+live TUI nudge/status notice), and raises typed `IterationLimitExceeded`, `RetryLimitExceeded`, and
+`CodeSyntaxError` exceptions rendered with actionable recovery guidance. If a response consumes its
+output allowance without producing any text or tool call, Noah's conversational reply adapter adds
+an explicitly host-authored continuation notice instead of immediately abandoning the task. The
+original response, finish reason, reasoning and usage remain available for audit, and continuation
+stays within the existing iteration and budget limits.
 
 ## Bounds and unattended-operation controls
 
@@ -194,9 +218,17 @@ not credited as individual checks because their exit code cannot establish each 
 ### Runtime status
 
 Use `/health` during idle or active work. It reports runtime database and artifact sizes, pending
-inbox items and interactions, live jobs, retained runtime events, and the current non-terminal run.
-Use `/status` for workspace/session state, `/tokens` for model and cache usage, `F2` for activity,
-`self.processes.status()`/`logs()` for managed jobs, and `/trace` for the session trace destination.
+inbox items and interactions, live jobs, retained runtime events, the current non-terminal run,
+CodeAct sandbox isolation & `env_allowlist` scrubbing posture, and NOOA `0.0.13` harness telemetry
+(length recoveries, loop-guard nudges/stops, rejected-media recoveries & image-limit collapses,
+MCP `tool_errors` vs. `transport_errors`, and resolved OTLP endpoint with HTTPS-upgrade status).
+Use `/status` for workspace/session state plus compact sandbox & harness posture, `/tokens` for
+model, cache usage, and harness telemetry counters, `F2` for activity (including cancelled partial
+output, MCP error classification, and captured-media badges), `self.processes.status()`/`logs()`
+for managed jobs, and `/trace` for the resolved tracing destination (including automatic HTTP-to-HTTPS
+fallback probing via `nooa.tracing.resolve_otlp_endpoint`) and harness counters.
 
 Tracing is enabled by default. Without an explicit `tracing.jsonl_dir`, JSONL traces are stored
-inside the session directory so they follow the same ownership and storage limits.
+inside the session directory so they follow the same ownership and storage limits. Subagent spans
+automatically inherit the parent CodeAct cell's trace context via `capture_trace_context` /
+`attach_trace_context` and are named `subagent:<name>`.

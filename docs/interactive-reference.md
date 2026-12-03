@@ -228,7 +228,13 @@ redraw for every chunk. While a turn is running, a traveling four-waypoint Noah 
 current action (`Read src/parser.py`, `Bash pytest -q`, `Git status`) and shows elapsed time. When
 the tool finishes, the panel collapses to one transcript line such as `✓ Read src/parser.py`.
 Consecutive reads or writes merge into a single line (`✓ Read a.py, b.py +1`) so the chat stays
-compact. `F2` retains the latest 100 activity records, bounded by the configured
+compact. Under NOOA `0.0.13`, activity cards and `F2` also preserve cancelled partial cell output
+(`⊘ … · cancelled (partial output)`), distinguish application-level `MCP tool error (pool alive)`
+from `MCP transport error`, format structured `structuredContent` dict previews, and display
+captured-media badges (`[media: 1 image (png)]`) when sandboxed skills capture images via
+`show(Image(...))`. Live notice banners (`F6` for details) surface loop-guard nudges,
+rejected-media / image-limit recovery, and cell-deadline background command handovers (with a
+quick `/work` hint). `F2` retains the latest 100 activity records, bounded by the configured
 `max_output_chars` per activity.
 
 
@@ -297,7 +303,7 @@ output, while `/timeline` (`Ctrl+X l`) navigates conversation turns.
 | `/model [MODEL \| --global MODEL]` | Open the 1-step Quick Model Picker (or provider setup wizard on first run), or switch session/global model |
 | `/reasoning [cycle \| EFFORT \| --global EFFORT]` | Show, cycle (`cycle`, `next`, `prev`), or set `default`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh` for this session or globally |
 | `/providers [use PROVIDER MODEL]` | Search and securely configure API providers |
-| `/session`, `/sessions [SESSION_ID]`, `/new`, `/resume [1\|2\|3\|ID]`, `/continue` | Inspect, switch, create, and resume sessions. `/resume` picks from the last 3 repo chats; `/sessions` lists the whole git-repo family (primary checkout plus isolated copies) |
+| `/session`, `/sessions [SESSION_ID]`, `/new`, `/resume [1\|2\|3\|ID]`, `/continue` | Inspect, switch, create, and resume sessions. `/resume` picks from the last 3 repo chats; `/sessions` lists the whole git-repo family (primary checkout plus isolated copies) and displays `locked by pid@host` badges for sessions actively held by another process |
 | `/timeline` | Open the interactive message-level timeline (jump, fork, restore prompt/checkpoint, export) |
 | `/fork [TURN]` | Fork the current session at HEAD or at a specific turn (`N` or `#N`) |
 | `/export [md\|json] [PATH]` | Export the current session as Markdown or JSON to output or a file path |
@@ -307,11 +313,11 @@ output, while `/timeline` (`Ctrl+X l`) navigates conversation turns.
 | `/plan [clear]` | Show or dismiss the pinned `.noah-code/plan.md`. In plan mode the agent writes this file with `self.plan.write`, then `self.plan.exit_to_build` asks to switch to build and follow it |
 | `/memory [save\|forget\|clear]` | Show, save, forget, or clear project conventions in `.noah-code/memory.md` |
 | `/compact` | Apply a coding checkpoint to eligible older context |
-| `/tokens` | Show tokens, cache hits, cost, model wait, and tool-output volume |
+| `/tokens` | Show tokens, cache hits, cost, model wait, tool-output volume, and NOOA `0.0.13` harness telemetry counters |
 | `/efficiency [fast\|balanced\|deep]` | Show or switch live tool-output budgets |
 | `/todos` | Show the agent's current task list |
 | `/context` | Inspect active instructions, plan, memory, attachments, skills, and MCP sources |
-| `/health` | Show durable run, job, inbox, interaction, event, database, and artifact health |
+| `/health` | Show durable run, job, inbox, interaction, event, database, and artifact health plus sandbox isolation (`env_allowlist`) and NOOA `0.0.13` harness telemetry |
 | `/agents` | List built-in and markdown subagents |
 | `/tasks [ID \| cancel ID \| diff ID \| apply ID \| cleanup ID \| follow ID PROMPT]` | Inspect, cancel, diff, apply, clean up, or follow up on persistent child tasks |
 | `/team [build\|review\|investigate] [OBJECTIVE]` | Choose a team in the TUI, or list workflows in the console. `/team build OBJECTIVE` analyzes, implements, and reviews; `review` and `investigate` stay read-only |
@@ -319,14 +325,14 @@ output, while `/timeline` (`Ctrl+X l`) navigates conversation turns.
 | `/queue [resume\|discard]` | Inspect, resume, or discard queued prompts and pending attachments |
 | `/terminals` | List named persistent terminal sessions |
 | `/attach PATH` | Attach a workspace file or image to the next turn |
-| `/status` | Inspect the current session and repository state |
+| `/status` | Inspect the current session, repository, sandbox isolation (`env_scrub`), and harness telemetry state |
 | `/diff` | Review staged and unstaged files, patches with line gutters, active-hunk actions, diagnostics, and changed symbols |
 | `/undo [--checkpoint\|--conversation]` | Undo the last journaled turn; `--checkpoint` restores the prior Git checkpoint; `--conversation` also rewinds the conversation by forking before the last turn |
 | `/redo` | Reapply the last undone journaled turn |
 | `/checkpoints [list \| restore REF]` | List rolling Git worktree checkpoints or restore one by ref, sequence number, or commit prefix |
-| `/skills [add PATH]` | Search compatible Codex/Claude skills or import a skill folder |
-| `/mcp [presets\|preset NAME\|import\|connect\|add\|remove]` | Browse 1-click MCP presets, import Claude/Cursor MCPs, connect, add, or remove servers |
-| `/trace` | Show the active tracing destination |
+| `/skills [add PATH]` | Search compatible Codex/Claude skills (with `SkillRegistry` conflict and notice badges) or import a skill folder |
+| `/mcp [presets\|preset NAME\|import\|connect\|add\|remove]` | Browse 1-click MCP presets, import Claude/Cursor MCPs, inspect per-server `tool_errors` vs. `transport_errors` health, and connect, add, or remove servers |
+| `/trace` | Show the active tracing destination, resolved OTLP endpoint (noting HTTPS upgrade if applicable), and NOOA `0.0.13` harness telemetry counters |
 | `/exit` | End the session |
 
 Examples:

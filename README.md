@@ -20,7 +20,7 @@ Noah keeps the conversation central while the sidebar tracks the current action,
 active plan, and agent handoffs. Tool execution stays visible, completed work compacts into
 readable records, and every session remains scoped to its repository.
 
-Built on the [NVIDIA OO Agents (NOOA)](https://github.com/NVIDIA-NeMo/labs-OO-Agents) runtime.
+Built on the [NVIDIA OO Agents (NOOA)](https://github.com/NVIDIA-NeMo/labs-OO-Agents) `0.0.13` runtime.
 
 ## Install
 
@@ -86,9 +86,13 @@ configuration or session history.
 - **Coordinated agent teams & parallel orchestration.** Launch a build, review, or investigation
   workflow from `F9` or `/team`, or fan out parallel subagents (`task.orchestrate`, including
   isolated Git worktree writers) with live step telemetry in the TUI subagent strip and work ledger.
-- **Long-running by design.** Exponential retries, sticky circuit-breaker cooldowns, and ordered
-  fallback models handle transient failures and outages, while workspace leases, bounded artifacts,
-  durable process ownership, and `/health` keep unattended sessions observable.
+- **Long-running by design.** Exponential retries, sticky circuit-breaker cooldowns, ordered
+  fallback models, automatic rejected-media recovery & image-limit collapse, native CodeAct length
+  auto-continuation, loop-guard nudges, cell-deadline background command handover (with `/work`
+  toasts), and cancelled partial-output preservation keep long turns moving, while workspace leases,
+  session lock-owner diagnostics (`pid@host`), sandbox environment scrubbing (`env_allowlist`),
+  subagent OTel trace nesting, and NOOA `0.0.13` harness metrics in `/health`, `/status`, `/trace`,
+  and `/tokens` keep unattended sessions observable.
 
 Noah follows repository instructions from `AGENTS.md`, `CLAUDE.md`, and
 `.noah-code/instructions.md`.
@@ -247,8 +251,8 @@ Type `/` to search the full command and configuration reference. The most common
 | `/diff` | Review staged and unstaged changes with line gutters and hunk controls |
 | `/undo [--checkpoint\|--conversation]` / `/redo` | Revert journaled edits, restore a Git checkpoint, or rewind conversation + files |
 | `/checkpoints [restore REF]` | List or restore rolling Git worktree checkpoints |
-| `/health` | Inspect durable run, job, inbox, event, and artifact state |
-| `/tokens` | Inspect tokens, cache usage, prefix stability, model wait, and tool output |
+| `/health` | Inspect durable runtime health, sandbox isolation & `env_allowlist` scrubbing, and NOOA `0.0.13` harness telemetry |
+| `/tokens` | Inspect tokens, cache usage, prefix stability, model wait, tool output, and NOOA `0.0.13` harness counters |
 | `/efficiency` | Switch between `fast`, `balanced`, and `deep` budgets |
 | `/team WORKFLOW OBJECTIVE` | Run a coordinated team, or queue it while another turn is active |
 
