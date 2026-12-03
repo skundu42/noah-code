@@ -10,13 +10,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from typing import Any
 
 from nooa.unifiedllm.unifiedllm import UnifiedLLM
 
 from noah_code.codex_rpc import CodexAppServer, CodexError
+from noah_code.model_catalog import resolve_model_capabilities
 from noah_code.model_streaming import external_model_stream
+
+logger = logging.getLogger(__name__)
+
+_IGNORED_SAMPLING_OPTIONS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "seed",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    }
+)
 
 
 def _content_parts(content: Any, role: str) -> list[dict[str, Any]]:
@@ -156,7 +171,7 @@ def _usage(value: Any) -> dict[str, int] | None:
     } or None
 
 
-def _validate_options(options: dict[str, Any]) -> None:
+def _sanitize_options(options: dict[str, Any]) -> dict[str, Any]:
     # NOOA supplies prompt_cache_key to every call as a cache-sharding hint;
     # Codex manages caching internally and has no equivalent protocol field.
     accepted = {"reasoning_effort", "timeout", "stream", "prompt_cache_key"}
@@ -164,13 +179,30 @@ def _validate_options(options: dict[str, Any]) -> None:
     # CodeAct default. Forced or disabled tool selection has no RPC equivalent.
     if options.get("tool_choice") == "auto":
         accepted.add("tool_choice")
-    unsupported = {
-        key for key, value in options.items() if value is not None and key not in accepted
-    }
+
+    stripped_sampling: list[str] = []
+    unsupported: list[str] = []
+    cleaned: dict[str, Any] = {}
+    for key, value in options.items():
+        if value is None:
+            continue
+        if key in accepted:
+            cleaned[key] = value
+        elif key in _IGNORED_SAMPLING_OPTIONS:
+            stripped_sampling.append(key)
+        else:
+            unsupported.append(key)
+
+    if stripped_sampling:
+        logger.warning(
+            "Codex account transport ignores sampling/output-cap option(s): %s",
+            ", ".join(sorted(stripped_sampling)),
+        )
     if unsupported:
         raise ValueError(
             f"Codex account transport does not support: {', '.join(sorted(unsupported))}."
         )
+    return cleaned
 
 
 def _server_usable(server: Any) -> bool:
@@ -229,10 +261,13 @@ class CodexClient(UnifiedLLM):
     def __init__(self, model: str, **config: Any) -> None:
         if not model.startswith("codex/") or not model.removeprefix("codex/").strip():
             raise ValueError("Codex models use codex/<model-id>.")
-        _validate_options(config)
-        super().__init__(model=model, context_window=None)
-        self.config = config
+        sanitized = _sanitize_options(config)
+        capabilities = resolve_model_capabilities(model, provider_id="codex")
+        super().__init__(model=model, context_window=capabilities.context_window)
+        self._model_capabilities = capabilities
+        self.config = sanitized
         self._server: Any = None
+        self._account_verified_server: Any = None
         self._server_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
 
@@ -252,11 +287,14 @@ class CodexClient(UnifiedLLM):
             if _server_usable(self._server):
                 return self._server, True
             if self._server is not None:
+                if self._account_verified_server is self._server:
+                    self._account_verified_server = None
                 await _shutdown_server(self._server)
                 self._server = None
             server = CodexAppServer()
             entered = await server.__aenter__()
             self._server = entered
+            self._account_verified_server = None
             return entered, False
 
     async def _reset_server(self, target: Any | None = None) -> None:
@@ -264,6 +302,8 @@ class CodexClient(UnifiedLLM):
             server = self._server if target is None else target
             if self._server is server:
                 self._server = None
+            if self._account_verified_server is server or target is None:
+                self._account_verified_server = None
             await _shutdown_server(server)
 
     async def aclose(self) -> None:
@@ -281,16 +321,29 @@ class CodexClient(UnifiedLLM):
             )
         raise RuntimeError("Use CodexClient.acall() inside an active event loop.")
 
+    async def _verify_account(self, server: Any) -> None:
+        if self._account_verified_server is server:
+            return
+        account = await server.request("account/read", {"refreshToken": False})
+        if (
+            not isinstance(account.get("account"), dict)
+            or account["account"].get("type") != "chatgpt"
+        ):
+            raise CodexError("Connect your Codex account in Noah's provider setup first.")
+        self._account_verified_server = server
+
     async def acall(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         from nooa.unifiedllm import LLMResponse, ToolCall
 
-        _validate_options(kwargs)
+        from noah_code.llm import reasoning_overrides
+
+        sanitized_kwargs = _sanitize_options(kwargs)
         instructions, history, user_input = _prepare_messages(messages)
         specs = _tool_specs(tools)
         tool_names = {spec["name"] for spec in specs}
-        timeout = float(kwargs.get("timeout") or self.config.get("timeout") or 180)
+        timeout = float(sanitized_kwargs.get("timeout") or self.config.get("timeout") or 180)
         model = self.model.removeprefix("codex/")
         usage = None
         text_items: dict[str, str] = {}
@@ -311,45 +364,42 @@ class CodexClient(UnifiedLLM):
             return ToolCall(id=call_id, name=name, arguments=arguments)
 
         with external_model_stream(
-            self.model, enabled=kwargs.get("stream", self.config.get("stream")) is not False
+            self.model,
+            enabled=sanitized_kwargs.get("stream", self.config.get("stream")) is not False,
         ) as emit:
             async with self._turn_lock:
                 server, reused = await self._ensure_server()
                 try:
+                    async def _start_thread(active_server: Any) -> dict[str, Any]:
+                        await self._verify_account(active_server)
+                        return await active_server.request(
+                            "thread/start",
+                            {
+                                "model": model,
+                                "modelProvider": "openai",
+                                "allowProviderModelFallback": False,
+                                "ephemeral": True,
+                                "environments": [],
+                                "runtimeWorkspaceRoots": [],
+                                "cwd": active_server.cwd,
+                                "baseInstructions": instructions,
+                                "developerInstructions": "",
+                                "dynamicTools": specs,
+                                "approvalPolicy": "never",
+                                "sandbox": "read-only",
+                                "personality": "none",
+                            },
+                        )
+
                     try:
-                        account = await server.request("account/read", {"refreshToken": False})
+                        started = await _start_thread(server)
                     except CodexError as exc:
                         if not reused or not _is_dead_server_error(exc):
                             raise
                         await self._reset_server(server)
                         server, _ = await self._ensure_server()
-                        account = await server.request("account/read", {"refreshToken": False})
+                        started = await _start_thread(server)
 
-                    if (
-                        not isinstance(account.get("account"), dict)
-                        or account["account"].get("type") != "chatgpt"
-                    ):
-                        raise CodexError(
-                            "Connect your Codex account in Noah's provider setup first."
-                        )
-                    started = await server.request(
-                        "thread/start",
-                        {
-                            "model": model,
-                            "modelProvider": "openai",
-                            "allowProviderModelFallback": False,
-                            "ephemeral": True,
-                            "environments": [],
-                            "runtimeWorkspaceRoots": [],
-                            "cwd": server.cwd,
-                            "baseInstructions": instructions,
-                            "developerInstructions": "",
-                            "dynamicTools": specs,
-                            "approvalPolicy": "never",
-                            "sandbox": "read-only",
-                            "personality": "none",
-                        },
-                    )
                     if started.get("instructionSources"):
                         raise CodexError(
                             "Codex loaded unexpected local instructions; account request stopped."
@@ -370,9 +420,18 @@ class CodexClient(UnifiedLLM):
                         "runtimeWorkspaceRoots": [],
                         "approvalPolicy": "never",
                     }
-                    effort = kwargs.get("reasoning_effort", self.config.get("reasoning_effort"))
-                    if effort and effort != "default":
-                        params["effort"] = effort
+                    raw_effort = sanitized_kwargs.get(
+                        "reasoning_effort", self.config.get("reasoning_effort")
+                    )
+                    if isinstance(raw_effort, str) and raw_effort.strip():
+                        adapted_effort = reasoning_overrides(
+                            raw_effort,
+                            model=self.model,
+                            provider_id="codex",
+                            capabilities=self._model_capabilities,
+                        ).get("reasoning_effort")
+                        if adapted_effort:
+                            params["effort"] = adapted_effort
                     if output_model is not None:
                         params["outputSchema"] = output_model.model_json_schema()
                     turn = await server.request("turn/start", params)
@@ -406,9 +465,11 @@ class CodexClient(UnifiedLLM):
                             method = event.get("method")
                             if method == "thread/tokenUsage/updated":
                                 usage = _usage(event_params.get("tokenUsage"))
-                                self._context_window = event_params.get("tokenUsage", {}).get(
+                                reported_cw = event_params.get("tokenUsage", {}).get(
                                     "modelContextWindow"
                                 )
+                                if isinstance(reported_cw, int) and reported_cw > 0:
+                                    self._context_window = reported_cw
                             elif method == "item/agentMessage/delta":
                                 emit("text", event_params.get("delta", ""))
                             elif method in {

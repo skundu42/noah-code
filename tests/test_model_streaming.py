@@ -744,3 +744,248 @@ async def test_responses_client_cancellation_closes_underlying_http_response(mon
 
     assert stream.response.closed is True
     assert [e.kind for e in events] == ["start", "text", "cancel"]
+
+
+@pytest.mark.asyncio
+async def test_stream_options_gated_by_capabilities_for_local_and_custom_models(monkeypatch):
+    requests: list[dict[str, Any]] = []
+
+    async def completion(**kwargs):
+        requests.append(kwargs)
+        return _Chunks([_chunk("local-ok", finish="stop")])
+
+    monkeypatch.setattr(litellm, "acompletion", completion)
+
+    ollama_client = with_model_streaming(
+        CompletionClient(
+            "ollama/qwen3:8b",
+            api_key="noah-no-auth",
+            retry_config=RetryConfig(max_retries=0, rate_limit_extra_retries=0),
+        )
+    )
+    custom_client = with_model_streaming(
+        CompletionClient(
+            "openai/my-local-model",
+            api_key="noah-no-auth",
+            api_base="http://localhost:8000/v1",
+            retry_config=RetryConfig(max_retries=0, rate_limit_extra_retries=0),
+        )
+    )
+    events: list[ModelStreamEvent] = []
+    with model_stream(events.append):
+        assert (await ollama_client.acall([])).content == "local-ok"
+        assert (await custom_client.acall([])).content == "local-ok"
+
+    assert len(requests) == 2
+    assert requests[0]["stream"] is True
+    assert "stream_options" not in requests[0]
+    assert requests[1]["stream"] is True
+    assert "stream_options" not in requests[1]
+
+
+@pytest.mark.asyncio
+async def test_stream_options_rejection_falls_back_gracefully_and_remembers(monkeypatch):
+    requests: list[dict[str, Any]] = []
+
+    class UnsupportedStreamOptionsError(RuntimeError):
+        status_code = 400
+
+    async def completion(**kwargs):
+        requests.append(dict(kwargs))
+        if "stream_options" in kwargs:
+            raise UnsupportedStreamOptionsError(
+                "Unrecognized request argument supplied: stream_options"
+            )
+        return _Chunks([_chunk("recovered", finish="stop")])
+
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    client = _client()
+    events: list[ModelStreamEvent] = []
+    with model_stream(events.append):
+        resp1 = await client.acall([])
+        resp2 = await client.acall([])
+
+    assert resp1.content == "recovered"
+    assert resp2.content == "recovered"
+    # First call tried stream_options, got 400, retried without; second call skipped stream_options.
+    assert len(requests) == 3
+    assert "stream_options" in requests[0]
+    assert "stream_options" not in requests[1]
+    assert "stream_options" not in requests[2]
+    assert [e.kind for e in events] == ["start", "text", "finish", "start", "text", "finish"]
+
+
+def test_sync_stream_options_rejection_falls_back_gracefully(monkeypatch):
+    requests: list[dict[str, Any]] = []
+
+    def completion(**kwargs):
+        requests.append(dict(kwargs))
+        if "stream_options" in kwargs:
+            raise RuntimeError("include_usage is not supported on this endpoint")
+        return _Chunks([_chunk("sync-ok", finish="stop")])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    client = _client()
+    events: list[ModelStreamEvent] = []
+    with model_stream(events.append):
+        resp = client.call([])
+
+    assert resp.content == "sync-ok"
+    assert len(requests) == 2
+    assert "stream_options" in requests[0]
+    assert "stream_options" not in requests[1]
+    assert [e.kind for e in events] == ["start", "text", "finish"]
+
+
+def test_anthropic_thinking_and_openrouter_reasoning_details_emit_reasoning_deltas(monkeypatch):
+    def _raw_chunk(delta: dict[str, Any], finish: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-think",
+            model="anthropic/claude-sonnet-4-6",
+            created=1,
+            choices=[{"index": 0, "delta": delta, "finish_reason": finish}],
+        )
+
+    raw = _Chunks(
+        [
+            # Anthropic LiteLLM thinking_blocks shape
+            _raw_chunk(
+                {
+                    "role": "assistant",
+                    "thinking_blocks": [{"type": "thinking", "thinking": "Checking imports. "}],
+                }
+            ),
+            # Direct thinking field shape
+            _raw_chunk({"role": "assistant", "thinking": "Inspecting parser. "}),
+            # OpenRouter reasoning_details shape (encrypted items must be ignored)
+            _raw_chunk(
+                {
+                    "role": "assistant",
+                    "reasoning_details": [
+                        {"type": "reasoning.text", "text": "Found bug. "},
+                        {"type": "reasoning.summary", "summary": "Patch ready."},
+                        {"type": "reasoning.encrypted", "data": "OPAQUE_ENCRYPTED_TOKEN"},
+                    ],
+                }
+            ),
+            # No duplicate when both reasoning_content and thinking_blocks appear together
+            _raw_chunk(
+                {
+                    "role": "assistant",
+                    "reasoning_content": " Deduped.",
+                    "thinking_blocks": [{"type": "thinking", "thinking": " Deduped."}],
+                }
+            ),
+            _raw_chunk({"role": "assistant", "content": "Done!"}, finish="stop"),
+            _usage(),
+        ]
+    )
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: raw)
+    events: list[ModelStreamEvent] = []
+    with model_stream(events.append):
+        response = _client().call([])
+
+    assert response.content == "Done!"
+    reasoning_text = "".join(e.text for e in events if e.kind == "reasoning")
+    assert reasoning_text == "Checking imports. Inspecting parser. Found bug. Patch ready. Deduped."
+    assert "OPAQUE_ENCRYPTED_TOKEN" not in reasoning_text
+
+
+def test_long_tool_call_argument_streaming_emits_progress_events_and_preserves_args(monkeypatch):
+    long_code_part_1 = "x = " + ("a" * 160)
+    long_code_part_2 = " + " + ("b" * 300)
+    arg_1 = json.dumps({"code": long_code_part_1})[:-2]
+    arg_2 = long_code_part_2 + '"}'
+    raw = _Chunks(
+        [
+            _chunk(
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_long",
+                        "type": "function",
+                        "function": {"name": "execute_python", "arguments": arg_1},
+                    }
+                ]
+            ),
+            _chunk(
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "function": {"arguments": arg_2},
+                    }
+                ],
+                finish="tool_calls",
+            ),
+            _usage(),
+        ]
+    )
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: raw)
+    events: list[ModelStreamEvent] = []
+    with model_stream(events.append):
+        response = _client().call([])
+
+    assert response.finish_reason == "tool_calls"
+    assert response.tool_calls[0].name == "execute_python"
+    assert response.tool_calls[0].arguments == arg_1 + arg_2
+    progress_events = [e for e in events if e.kind == "tool_progress"]
+    assert len(progress_events) >= 2
+    assert all("execute_python" in e.text for e in progress_events)
+
+
+def test_responses_long_tool_call_emits_progress_events(monkeypatch):
+    arg_1 = '{"code": "' + ("a" * 180)
+    arg_2 = ("b" * 280) + '"}'
+    final_response = ResponsesAPIResponse(
+        id="resp_long_tool",
+        object="response",
+        created_at=1,
+        status="completed",
+        model="gpt-5",
+        output=[
+            {
+                "id": "fc_long",
+                "type": "function_call",
+                "call_id": "call_resp_long",
+                "name": "execute_python",
+                "arguments": arg_1 + arg_2,
+                "status": "completed",
+            },
+        ],
+        usage={"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+    )
+    stream = _ResponsesEvents(
+        [
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "fc_long", "type": "function_call", "name": "execute_python"},
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_long",
+                "output_index": 0,
+                "delta": arg_1,
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_long",
+                "output_index": 0,
+                "delta": arg_2,
+            },
+            {"type": "response.completed", "response": final_response},
+        ]
+    )
+    monkeypatch.setattr(litellm, "responses", lambda **kwargs: stream)
+    events: list[ModelStreamEvent] = []
+    client = _responses_client()
+    try:
+        with model_stream(events.append):
+            response = client.call([{"role": "user", "content": "Edit file"}])
+    finally:
+        client.close()
+
+    assert response.tool_calls[0].arguments == arg_1 + arg_2
+    progress_events = [e for e in events if e.kind == "tool_progress"]
+    assert len(progress_events) >= 2
+    assert all("execute_python" in e.text for e in progress_events)

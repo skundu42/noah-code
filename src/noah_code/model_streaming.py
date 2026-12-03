@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -27,6 +28,7 @@ from nooa.unifiedllm.unifiedllm import UnifiedLLM
 from pydantic import BaseModel
 
 from noah_code import nooa_compat
+from noah_code.model_catalog import resolve_model_capabilities
 from noah_code.nooa_compat import (
     install_completion_stream_observer,
     install_responses_stream_observer,
@@ -34,7 +36,9 @@ from noah_code.nooa_compat import (
 
 logger = logging.getLogger(__name__)
 
-StreamKind = Literal["start", "text", "reasoning", "finish", "error", "cancel"]
+StreamKind = Literal[
+    "start", "text", "reasoning", "tool_progress", "finish", "error", "cancel"
+]
 
 _RESPONSES_REASONING_DELTAS = frozenset(
     {
@@ -50,6 +54,12 @@ _RESPONSES_TERMINAL_EVENTS = frozenset(
         "response.done",
     }
 )
+_THINKING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_text", "reasoning.text"})
+_SKIPPED_REASONING_TYPES = frozenset({"reasoning.encrypted", "redacted_thinking", "encrypted"})
+
+_TOOL_PROGRESS_CHAR_THRESHOLD = 128
+_TOOL_PROGRESS_STEP_CHARS = 256
+_TOOL_PROGRESS_INTERVAL_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -133,7 +143,7 @@ def external_model_stream(
     )
 
     def emit(kind: StreamKind, text: str = "") -> None:
-        if kind in {"text", "reasoning"}:
+        if kind in {"text", "reasoning", "tool_progress"}:
             counter = _chunk_counter.get()
             if counter is not None:
                 counter.record(text)
@@ -162,6 +172,21 @@ class _Call:
     attempt: int = 0
     raw_stream: Any = None
     cancelled: bool = False
+    tool_names: dict[int | str, str] = field(default_factory=dict)
+    tool_arg_chars: int = 0
+    last_tool_progress_chars: int = 0
+    last_tool_progress_at: float = 0.0
+    emitted_tool_progress: bool = False
+
+    def begin_attempt(self, raw_stream: Any) -> None:
+        self.raw_stream = raw_stream
+        self.attempt += 1
+        self.tool_names.clear()
+        self.tool_arg_chars = 0
+        self.last_tool_progress_chars = 0
+        self.last_tool_progress_at = 0.0
+        self.emitted_tool_progress = False
+        self.emit("start")
 
     def emit(self, kind: StreamKind, text: str = "", error_type: str = "") -> None:
         if not self.observer.active:
@@ -175,6 +200,36 @@ class _Call:
                 logger.warning("Model stream observer failed; model execution continues")
                 self.observer.warned = True
 
+    def _record_tool_delta(
+        self, tool_key: int | str, tool_name: str | None, arg_delta: str
+    ) -> str:
+        if tool_name:
+            self.tool_names[tool_key] = tool_name
+        if not arg_delta:
+            return ""
+        now = time.monotonic()
+        if self.last_tool_progress_at == 0.0:
+            self.last_tool_progress_at = now
+        self.tool_arg_chars += len(arg_delta)
+        elapsed = now - self.last_tool_progress_at
+        if not self.emitted_tool_progress:
+            should_emit = (
+                self.tool_arg_chars >= _TOOL_PROGRESS_CHAR_THRESHOLD
+                or elapsed >= _TOOL_PROGRESS_INTERVAL_SECONDS
+            )
+        else:
+            should_emit = (
+                self.tool_arg_chars - self.last_tool_progress_chars >= _TOOL_PROGRESS_STEP_CHARS
+                or elapsed >= _TOOL_PROGRESS_INTERVAL_SECONDS
+            )
+        if should_emit:
+            self.emitted_tool_progress = True
+            self.last_tool_progress_chars = self.tool_arg_chars
+            self.last_tool_progress_at = now
+            active_name = self.tool_names.get(tool_key) or tool_name or "tool call"
+            self.emit("tool_progress", f"Streaming {active_name} ({self.tool_arg_chars:,} chars)…")
+        return arg_delta
+
     def chunk(self, chunk: Any) -> str:
         choices = _field(chunk, "choices") or []
         # NOOA's parser consumes choices[0], so do not interleave other choices.
@@ -187,26 +242,64 @@ class _Call:
         if delta is None:
             return ""
         emitted: list[str] = []
-        reasoning = _field(delta, "reasoning_content") or _field(delta, "reasoning")
-        if text := _text(reasoning):
-            emitted.append(text)
-            self.emit("reasoning", text)
-        if text := _text(_field(delta, "content")):
+        if reasoning_text := _extract_reasoning_text(delta):
+            emitted.append(reasoning_text)
+            self.emit("reasoning", reasoning_text)
+        if text := _extract_content_text(_field(delta, "content")):
             emitted.append(text)
             self.emit("text", text)
+        tool_calls = _field(delta, "tool_calls")
+        if isinstance(tool_calls, list):
+            for idx, item in enumerate(tool_calls):
+                tool_key = _field(item, "index", idx)
+                if not isinstance(tool_key, (int, str)):
+                    tool_key = idx
+                fn = _field(item, "function")
+                raw_name = _field(fn, "name") if fn is not None else _field(item, "name")
+                tool_name = raw_name if isinstance(raw_name, str) and raw_name else None
+                raw_args = _field(fn, "arguments") if fn is not None else _field(item, "arguments")
+                arg_delta = raw_args if isinstance(raw_args, str) else ""
+                recorded = self._record_tool_delta(tool_key, tool_name, arg_delta)
+                if recorded:
+                    emitted.append(recorded)
         return "".join(emitted)
 
     def responses_event(self, event: Any) -> str:
         event_type = _field(event, "type")
         if event_type in _RESPONSES_REASONING_DELTAS:
-            if text := _text(_field(event, "delta")):
+            if text := _reasoning_block_text(_field(event, "delta")):
                 self.emit("reasoning", text)
                 return text
         elif event_type == "response.output_text.delta" and (
-            text := _text(_field(event, "delta"))
+            text := _extract_content_text(_field(event, "delta"))
         ):
             self.emit("text", text)
             return text
+        elif event_type == "response.output_item.added":
+            item = _field(event, "item")
+            if _field(item, "type") == "function_call":
+                name = _field(item, "name")
+                if isinstance(name, str) and name:
+                    item_id = _field(item, "id")
+                    output_index = _field(event, "output_index")
+                    if isinstance(item_id, str) and item_id:
+                        self.tool_names[item_id] = name
+                    if isinstance(output_index, int):
+                        self.tool_names[output_index] = name
+        elif event_type == "response.function_call_arguments.delta":
+            raw_delta = _field(event, "delta")
+            arg_delta = raw_delta if isinstance(raw_delta, str) else ""
+            item_id = _field(event, "item_id")
+            output_index = _field(event, "output_index")
+            tool_key: int | str = (
+                item_id
+                if isinstance(item_id, str) and item_id
+                else (output_index if isinstance(output_index, int) else 0)
+            )
+            tool_name = self.tool_names.get(tool_key)
+            if tool_name is None and isinstance(output_index, int):
+                tool_name = self.tool_names.get(output_index)
+            return self._record_tool_delta(tool_key, tool_name, arg_delta)
         return ""
 
 
@@ -214,12 +307,91 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
     return value.get(name, default) if isinstance(value, Mapping) else getattr(value, name, default)
 
 
-def _text(value: Any) -> str:
+def _reasoning_block_text(value: Any) -> str:
+    """Extract human-readable reasoning text from provider delta blocks."""
+
+    if value is None:
+        return ""
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return "".join(text for item in value if isinstance(text := _field(item, "text"), str))
+        return "".join(_reasoning_block_text(item) for item in value)
+    if isinstance(value, Mapping) or hasattr(value, "__dict__"):
+        block_type = _field(value, "type")
+        if isinstance(block_type, str) and block_type.lower() in _SKIPPED_REASONING_TYPES:
+            return ""
+        for attr in ("thinking", "text", "summary"):
+            candidate = _field(value, attr)
+            if isinstance(candidate, str) and candidate:
+                return candidate
+            if isinstance(candidate, list):
+                nested = _reasoning_block_text(candidate)
+                if nested:
+                    return nested
     return ""
+
+
+def _extract_reasoning_text(delta: Any) -> str:
+    """Extract reasoning text once across standard, Anthropic, and OpenRouter fields."""
+
+    for attr in ("reasoning_content", "reasoning", "thinking_blocks", "thinking", "reasoning_details"):
+        value = _field(delta, attr)
+        if value is not None:
+            extracted = _reasoning_block_text(value)
+            if extracted:
+                return extracted
+    content = _field(delta, "content")
+    if isinstance(content, list):
+        thinking_parts = [
+            _reasoning_block_text(item)
+            for item in content
+            if isinstance(block_type := _field(item, "type"), str)
+            and block_type.lower() in _THINKING_BLOCK_TYPES
+        ]
+        joined = "".join(thinking_parts)
+        if joined:
+            return joined
+    return ""
+
+
+def _extract_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            block_type = _field(item, "type")
+            if isinstance(block_type, str) and (
+                block_type.lower() in _THINKING_BLOCK_TYPES
+                or block_type.lower() in _SKIPPED_REASONING_TYPES
+            ):
+                continue
+            text = _field(item, "text")
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _text(value: Any) -> str:
+    return _extract_content_text(value)
+
+
+def _is_stream_options_rejection(exc: BaseException) -> bool:
+    """Return True when a provider rejected ``stream_options`` / ``include_usage``."""
+
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    if status is not None:
+        try:
+            if int(status) not in {400, 422}:
+                return False
+        except (TypeError, ValueError):
+            pass
+    text = str(exc).lower()
+    return "stream_options" in text or "include_usage" in text
 
 
 def _close_stream_sync(raw: Any) -> None:
@@ -294,9 +466,7 @@ def _observe(raw: Any) -> Any:
     if not isinstance(raw, (CustomStreamWrapper, AsyncIterator, Iterator)):
         return raw
     if call is not None and call.observer.active:
-        call.raw_stream = raw
-        call.attempt += 1
-        call.emit("start")
+        call.begin_attempt(raw)
     else:
         call = None
         if isinstance(raw, CustomStreamWrapper) and counter is None:
@@ -343,9 +513,7 @@ def _collect_responses_sync(raw: Any) -> Any:
     call = _call.get()
     counter = _chunk_counter.get()
     if call is not None and call.observer.active:
-        call.raw_stream = raw
-        call.attempt += 1
-        call.emit("start")
+        call.begin_attempt(raw)
     else:
         call = None
 
@@ -376,9 +544,7 @@ async def _collect_responses_async(raw: Any) -> Any:
     call = _call.get()
     counter = _chunk_counter.get()
     if call is not None and call.observer.active:
-        call.raw_stream = raw
-        call.attempt += 1
-        call.emit("start")
+        call.begin_attempt(raw)
     else:
         call = None
 
@@ -425,6 +591,7 @@ class StreamingLLM(UnifiedLLM):
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
+        self._stream_options_disabled = False
         nooa_compat.init_llm_wrapper(self, inner)
         install_completion_stream_observer(_observe)
         install_responses_stream_observer(_collect_responses_sync, _collect_responses_async)
@@ -442,28 +609,55 @@ class StreamingLLM(UnifiedLLM):
     ) -> Any:
         return self._inner.get_context_limits(overrides, fallback_reserve=fallback_reserve)
 
+    def _supports_stream_options(self, kwargs: Mapping[str, Any]) -> bool:
+        from nooa.unifiedllm import ResponsesClient
+
+        if self._stream_options_disabled or isinstance(self._inner, ResponsesClient):
+            return False
+        if kwargs.get("api_base") or kwargs.get("base_url"):
+            return False
+        caps = getattr(self, "_model_capabilities", None) or getattr(
+            self._inner, "_model_capabilities", None
+        )
+        if caps is not None:
+            return bool(getattr(caps, "supports_stream_options", True))
+        inner_config = getattr(self._inner, "config", None)
+        has_custom_base = isinstance(inner_config, Mapping) and bool(
+            inner_config.get("api_base") or inner_config.get("base_url")
+        )
+        model_name = str(getattr(self._inner, "model", "") or "")
+        provider_hint = (
+            "custom"
+            if has_custom_base and not model_name.lower().startswith(("ollama/", "ollama_chat/"))
+            else None
+        )
+        return resolve_model_capabilities(
+            model_name, provider_id=provider_hint
+        ).supports_stream_options
+
     @contextmanager
-    def _scope(self, kwargs: dict[str, Any]) -> Iterator[_Call | None]:
+    def _scope(
+        self, kwargs: dict[str, Any]
+    ) -> Iterator[tuple[_Call | None, bool]]:
         observer = _observer.get()
         if observer is None or not observer.active or kwargs.get("stream") is False:
             # Suppress an outer call's state if this invocation is nested.
             token = _call.set(None)
             try:
-                yield None
+                yield None, False
             finally:
                 _call.reset(token)
             return
-        from nooa.unifiedllm import ResponsesClient
 
         kwargs["stream"] = True
-        if not isinstance(self._inner, ResponsesClient):
-            options = dict(kwargs.get("stream_options") or {})
-            options.setdefault("include_usage", True)
-            kwargs["stream_options"] = options
+        injected_stream_options = False
+        if "stream_options" not in kwargs and self._supports_stream_options(kwargs):
+            kwargs["stream_options"] = {"include_usage": True}
+            injected_stream_options = True
         call = _Call(observer, str(getattr(self._inner, "model", "unknown")), uuid4().hex)
         token = _call.set(call)
         try:
-            yield call
+            yield call, injected_stream_options
         except asyncio.CancelledError:
             call.cancelled = True
             if call.attempt:
@@ -482,10 +676,11 @@ class StreamingLLM(UnifiedLLM):
     async def acall(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
-        with self._scope(kwargs) as call:
+        call_kwargs = dict(kwargs)
+        with self._scope(call_kwargs) as (call, injected_stream_options):
             try:
                 return await self._inner.acall(
-                    messages, tools=tools, output_model=output_model, **kwargs
+                    messages, tools=tools, output_model=output_model, **call_kwargs
                 )
             except asyncio.CancelledError:
                 if call is not None:
@@ -493,12 +688,52 @@ class StreamingLLM(UnifiedLLM):
                     if call.raw_stream is not None:
                         await _close_stream_async(call.raw_stream)
                 raise
+            except Exception as exc:  # noqa: BLE001 - provider exceptions vary
+                if not (
+                    injected_stream_options
+                    and (call is None or call.attempt == 0)
+                    and _is_stream_options_rejection(exc)
+                ):
+                    raise
+                self._stream_options_disabled = True
+                logger.warning(
+                    "Model %s rejected stream_options; retrying stream without include_usage",
+                    self.model,
+                )
+                retry_kwargs = dict(kwargs)
+                retry_kwargs.pop("stream_options", None)
+                retry_kwargs["stream"] = True
+                return await self._inner.acall(
+                    messages, tools=tools, output_model=output_model, **retry_kwargs
+                )
 
     def call(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
-        with self._scope(kwargs):
-            return self._inner.call(messages, tools=tools, output_model=output_model, **kwargs)
+        call_kwargs = dict(kwargs)
+        with self._scope(call_kwargs) as (call, injected_stream_options):
+            try:
+                return self._inner.call(
+                    messages, tools=tools, output_model=output_model, **call_kwargs
+                )
+            except Exception as exc:  # noqa: BLE001 - provider exceptions vary
+                if not (
+                    injected_stream_options
+                    and (call is None or call.attempt == 0)
+                    and _is_stream_options_rejection(exc)
+                ):
+                    raise
+                self._stream_options_disabled = True
+                logger.warning(
+                    "Model %s rejected stream_options; retrying stream without include_usage",
+                    self.model,
+                )
+                retry_kwargs = dict(kwargs)
+                retry_kwargs.pop("stream_options", None)
+                retry_kwargs["stream"] = True
+                return self._inner.call(
+                    messages, tools=tools, output_model=output_model, **retry_kwargs
+                )
 
     def count_tokens(self, text: str) -> int:
         return self._inner.count_tokens(text)

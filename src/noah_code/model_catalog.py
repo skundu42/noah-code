@@ -8,8 +8,46 @@ entry.
 
 from __future__ import annotations
 
+import json
+import re
+import threading
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, distribution
+from typing import Any, Literal
+
+ClientType = Literal["chat", "responses"]
+ModelTier = Literal["frontier", "standard", "small", "local"]
+
+DEFAULT_LOCAL_CONTEXT_WINDOW = 32_768
+DEFAULT_MIN_REASONING_MAX_TOKENS = 16_384
+
+_LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio", "vllm", "llamacpp"})
+_NO_STREAM_OPTIONS_PROVIDERS = frozenset(
+    {"ollama", "lmstudio", "vllm", "llamacpp", "custom", "codex", "perplexity"}
+)
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Structured runtime capability descriptor for any cloud or local model."""
+
+    client_type: ClientType = "chat"
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    supports_reasoning: bool = False
+    supported_reasoning_efforts: tuple[str, ...] = ()
+    supports_function_calling: bool = True
+    supports_stream_options: bool = True
+    min_reasoning_max_tokens: int | None = None
+    media_inputs: tuple[str, ...] = ()
+    model_tier: ModelTier = "standard"
+    prompt_cache_strategy: str = "auto"
+
+    @property
+    def nooa_client_type(self) -> Literal["completion", "responses"]:
+        """Return NOOA's client_type name corresponding to this model's transport."""
+        return "responses" if self.client_type == "responses" else "completion"
 
 
 @dataclass(frozen=True)
@@ -22,6 +60,7 @@ class CuratedModelSpec:
     tag: str  # Short capability label shown in the picker description
     rank: int  # Lower sorts higher in the picker; < 100 = featured coding tier
     quick_pick: bool = False  # Included in cross-provider "Popular coding models" picker
+    mode: ClientType = "chat"  # "responses" for Responses-API-only routes
 
 
 def _entry(
@@ -29,10 +68,12 @@ def _entry(
     context_tokens: int,
     tag: str,
     rank: int,
+    *,
+    mode: ClientType = "chat",
 ) -> dict[str, Any]:
     return {
         "litellm_provider": litellm_provider,
-        "mode": "chat",
+        "mode": mode,
         "max_input_tokens": context_tokens,
         "supports_function_calling": True,
         "_curated_tag": tag,
@@ -54,7 +95,7 @@ _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
     ("openai/gpt-6.1-terra", 1_050_000, "★ Frontier coding · OpenAI GPT-6.1 Terra", 6, True),
     ("anthropic/claude-sonnet-5", 200_000, "★ Coding workhorse · Anthropic Claude Sonnet 5", 7, True),
     ("anthropic/claude-opus-5", 200_000, "★ Deep reasoning & code · Anthropic Claude Opus 5", 8, True),
-    ("anthropic/claude-sonnet-4.6", 200_000, "★ Coding workhorse · Anthropic Claude Sonnet 4.6", 9, True),
+    ("anthropic/claude-sonnet-4.6", 1_000_000, "★ Coding workhorse · Anthropic Claude Sonnet 4.6", 9, True),
     ("anthropic/claude-opus-4.8", 200_000, "★ Deep refactoring · Anthropic Claude Opus 4.8", 10, True),
     ("openai/gpt-5.5", 1_050_000, "★ Frontier coding · OpenAI GPT-5.5", 11, True),
     ("openai/gpt-5.4", 1_050_000, "★ Coding & tool use · OpenAI GPT-5.4", 12, True),
@@ -89,7 +130,7 @@ _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
     ("anthropic/claude-fable-5.1", 200_000, "Anthropic Claude Fable 5.1", 72, False),
     ("anthropic/claude-fable-5", 200_000, "Anthropic Claude Fable 5", 73, False),
     ("anthropic/claude-opus-4.7", 200_000, "Anthropic Claude Opus 4.7", 74, False),
-    ("anthropic/claude-opus-4.6", 200_000, "Anthropic Claude Opus 4.6", 75, False),
+    ("anthropic/claude-opus-4.6", 1_000_000, "Anthropic Claude Opus 4.6", 75, False),
     ("anthropic/claude-opus-4.5", 200_000, "Anthropic Claude Opus 4.5", 76, False),
     ("anthropic/claude-opus-4.1", 200_000, "Anthropic Claude Opus 4.1", 77, False),
     ("anthropic/claude-opus-4", 200_000, "Anthropic Claude Opus 4", 78, False),
@@ -232,10 +273,10 @@ _DIRECT_PROVIDER_SPECS: tuple[CuratedModelSpec, ...] = (
     CuratedModelSpec("anthropic", "claude-sonnet-5", 200_000, "★ Coding workhorse · Claude Sonnet 5", 3, True),
     CuratedModelSpec("anthropic", "claude-opus-5", 200_000, "★ Frontier reasoning · Claude Opus 5", 4, True),
     CuratedModelSpec("anthropic", "claude-haiku-5-5", 200_000, "★ Fast coding · Claude Haiku 5.5", 5, False),
-    CuratedModelSpec("anthropic", "claude-sonnet-4-6", 200_000, "★ Coding workhorse · Claude Sonnet 4.6", 6, True),
+    CuratedModelSpec("anthropic", "claude-sonnet-4-6", 1_000_000, "★ Coding workhorse · Claude Sonnet 4.6", 6, True),
     CuratedModelSpec("anthropic", "claude-opus-4-8", 200_000, "★ Deep refactoring · Claude Opus 4.8", 7, False),
     CuratedModelSpec("anthropic", "claude-opus-4-7", 200_000, "Claude Opus 4.7", 8, False),
-    CuratedModelSpec("anthropic", "claude-opus-4-6", 200_000, "Claude Opus 4.6", 9, False),
+    CuratedModelSpec("anthropic", "claude-opus-4-6", 1_000_000, "Claude Opus 4.6", 9, False),
     CuratedModelSpec("anthropic", "claude-sonnet-4-5", 200_000, "Claude Sonnet 4.5", 10, False),
     CuratedModelSpec("anthropic", "claude-opus-4-5", 200_000, "Claude Opus 4.5", 11, False),
     CuratedModelSpec("anthropic", "claude-haiku-4-5", 200_000, "Claude Haiku 4.5 · fast & compact", 12, False),
@@ -243,7 +284,7 @@ _DIRECT_PROVIDER_SPECS: tuple[CuratedModelSpec, ...] = (
     CuratedModelSpec("anthropic", "claude-fable-5-1", 200_000, "Claude Fable 5.1", 14, False),
     CuratedModelSpec("anthropic", "claude-fable-5", 200_000, "Claude Fable 5", 15, False),
     # OpenAI Direct
-    CuratedModelSpec("openai", "gpt-5.3-codex", 400_000, "★ Agentic coding · GPT-5.3 Codex", 1, True),
+    CuratedModelSpec("openai", "gpt-5.3-codex", 400_000, "★ Agentic coding · GPT-5.3 Codex", 1, True, mode="responses"),
     CuratedModelSpec("openai", "gpt-6.1-terra-pro", 1_050_000, "★ Frontier reasoning & code · GPT-6.1 Terra Pro", 2, True),
     CuratedModelSpec("openai", "gpt-6.1-terra", 1_050_000, "★ Frontier coding · GPT-6.1 Terra", 3, True),
     CuratedModelSpec("openai", "gpt-6.1-sol", 1_050_000, "★ Fast frontier coding · GPT-6.1 Sol", 4, False),
@@ -253,23 +294,23 @@ _DIRECT_PROVIDER_SPECS: tuple[CuratedModelSpec, ...] = (
     CuratedModelSpec("openai", "gpt-5.6-terra", 1_050_000, "GPT-5.6 Terra", 8, False),
     CuratedModelSpec("openai", "gpt-5.6-sol", 1_050_000, "GPT-5.6 Sol", 9, False),
     CuratedModelSpec("openai", "gpt-5.5", 1_050_000, "★ Frontier coding · GPT-5.5", 10, True),
-    CuratedModelSpec("openai", "gpt-5.5-pro", 1_050_000, "GPT-5.5 Pro", 11, False),
+    CuratedModelSpec("openai", "gpt-5.5-pro", 1_050_000, "GPT-5.5 Pro", 11, False, mode="responses"),
     CuratedModelSpec("openai", "gpt-5.4", 1_050_000, "★ Coding & tool use · GPT-5.4", 12, True),
-    CuratedModelSpec("openai", "gpt-5.4-pro", 1_050_000, "GPT-5.4 Pro", 13, False),
+    CuratedModelSpec("openai", "gpt-5.4-pro", 1_050_000, "GPT-5.4 Pro", 13, False, mode="responses"),
     CuratedModelSpec("openai", "gpt-5.4-mini", 400_000, "★ Fast coding · GPT-5.4 Mini", 14, False),
     CuratedModelSpec("openai", "gpt-5.4-nano", 400_000, "GPT-5.4 Nano", 15, False),
-    CuratedModelSpec("openai", "gpt-5.2-codex", 400_000, "★ Agentic coding · GPT-5.2 Codex", 16, True),
+    CuratedModelSpec("openai", "gpt-5.2-codex", 400_000, "★ Agentic coding · GPT-5.2 Codex", 16, True, mode="responses"),
     CuratedModelSpec("openai", "gpt-5.2", 400_000, "GPT-5.2", 17, False),
-    CuratedModelSpec("openai", "gpt-5.1-codex-max", 400_000, "★ Long-horizon coding · GPT-5.1 Codex Max", 18, False),
-    CuratedModelSpec("openai", "gpt-5.1-codex", 400_000, "GPT-5.1 Codex", 19, False),
-    CuratedModelSpec("openai", "gpt-5.1-codex-mini", 400_000, "GPT-5.1 Codex Mini", 20, False),
-    CuratedModelSpec("openai", "gpt-5-codex", 400_000, "GPT-5 Codex", 21, False),
+    CuratedModelSpec("openai", "gpt-5.1-codex-max", 400_000, "★ Long-horizon coding · GPT-5.1 Codex Max", 18, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.1-codex", 400_000, "GPT-5.1 Codex", 19, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.1-codex-mini", 400_000, "GPT-5.1 Codex Mini", 20, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5-codex", 400_000, "GPT-5 Codex", 21, False, mode="responses"),
     CuratedModelSpec("openai", "gpt-5", 400_000, "GPT-5", 22, False),
     CuratedModelSpec("openai", "gpt-5-mini", 400_000, "GPT-5 Mini", 23, False),
-    CuratedModelSpec("openai", "codex-mini-latest", 200_000, "Codex Mini (latest)", 24, False),
+    CuratedModelSpec("openai", "codex-mini-latest", 200_000, "Codex Mini (latest)", 24, False, mode="responses"),
     CuratedModelSpec("openai", "o4-mini", 200_000, "o4-mini reasoning", 25, False),
     CuratedModelSpec("openai", "o3", 200_000, "o3 reasoning", 26, False),
-    CuratedModelSpec("openai", "o3-pro", 200_000, "o3-pro reasoning", 27, False),
+    CuratedModelSpec("openai", "o3-pro", 200_000, "o3-pro reasoning", 27, False, mode="responses"),
     CuratedModelSpec("openai", "gpt-4.1", 1_047_576, "GPT-4.1 · 1M context", 28, False),
     CuratedModelSpec("openai", "gpt-4.1-mini", 1_047_576, "GPT-4.1 Mini · 1M context", 29, False),
     CuratedModelSpec("openai", "gpt-4o", 128_000, "GPT-4o", 30, False),
@@ -365,7 +406,13 @@ def curated_catalog_overlay() -> dict[str, dict[str, Any]]:
     for spec in ALL_CURATED_SPECS:
         prefix = _PROVIDER_PREFIX[spec.provider]
         route = f"{prefix}/{spec.model_id}"
-        overlay[route] = _entry(prefix, spec.context_tokens, spec.tag, spec.rank)
+        overlay[route] = _entry(
+            prefix,
+            spec.context_tokens,
+            spec.tag,
+            spec.rank,
+            mode=spec.mode,
+        )
     return overlay
 
 
@@ -376,11 +423,15 @@ def quick_pick_coding_models() -> tuple[CuratedModelSpec, ...]:
 
 
 _CONTEXT_BY_ROUTE: dict[str, int] = {}
+_CURATED_BY_ROUTE: dict[str, CuratedModelSpec] = {}
 for _spec in ALL_CURATED_SPECS:
     _prefix = _PROVIDER_PREFIX[_spec.provider]
-    _CONTEXT_BY_ROUTE[f"{_prefix}/{_spec.model_id}"] = _spec.context_tokens
+    _route = f"{_prefix}/{_spec.model_id}"
+    _CONTEXT_BY_ROUTE[_route] = _spec.context_tokens
+    _CURATED_BY_ROUTE[_route] = _spec
     if _spec.provider in {"openai", "anthropic"} or _spec.model_id in OPENROUTER_NATIVE_ROUTERS:
         _CONTEXT_BY_ROUTE.setdefault(_spec.model_id, _spec.context_tokens)
+        _CURATED_BY_ROUTE.setdefault(_spec.model_id, _spec)
 
 
 def known_context_window(model_name: str) -> int | None:
@@ -390,3 +441,579 @@ def known_context_window(model_name: str) -> int | None:
     if cleaned in _CONTEXT_BY_ROUTE:
         return _CONTEXT_BY_ROUTE[cleaned]
     return None
+
+
+@dataclass(frozen=True)
+class _RuntimeModelMetadata:
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    supports_function_calling: bool | None = None
+    supports_reasoning: bool | None = None
+    media_inputs: tuple[str, ...] | None = None
+    supports_stream_options: bool | None = None
+
+
+_RUNTIME_CAPABILITIES_LOCK = threading.Lock()
+_RUNTIME_CAPABILITIES: dict[str, _RuntimeModelMetadata] = {}
+
+
+def register_runtime_model_capabilities(
+    model_id: str,
+    *,
+    context_window: int | None = None,
+    max_output_tokens: int | None = None,
+    supports_function_calling: bool | None = None,
+    supports_reasoning: bool | None = None,
+    media_inputs: tuple[str, ...] | None = None,
+    supports_stream_options: bool | None = None,
+) -> None:
+    """Record live-discovered metadata (e.g. from Ollama /api/show or vLLM /models)."""
+
+    key = model_id.strip().lower()
+    if not key:
+        return
+    with _RUNTIME_CAPABILITIES_LOCK:
+        existing = _RUNTIME_CAPABILITIES.get(key)
+        _RUNTIME_CAPABILITIES[key] = _RuntimeModelMetadata(
+            context_window=(
+                context_window
+                if isinstance(context_window, int) and context_window > 0
+                else (existing.context_window if existing else None)
+            ),
+            max_output_tokens=(
+                max_output_tokens
+                if isinstance(max_output_tokens, int) and max_output_tokens > 0
+                else (existing.max_output_tokens if existing else None)
+            ),
+            supports_function_calling=(
+                supports_function_calling
+                if supports_function_calling is not None
+                else (existing.supports_function_calling if existing else None)
+            ),
+            supports_reasoning=(
+                supports_reasoning
+                if supports_reasoning is not None
+                else (existing.supports_reasoning if existing else None)
+            ),
+            media_inputs=(
+                tuple(media_inputs)
+                if media_inputs is not None
+                else (existing.media_inputs if existing else None)
+            ),
+            supports_stream_options=(
+                supports_stream_options
+                if supports_stream_options is not None
+                else (existing.supports_stream_options if existing else None)
+            ),
+        )
+
+
+def clear_runtime_model_capabilities() -> None:
+    """Clear live-discovered runtime capability cache (primarily for tests)."""
+
+    with _RUNTIME_CAPABILITIES_LOCK:
+        _RUNTIME_CAPABILITIES.clear()
+
+
+def _lookup_runtime_metadata(
+    cleaned_model: str, provider: str, base_model: str
+) -> _RuntimeModelMetadata | None:
+    candidates = [cleaned_model.lower()]
+    if provider and base_model:
+        candidates.append(f"{provider}/{base_model}".lower())
+        if provider == "ollama":
+            candidates.append(f"ollama_chat/{base_model}".lower())
+    with _RUNTIME_CAPABILITIES_LOCK:
+        for candidate in candidates:
+            if candidate in _RUNTIME_CAPABILITIES:
+                return _RUNTIME_CAPABILITIES[candidate]
+    return None
+
+
+@lru_cache(maxsize=1)
+def _litellm_backup_catalog() -> dict[str, dict[str, Any]]:
+    """Load LiteLLM's static backup metadata table once without network calls."""
+
+    try:
+        path = distribution("litellm").locate_file(
+            "litellm/model_prices_and_context_window_backup.json"
+        )
+        loaded = json.loads(path.read_text())
+    except (PackageNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {k: v for k, v in loaded.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "openrouter": "openrouter",
+    "gemini": "gemini",
+    "google": "gemini",
+    "deepseek": "deepseek",
+    "xai": "xai",
+    "x-ai": "xai",
+    "mistral": "mistral",
+    "mistralai": "mistral",
+    "groq": "groq",
+    "together": "together",
+    "together_ai": "together",
+    "ollama": "ollama",
+    "ollama_chat": "ollama",
+    "codex": "codex",
+    "azure": "azure",
+    "azure_ai": "azure",
+    "bedrock": "bedrock",
+    "bedrock_converse": "bedrock",
+    "perplexity": "perplexity",
+    "lmstudio": "lmstudio",
+    "lm_studio": "lmstudio",
+    "vllm": "vllm",
+    "hosted_vllm": "vllm",
+    "llamacpp": "llamacpp",
+    "llama.cpp": "llamacpp",
+    "custom": "custom",
+}
+
+
+def _normalize_provider(provider_id: str | None) -> str | None:
+    if not provider_id:
+        return None
+    cleaned = provider_id.strip().lower()
+    return _PROVIDER_ALIASES.get(cleaned, cleaned or None)
+
+
+def _infer_vendor_from_name(base_lower: str) -> str | None:
+    if base_lower.startswith(("gpt-", "chatgpt-", "codex-", "o1", "o3", "o4")):
+        return "openai"
+    if base_lower.startswith("claude-"):
+        return "anthropic"
+    if base_lower.startswith(("gemini-", "gemma-")):
+        return "gemini"
+    if base_lower.startswith("deepseek-"):
+        return "deepseek"
+    if base_lower.startswith("grok-"):
+        return "xai"
+    if base_lower.startswith(("devstral", "codestral", "mistral-", "ministral")):
+        return "mistral"
+    return None
+
+
+def _parse_model_identity(
+    model_id: str, provider_id: str | None
+) -> tuple[str, str, str, str]:
+    """Return ``(provider, base_model, family_vendor, family_model)``."""
+
+    cleaned = model_id.strip()
+    explicit_provider = _normalize_provider(provider_id)
+    provider: str | None = explicit_provider
+    base_model = cleaned
+
+    if "/" in cleaned:
+        first, _, rest = cleaned.partition("/")
+        normalized_prefix = _PROVIDER_ALIASES.get(first.lower())
+        if normalized_prefix is not None:
+            if provider is None:
+                provider = normalized_prefix
+            base_model = rest
+
+    if provider is None:
+        inferred = _infer_vendor_from_name(base_model.lower())
+        provider = inferred or "custom"
+
+    family_vendor = provider
+    family_model = base_model
+    if provider == "openrouter" and "/" in base_model:
+        inner_vendor, _, inner_rest = base_model.partition("/")
+        family_vendor = _normalize_provider(inner_vendor) or inner_vendor.lower()
+        family_model = inner_rest
+    elif provider == "codex":
+        family_vendor = "openai"
+        family_model = base_model
+    elif provider == "bedrock" and "claude-" in base_model.lower():
+        family_vendor = "anthropic"
+        idx = base_model.lower().find("claude-")
+        family_model = base_model[idx:]
+    elif provider in {"together", "groq"} and "/" in base_model:
+        _, _, inner_rest = base_model.partition("/")
+        inferred_inner = _infer_vendor_from_name(inner_rest.lower())
+        if inferred_inner is not None:
+            family_vendor = inferred_inner
+        family_model = inner_rest
+    elif provider in _LOCAL_PROVIDERS or provider == "custom":
+        inferred_inner = _infer_vendor_from_name(base_model.lower())
+        if inferred_inner is not None:
+            family_vendor = inferred_inner
+
+    return provider, base_model, family_vendor, family_model
+
+
+def _lookup_litellm_metadata(
+    cleaned: str,
+    provider: str,
+    base_model: str,
+    family_vendor: str,
+    family_model: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return ``(metadata, is_exact_route_match)`` from LiteLLM's backup table."""
+
+    table = _litellm_backup_catalog()
+    if not table:
+        return None, False
+
+    exact_candidates: list[str] = [cleaned]
+    if provider == "openai":
+        exact_candidates.extend([base_model, f"openai/{base_model}"])
+    elif provider == "anthropic":
+        exact_candidates.extend([base_model, f"anthropic/{base_model}"])
+    elif provider == "together":
+        exact_candidates.extend([f"together_ai/{base_model}", base_model])
+    elif provider == "openrouter":
+        exact_candidates.append(f"openrouter/{base_model}")
+    elif provider in _PROVIDER_PREFIX:
+        prefix = _PROVIDER_PREFIX[provider]
+        exact_candidates.extend([f"{prefix}/{base_model}", base_model])
+    elif provider in {"azure", "bedrock", "perplexity"}:
+        exact_candidates.extend([f"{provider}/{base_model}", base_model])
+
+    for candidate in exact_candidates:
+        if candidate in table:
+            return table[candidate], True
+
+    # Never borrow cloud model limits/capabilities for local or custom endpoints.
+    if provider in _LOCAL_PROVIDERS or provider == "custom":
+        return None, False
+
+    # Family fallback (for OpenRouter, Codex, or dotted Anthropic IDs like claude-sonnet-4.6)
+    family_candidates: list[str] = [family_model]
+    if family_vendor == "anthropic" and "." in family_model:
+        dashed = re.sub(r"(\d)\.(\d)", r"\1-\2", family_model)
+        family_candidates.extend([dashed, f"anthropic/{dashed}"])
+    if family_vendor in _PROVIDER_PREFIX:
+        family_candidates.append(f"{_PROVIDER_PREFIX[family_vendor]}/{family_model}")
+    for candidate in family_candidates:
+        if candidate in table:
+            return table[candidate], False
+
+    return None, False
+
+
+def _lookup_curated_spec(
+    cleaned: str, provider: str, base_model: str, family_model: str
+) -> CuratedModelSpec | None:
+    if provider in _LOCAL_PROVIDERS or provider == "custom":
+        return None
+    if cleaned in _CURATED_BY_ROUTE:
+        return _CURATED_BY_ROUTE[cleaned]
+    if provider in _PROVIDER_PREFIX:
+        route = f"{_PROVIDER_PREFIX[provider]}/{base_model}"
+        if route in _CURATED_BY_ROUTE:
+            return _CURATED_BY_ROUTE[route]
+    if provider == "codex":
+        for key in (f"openai/{family_model}", family_model):
+            if key in _CURATED_BY_ROUTE:
+                return _CURATED_BY_ROUTE[key]
+    if base_model in _CURATED_BY_ROUTE:
+        return _CURATED_BY_ROUTE[base_model]
+    return None
+
+
+_RESPONSES_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^gpt-\d+(?:\.\d+)?-codex(?:$|-)", re.IGNORECASE),
+    re.compile(r"^codex-mini(?:$|-)", re.IGNORECASE),
+    re.compile(r"^o[13]-pro(?:$|-)", re.IGNORECASE),
+    re.compile(r"^o[34](?:-mini)?-deep-research(?:$|-)", re.IGNORECASE),
+    re.compile(r"^gpt-5(?:\.\d+)?-pro(?:$|-)", re.IGNORECASE),
+)
+
+
+def _resolve_client_type(
+    provider: str,
+    family_model: str,
+    curated_spec: CuratedModelSpec | None,
+    litellm_meta: dict[str, Any] | None,
+    litellm_exact: bool,
+) -> ClientType:
+    if provider not in {"openai", "azure"}:
+        return "chat"
+    if litellm_exact and litellm_meta and litellm_meta.get("mode") == "responses":
+        return "responses"
+    if curated_spec is not None and curated_spec.provider == provider and curated_spec.mode == "responses":
+        return "responses"
+    base_lower = family_model.lower()
+    if any(pattern.search(base_lower) for pattern in _RESPONSES_MODEL_PATTERNS):
+        return "responses"
+    return "chat"
+
+
+def _resolve_reasoning_profile(
+    provider: str,
+    family_vendor: str,
+    family_model: str,
+    litellm_meta: dict[str, Any] | None,
+    runtime_meta: _RuntimeModelMetadata | None,
+) -> tuple[bool, tuple[str, ...], int | None]:
+    """Return ``(supports_reasoning, supported_efforts, min_reasoning_max_tokens)``."""
+
+    lower = family_model.lower()
+
+    if provider in _LOCAL_PROVIDERS or provider == "custom":
+        if runtime_meta is not None and runtime_meta.supports_reasoning is not None:
+            supports = runtime_meta.supports_reasoning
+        else:
+            supports = any(
+                token in lower
+                for token in ("deepseek-r1", "qwq", "qwen3", "thinking", "reasoner", "gpt-oss")
+            )
+        # Local/custom OpenAI-compatible servers frequently reject reasoning_effort with HTTP 400.
+        return supports, (), (DEFAULT_MIN_REASONING_MAX_TOKENS if supports else None)
+
+    if provider == "codex":
+        return True, ("low", "medium", "high", "xhigh"), None
+
+    if family_vendor == "openai":
+        if lower.startswith(("gpt-4", "gpt-3.5", "chatgpt-")) or "-chat" in lower:
+            return False, (), None
+        if re.match(r"^o[134](?:$|-)", lower):
+            return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+        if lower.startswith("codex-mini"):
+            return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+        if re.match(r"^gpt-(?:5\.[2-9]|6(?:\.\d+)?)", lower):
+            if "-codex" in lower or "-pro" in lower:
+                efforts: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+            else:
+                efforts = ("none", "minimal", "low", "medium", "high", "xhigh")
+            return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+        if lower.startswith("gpt-5.1"):
+            efforts = (
+                ("low", "medium", "high")
+                if "-codex" in lower
+                else ("none", "minimal", "low", "medium", "high")
+            )
+            return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+        if lower.startswith("gpt-5"):
+            return True, ("minimal", "low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+        if "gpt-oss" in lower:
+            return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+
+    if family_vendor == "anthropic":
+        if re.match(r"^claude-(?:3(?:\.5)?-(?:opus|sonnet|haiku))", lower):
+            return False, (), None
+        if lower.startswith("claude-"):
+            return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+
+    if family_vendor == "gemini":
+        if re.match(r"^gemini-(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)", lower):
+            if "flash" in lower:
+                efforts = ("none", "low", "medium", "high")
+            else:
+                efforts = ("low", "medium", "high")
+            return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+        return False, (), None
+
+    if family_vendor == "deepseek":
+        is_reasoning = any(
+            token in lower for token in ("reasoner", "deepseek-r1", "v4-pro")
+        )
+        if not is_reasoning:
+            return False, (), None
+        # Direct DeepSeek API rejects reasoning_effort; OpenRouter accepts low/medium/high.
+        efforts = ("low", "medium", "high") if provider == "openrouter" else ()
+        return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+
+    if family_vendor == "xai":
+        if "grok-3-mini" in lower:
+            return True, ("low", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
+        if "reasoning" in lower or lower.startswith(("grok-4", "grok-build")):
+            efforts = ("low", "medium", "high") if provider == "openrouter" else ()
+            return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+        return False, (), None
+
+    if litellm_meta and litellm_meta.get("supports_reasoning") is True:
+        efforts = ("low", "medium", "high") if provider == "openrouter" else ()
+        return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+
+    if any(token in lower for token in (":thinking", "thinking", "reasoner", "-r1")):
+        efforts = ("low", "medium", "high") if provider == "openrouter" else ()
+        return True, efforts, DEFAULT_MIN_REASONING_MAX_TOKENS
+
+    return False, (), None
+
+
+def _resolve_media_inputs(
+    family_vendor: str,
+    family_model: str,
+    litellm_meta: dict[str, Any] | None,
+    runtime_meta: _RuntimeModelMetadata | None,
+) -> tuple[str, ...]:
+    if runtime_meta is not None and runtime_meta.media_inputs is not None:
+        return runtime_meta.media_inputs
+    if litellm_meta:
+        media: list[str] = []
+        if litellm_meta.get("supports_vision") is True:
+            media.append("image")
+        if litellm_meta.get("supports_pdf_input") is True:
+            media.append("pdf")
+        if litellm_meta.get("supports_audio_input") is True:
+            media.append("audio")
+        if litellm_meta.get("supports_video_input") is True:
+            media.append("video")
+        if media:
+            return tuple(media)
+    lower = family_model.lower()
+    if family_vendor == "anthropic" and lower.startswith("claude-"):
+        return ("image", "pdf")
+    if family_vendor == "openai" and lower.startswith(("gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o3", "o4")):
+        return ("image", "pdf")
+    if family_vendor == "gemini" and lower.startswith("gemini-"):
+        return ("image", "pdf", "audio", "video")
+    if "kimi-k2.5" in lower or "kimi-k3" in lower:
+        return ("image",)
+    return ()
+
+
+_SMALL_TIER_RE = re.compile(
+    r"(?:^|[-_/:.])(?:nano|mini|haiku|flash-lite|flash|small|ministral|scout|lite)(?:$|[-_/:.])"
+    r"|gpt-3\.5|:free|(?:^|[-_/:])(?:[1-9]|1[0-4]|20)b(?:$|[-_/:])",
+    re.IGNORECASE,
+)
+
+
+def _resolve_model_tier(provider: str, family_model: str) -> ModelTier:
+    if provider in _LOCAL_PROVIDERS:
+        return "local"
+    lower = family_model.lower()
+    if _SMALL_TIER_RE.search(lower):
+        return "small"
+    frontier_tokens = (
+        "opus",
+        "sonnet-4",
+        "sonnet-5",
+        "gpt-5",
+        "gpt-6",
+        "codex",
+        "o1",
+        "o3",
+        "gemini-2.5-pro",
+        "gemini-3.1-pro",
+        "gemini-3-pro",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "deepseek-v4-pro",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "grok-4",
+        "grok-build",
+        "qwen4-max",
+        "qwen3-coder",
+        "devstral",
+        "mistral-large",
+        "kimi-k3",
+        "glm-5",
+        "minimax-m3",
+        "auto-code",
+    )
+    if any(token in lower for token in frontier_tokens):
+        return "frontier"
+    return "standard"
+
+
+def _resolve_prompt_cache_strategy(provider: str, family_vendor: str) -> str:
+    if provider in _LOCAL_PROVIDERS or provider == "custom":
+        return "none"
+    if provider == "anthropic" or family_vendor == "anthropic":
+        return "anthropic"
+    if provider in {"openai", "azure", "codex"} or family_vendor == "openai":
+        return "openai"
+    if provider == "gemini" or family_vendor == "gemini":
+        return "gemini"
+    if provider == "deepseek":
+        return "deepseek"
+    return "auto"
+
+
+def resolve_model_capabilities(
+    model_id: str,
+    provider_id: str | None = None,
+    runtime_context_window: int | None = None,
+) -> ModelCapabilities:
+    """Resolve structured capabilities for any provider/model identifier.
+
+    Combines explicit runtime context overrides, live-discovered runtime metadata
+    (e.g. Ollama ``/api/show`` or vLLM ``/models``), LiteLLM's static catalog,
+    Noah's curated coding catalog, and provider/family rules.
+    """
+
+    cleaned = model_id.strip()
+    provider, base_model, family_vendor, family_model = _parse_model_identity(cleaned, provider_id)
+    runtime_meta = _lookup_runtime_metadata(cleaned, provider, base_model)
+    curated_spec = _lookup_curated_spec(cleaned, provider, base_model, family_model)
+    litellm_meta, litellm_exact = _lookup_litellm_metadata(
+        cleaned, provider, base_model, family_vendor, family_model
+    )
+
+    client_type = _resolve_client_type(
+        provider, family_model, curated_spec, litellm_meta, litellm_exact
+    )
+
+    # Context window precedence: explicit runtime override > discovered runtime metadata
+    # > LiteLLM max_input_tokens > curated catalog > conservative local fallback.
+    context_window: int | None = None
+    if isinstance(runtime_context_window, int) and runtime_context_window > 0:
+        context_window = runtime_context_window
+    elif runtime_meta is not None and runtime_meta.context_window is not None:
+        context_window = runtime_meta.context_window
+    else:
+        litellm_cw = litellm_meta.get("max_input_tokens") if litellm_meta else None
+        if isinstance(litellm_cw, int) and litellm_cw > 0:
+            context_window = litellm_cw
+        elif curated_spec is not None and curated_spec.context_tokens > 0:
+            context_window = curated_spec.context_tokens
+        elif provider in _LOCAL_PROVIDERS:
+            context_window = DEFAULT_LOCAL_CONTEXT_WINDOW
+
+    max_output_tokens: int | None = None
+    if runtime_meta is not None and runtime_meta.max_output_tokens is not None:
+        max_output_tokens = runtime_meta.max_output_tokens
+    elif litellm_meta:
+        raw_max_out = litellm_meta.get("max_output_tokens") or litellm_meta.get("max_tokens")
+        if isinstance(raw_max_out, int) and raw_max_out > 0:
+            max_output_tokens = raw_max_out
+
+    supports_reasoning, supported_efforts, min_reasoning_max_tokens = _resolve_reasoning_profile(
+        provider, family_vendor, family_model, litellm_meta, runtime_meta
+    )
+
+    if runtime_meta is not None and runtime_meta.supports_function_calling is not None:
+        supports_function_calling = runtime_meta.supports_function_calling
+    elif litellm_meta and isinstance(litellm_meta.get("supports_function_calling"), bool):
+        supports_function_calling = bool(litellm_meta["supports_function_calling"])
+    else:
+        supports_function_calling = True
+
+    if runtime_meta is not None and runtime_meta.supports_stream_options is not None:
+        supports_stream_options = runtime_meta.supports_stream_options
+    elif client_type == "responses" or provider in _NO_STREAM_OPTIONS_PROVIDERS:
+        supports_stream_options = False
+    else:
+        supports_stream_options = True
+
+    media_inputs = _resolve_media_inputs(family_vendor, family_model, litellm_meta, runtime_meta)
+    model_tier = _resolve_model_tier(provider, family_model)
+    prompt_cache_strategy = _resolve_prompt_cache_strategy(provider, family_vendor)
+
+    return ModelCapabilities(
+        client_type=client_type,
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
+        supports_reasoning=supports_reasoning,
+        supported_reasoning_efforts=supported_efforts,
+        supports_function_calling=supports_function_calling,
+        supports_stream_options=supports_stream_options,
+        min_reasoning_max_tokens=min_reasoning_max_tokens,
+        media_inputs=media_inputs,
+        model_tier=model_tier,
+        prompt_cache_strategy=prompt_cache_strategy,
+    )

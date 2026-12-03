@@ -18,17 +18,81 @@ from nooa.unifiedllm.unifiedllm import UnifiedLLM
 
 from noah_code import nooa_compat
 from noah_code.config import REASONING_EFFORTS, RetryConfig
+from noah_code.model_catalog import ModelCapabilities, resolve_model_capabilities
+
+_REASONING_LADDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
+_REPLY_CAP_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 
 
-def reasoning_overrides(effort: str | None) -> dict[str, str]:
-    """Translate Noah's provider-default sentinel into NOOA/LiteLLM kwargs."""
+def _adapt_reasoning_effort(normalized: str, supported: tuple[str, ...]) -> str | None:
+    if not supported:
+        return None
+    if normalized in supported:
+        return normalized
+    if normalized == "none":
+        # When a model cannot explicitly disable reasoning, omit reasoning_effort
+        # rather than forcing an elevated reasoning budget.
+        return None
+    target_idx = _REASONING_LADDER.index(normalized)
+    indexed = [
+        (_REASONING_LADDER.index(level), level)
+        for level in supported
+        if level in _REASONING_LADDER and level != "none"
+    ]
+    if not indexed:
+        return None
+    if normalized == "xhigh":
+        below = [pair for pair in indexed if pair[0] <= target_idx]
+        return max(below)[1] if below else min(indexed)[1]
+    if normalized == "minimal":
+        above = [pair for pair in indexed if pair[0] >= target_idx]
+        return min(above)[1] if above else max(indexed)[1]
+    return min(indexed, key=lambda pair: (abs(pair[0] - target_idx), -pair[0]))[1]
+
+
+def reasoning_overrides(
+    effort: str | None,
+    *,
+    model: str | None = None,
+    provider_id: str | None = None,
+    capabilities: ModelCapabilities | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Translate Noah's reasoning effort into provider-safe NOOA/LiteLLM kwargs.
+
+    When ``model``, ``provider_id``, or ``capabilities`` is supplied, unsupported
+    efforts are safely clamped or omitted and ``min_reasoning_max_tokens`` is
+    enforced when needed.
+    """
 
     normalized = (effort or "default").strip().lower()
     if normalized not in REASONING_EFFORTS:
         raise ValueError(
             "reasoning effort must be default, none, minimal, low, medium, high, or xhigh"
         )
-    return {} if normalized == "default" else {"reasoning_effort": normalized}
+    if normalized == "default":
+        return {}
+    if model is None and provider_id is None and capabilities is None:
+        return {"reasoning_effort": normalized}
+
+    caps = capabilities or resolve_model_capabilities(model or "", provider_id=provider_id)
+    if not caps.supports_reasoning:
+        return {}
+    adapted = _adapt_reasoning_effort(normalized, caps.supported_reasoning_efforts)
+    if adapted is None:
+        return {}
+
+    result: dict[str, Any] = {"reasoning_effort": adapted}
+    if adapted != "none" and caps.min_reasoning_max_tokens is not None:
+        floor = caps.min_reasoning_max_tokens
+        if caps.max_output_tokens is not None:
+            floor = min(floor, caps.max_output_tokens)
+        if caps.context_window is not None and caps.context_window > 0:
+            floor = min(floor, max(1, caps.context_window // 2))
+        if floor > 0 and (max_tokens is None or max_tokens < floor):
+            cap_key = "max_output_tokens" if caps.client_type == "responses" else "max_tokens"
+            result[cap_key] = floor
+    return result
 
 
 def get_llm_client(name: str, **overrides: Any) -> Any:
@@ -75,28 +139,68 @@ def get_llm_client(name: str, **overrides: Any) -> Any:
             f"custom model alias {name!r} must declare api_key_env or noah_no_auth; "
             "Noah will not guess which credential is safe for that endpoint"
         )
+
+    effective_model = str(config.get("model_name") or name)
+    has_custom_base = bool(
+        config.get("api_base") or overrides.get("api_base") or overrides.get("base_url")
+    )
+    provider_hint = (
+        "custom"
+        if has_custom_base and not effective_model.lower().startswith(("ollama/", "ollama_chat/"))
+        else None
+    )
+    capabilities = resolve_model_capabilities(effective_model, provider_id=provider_hint)
+
+    if (
+        "client_type" not in overrides
+        and not config.get("client_type")
+        and capabilities.client_type == "responses"
+    ):
+        overrides["client_type"] = "responses"
+
+    if "reasoning_effort" in overrides:
+        raw_effort = overrides.pop("reasoning_effort")
+        if isinstance(raw_effort, str):
+            existing_cap: int | None = None
+            for cap_key in _REPLY_CAP_KEYS:
+                candidate = overrides.get(cap_key)
+                if candidate is None:
+                    candidate = config.get(cap_key)
+                if isinstance(candidate, int) and candidate > 0:
+                    existing_cap = candidate
+                    break
+            adapted = reasoning_overrides(
+                raw_effort,
+                model=effective_model,
+                provider_id=provider_hint,
+                capabilities=capabilities,
+                max_tokens=existing_cap,
+            )
+            if any(k in adapted for k in _REPLY_CAP_KEYS):
+                for cap_key in _REPLY_CAP_KEYS:
+                    overrides.pop(cap_key, None)
+            overrides.update(adapted)
+
     from noah_code.model_streaming import with_model_streaming
 
     raw_client = nooa_get_llm_client(name, **overrides)
-    if getattr(raw_client, "context_window", None) is None:
-        from noah_code.model_catalog import known_context_window
-
-        cw = known_context_window(name)
-        if cw is not None:
-            with contextlib.suppress(AttributeError, TypeError):
-                object.__setattr__(raw_client, "_context_window", cw)
+    resolved_cw = capabilities.context_window
+    if getattr(raw_client, "context_window", None) is None and resolved_cw is not None:
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(raw_client, "_context_window", resolved_cw)
+    with contextlib.suppress(AttributeError, TypeError):
+        object.__setattr__(raw_client, "_model_capabilities", capabilities)
     client = with_model_streaming(raw_client)
-    if getattr(client, "context_window", None) is None:
-        from noah_code.model_catalog import known_context_window
-
-        cw = known_context_window(name)
-        if cw is not None:
-            with contextlib.suppress(AttributeError, TypeError):
-                object.__setattr__(client, "_context_window", cw)
+    if getattr(client, "context_window", None) is None and resolved_cw is not None:
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(client, "_context_window", resolved_cw)
+    with contextlib.suppress(AttributeError, TypeError):
+        object.__setattr__(client, "_model_capabilities", capabilities)
     return client
 
 
 _TRANSIENT_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+_FAILOVER_STATUS_CODES = frozenset({402, 404, 410, 422})
 _TRANSIENT_MARKERS = (
     "rate limit",
     "too many requests",
@@ -114,6 +218,29 @@ _TRANSIENT_MARKERS = (
     "timeout",
     "timed out",
 )
+_FAILOVER_MARKERS = (
+    "model not found",
+    "model_not_found",
+    "does not exist",
+    "model is not available",
+    "model unavailable",
+    "not a valid model id",
+    "no endpoints found",
+    "deprecated",
+    "decommissioned",
+    "insufficient credits",
+    "insufficient quota",
+    "exceeded your current quota",
+    "payment required",
+    "billing hard limit",
+    "unsupported parameter",
+    "unsupported param",
+    "unrecognized request argument",
+    "unknown parameter",
+    "extra inputs are not permitted",
+    "not supported for this model",
+    "does not support",
+)
 _NON_RETRYABLE_MARKERS = (
     "context length",
     "context window",
@@ -125,7 +252,30 @@ _NON_RETRYABLE_MARKERS = (
     "content policy",
     "invalid request",
 )
+_HARD_NON_FAILOVER_MARKERS = (
+    "context length",
+    "context window",
+    "maximum context",
+    "invalid api key",
+    "authentication",
+    "unauthorized",
+    "permission denied",
+    "content policy",
+)
 _LOCAL_PROGRAMMING_ERRORS = (TypeError, ValueError, KeyError, AttributeError)
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    if status is None:
+        return None
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def is_transient_llm_error(exc: BaseException) -> bool:
@@ -133,21 +283,35 @@ def is_transient_llm_error(exc: BaseException) -> bool:
 
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
         return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        response = getattr(exc, "response", None)
-        status = getattr(response, "status_code", None)
+    status = _extract_status_code(exc)
     if status is not None:
-        try:
-            return int(status) in _TRANSIENT_STATUS_CODES
-        except (TypeError, ValueError):
-            pass
+        return status in _TRANSIENT_STATUS_CODES
     if isinstance(exc, _LOCAL_PROGRAMMING_ERRORS):
         return False
     text = str(exc).lower()
     if any(marker in text for marker in _NON_RETRYABLE_MARKERS):
         return False
     return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def is_failover_llm_error(exc: BaseException) -> bool:
+    """Classify non-transient model/provider failures that should immediately fail over."""
+
+    status = _extract_status_code(exc)
+    text = str(exc).lower()
+    if status is not None:
+        if status in _FAILOVER_STATUS_CODES:
+            return True
+        if status == 400:
+            if any(marker in text for marker in _HARD_NON_FAILOVER_MARKERS):
+                return False
+            return any(marker in text for marker in _FAILOVER_MARKERS)
+        return False
+    if isinstance(exc, _LOCAL_PROGRAMMING_ERRORS):
+        return False
+    if any(marker in text for marker in _HARD_NON_FAILOVER_MARKERS):
+        return False
+    return any(marker in text for marker in _FAILOVER_MARKERS)
 
 
 def _disable_inner_retries(client: Any) -> None:
@@ -206,7 +370,7 @@ def _close_client_tree(client: Any, seen: set[int]) -> None:
 
 
 class ResilientLLM(UnifiedLLM):
-    """Provider-aware retries and ordered model failover.
+    """Provider-aware retries, sticky circuit-breaker cooldown, and ordered failover.
 
     Model calls are side-effect free from Noah's perspective, so a failure
     before a valid response may be retried. Tool calls emitted by a successful
@@ -220,29 +384,68 @@ class ResilientLLM(UnifiedLLM):
         *,
         fallbacks: Sequence[Any] = (),
         on_retry: Callable[[dict[str, Any]], None] | None = None,
+        cooldown_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clients = (primary, *fallbacks)
         for wrapped in self._clients:
             _disable_inner_retries(wrapped)
         self._config = config
         self._on_retry = on_retry
+        self._cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._clock = clock
+        self._active_index = 0
+        self._cooldown_until: list[float] = [0.0] * len(self._clients)
+        self._consecutive_failures: list[int] = [0] * len(self._clients)
         nooa_compat.init_llm_wrapper(self, primary)
 
     @property
+    def active_client(self) -> Any:
+        return self._clients[self._active_index]
+
+    @property
     def model(self) -> Any:
-        return getattr(self._clients[0], "model", None)
+        return getattr(self.active_client, "model", None)
 
     @property
     def context_window(self) -> Any:
-        return getattr(self._clients[0], "context_window", None)
+        return getattr(self.active_client, "context_window", None)
 
     def get_context_limits(
         self, overrides: dict[str, Any] | None = None, *, fallback_reserve: int = 0
     ) -> Any:
-        get_limits = getattr(self._clients[0], "get_context_limits", None)
+        get_limits = getattr(self.active_client, "get_context_limits", None)
         if callable(get_limits):
             return get_limits(overrides, fallback_reserve=fallback_reserve)
         return super().get_context_limits(overrides, fallback_reserve=fallback_reserve)
+
+    def _candidate_order(self) -> list[tuple[int, bool]]:
+        """Return ``(client_index, is_half_open_probe)`` ordered by priority and health."""
+
+        now = self._clock()
+        healthy = [
+            idx for idx in range(len(self._clients)) if self._cooldown_until[idx] <= now
+        ]
+        if healthy:
+            return [(idx, self._consecutive_failures[idx] > 0) for idx in healthy]
+        ordered = sorted(
+            range(len(self._clients)),
+            key=lambda idx: (self._cooldown_until[idx], idx),
+        )
+        return [(idx, True) for idx in ordered]
+
+    def _mark_success(self, client_index: int) -> None:
+        self._active_index = client_index
+        self._cooldown_until[client_index] = 0.0
+        self._consecutive_failures[client_index] = 0
+
+    def _trip_cooldown(self, client_index: int) -> None:
+        self._consecutive_failures[client_index] += 1
+        if self._cooldown_seconds <= 0.0 or len(self._clients) <= 1:
+            return
+        factor = 2 ** min(self._consecutive_failures[client_index] - 1, 3)
+        duration = min(self._cooldown_seconds * factor, max(self._cooldown_seconds, 600.0))
+        self._cooldown_until[client_index] = self._clock() + duration
 
     async def acall(
         self,
@@ -254,8 +457,12 @@ class ResilientLLM(UnifiedLLM):
         last_error: BaseException | None = None
         call_kwargs = dict(kwargs)
         call_kwargs.setdefault("timeout", self._config.request_timeout_seconds)
-        for fallback_index, client in enumerate(self._clients):
-            for attempt in range(1, self._config.max_attempts + 1):
+        candidates = self._candidate_order()
+        for position, (client_index, is_probe) in enumerate(candidates):
+            client = self._clients[client_index]
+            has_more_clients = position < len(candidates) - 1
+            attempts = 1 if (is_probe and has_more_clients) else self._config.max_attempts
+            for attempt in range(1, attempts + 1):
                 try:
                     call = client.acall(
                         messages,
@@ -263,25 +470,35 @@ class ResilientLLM(UnifiedLLM):
                         output_model=output_model,
                         **call_kwargs,
                     )
-                    return await asyncio.wait_for(
+                    response = await asyncio.wait_for(
                         call,
                         timeout=self._config.request_timeout_seconds,
                     )
+                    self._mark_success(client_index)
+                    return response
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - provider exceptions vary
                     last_error = exc
-                    if not is_transient_llm_error(exc):
+                    transient = is_transient_llm_error(exc)
+                    failover_only = (not transient) and is_failover_llm_error(exc)
+                    if failover_only:
+                        if not has_more_clients:
+                            raise
+                        self._trip_cooldown(client_index)
+                        self._report_retry(client, attempt, client_index, 0.0, exc)
+                        break
+                    if not transient:
                         raise
-                    final_attempt = attempt >= self._config.max_attempts
-                    final_client = fallback_index >= len(self._clients) - 1
-                    if final_attempt and final_client:
+                    final_attempt = attempt >= attempts
+                    if final_attempt and not has_more_clients:
                         raise
                     delay = 0.0 if final_attempt else self._delay(attempt, exc)
-                    self._report_retry(client, attempt, fallback_index, delay, exc)
+                    self._report_retry(client, attempt, client_index, delay, exc)
                     if delay:
                         await asyncio.sleep(delay)
                     if final_attempt:
+                        self._trip_cooldown(client_index)
                         break
         assert last_error is not None
         raise last_error
@@ -296,28 +513,42 @@ class ResilientLLM(UnifiedLLM):
         last_error: BaseException | None = None
         call_kwargs = dict(kwargs)
         call_kwargs.setdefault("timeout", self._config.request_timeout_seconds)
-        for fallback_index, client in enumerate(self._clients):
-            for attempt in range(1, self._config.max_attempts + 1):
+        candidates = self._candidate_order()
+        for position, (client_index, is_probe) in enumerate(candidates):
+            client = self._clients[client_index]
+            has_more_clients = position < len(candidates) - 1
+            attempts = 1 if (is_probe and has_more_clients) else self._config.max_attempts
+            for attempt in range(1, attempts + 1):
                 try:
-                    return client.call(
+                    response = client.call(
                         messages,
                         tools=tools,
                         output_model=output_model,
                         **call_kwargs,
                     )
+                    self._mark_success(client_index)
+                    return response
                 except Exception as exc:  # noqa: BLE001 - provider exceptions vary
                     last_error = exc
-                    if not is_transient_llm_error(exc):
+                    transient = is_transient_llm_error(exc)
+                    failover_only = (not transient) and is_failover_llm_error(exc)
+                    if failover_only:
+                        if not has_more_clients:
+                            raise
+                        self._trip_cooldown(client_index)
+                        self._report_retry(client, attempt, client_index, 0.0, exc)
+                        break
+                    if not transient:
                         raise
-                    final_attempt = attempt >= self._config.max_attempts
-                    final_client = fallback_index >= len(self._clients) - 1
-                    if final_attempt and final_client:
+                    final_attempt = attempt >= attempts
+                    if final_attempt and not has_more_clients:
                         raise
                     delay = 0.0 if final_attempt else self._delay(attempt, exc)
-                    self._report_retry(client, attempt, fallback_index, delay, exc)
+                    self._report_retry(client, attempt, client_index, delay, exc)
                     if delay:
                         time.sleep(delay)
                     if final_attempt:
+                        self._trip_cooldown(client_index)
                         break
         assert last_error is not None
         raise last_error
@@ -354,10 +585,10 @@ class ResilientLLM(UnifiedLLM):
         )
 
     def count_tokens(self, text: str) -> int:
-        return self._clients[0].count_tokens(text)
+        return self.active_client.count_tokens(text)
 
     def get_model_info(self) -> Any:
-        return self._clients[0].get_model_info()
+        return self.active_client.get_model_info()
 
     async def aclose(self) -> None:
         seen: set[int] = set()
@@ -370,7 +601,7 @@ class ResilientLLM(UnifiedLLM):
             _close_client_tree(client, seen)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._clients[0], name)
+        return getattr(self.active_client, name)
 
 
 def _lookup_retry_after(headers: Any) -> Any:

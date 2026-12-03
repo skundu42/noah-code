@@ -231,15 +231,128 @@ async def test_structured_output_and_cancellation(monkeypatch):
     assert events[-1].kind == "cancel"
 
 
-def test_explicit_sampling_limits_are_not_silently_ignored():
-    with pytest.raises(ValueError, match="max_tokens"):
-        CodexClient("codex/test", max_tokens=100)
+def test_sampling_options_are_stripped_with_warning_while_other_unsupported_options_raise(caplog):
+    with caplog.at_level("WARNING", logger="noah_code.codex_client"):
+        client = CodexClient(
+            "codex/gpt-5.3-codex",
+            temperature=0.2,
+            top_p=0.9,
+            seed=42,
+            max_tokens=100,
+        )
+    assert client.config == {}
+    assert "max_tokens" in caplog.text
+    assert "temperature" in caplog.text
+    assert "top_p" in caplog.text
+    assert "seed" in caplog.text
+    # Initial context_window is seeded from ModelCapabilities before turn 1.
+    assert client.context_window == 272_000
+
+    # Genuinely unsupported non-sampling options still fail closed.
+    with pytest.raises(ValueError, match="tool_choice"):
+        CodexClient("codex/test", tool_choice="required")
 
 
 @pytest.mark.asyncio
-async def test_per_call_output_cap_is_not_silently_ignored():
-    with pytest.raises(ValueError, match="max_tokens"):
-        await CodexClient("codex/test").acall([], max_tokens=100)
+async def test_per_call_sampling_options_strip_and_warn_and_cache_account_read(monkeypatch, caplog):
+    class MultiTurnEventServer(Server):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.turn_count = 0
+
+        async def request(self, method, params, **kwargs):
+            result = await super().request(method, params, **kwargs)
+            if method == "turn/start":
+                self.turn_count += 1
+                self.events.append(
+                    event(
+                        "turn/completed",
+                        turn={
+                            "id": "turn",
+                            "status": "completed",
+                            "items": [
+                                {
+                                    "type": "agentMessage",
+                                    "id": f"m{self.turn_count}",
+                                    "text": f"reply-{self.turn_count}",
+                                }
+                            ],
+                        },
+                    )
+                )
+            return result
+
+    server = MultiTurnEventServer()
+    monkeypatch.setattr(codex_client, "CodexAppServer", lambda: server)
+    client = CodexClient("codex/gpt-5.3-codex")
+    assert client.context_window == 272_000
+
+    with caplog.at_level("WARNING", logger="noah_code.codex_client"):
+        first = await client.acall([], max_tokens=100, temperature=0.4)
+        second = await client.acall([], top_p=0.8)
+    assert first.content == "reply-1"
+    assert second.content == "reply-2"
+    assert "max_tokens" in caplog.text
+    assert "top_p" in caplog.text
+
+    # account/read is cached for the lifetime of the server process.
+    account_reads = [m for m, _ in server.requests if m == "account/read"]
+    assert len(account_reads) == 1
+
+    # Non-sampling unsupported per-call option still raises.
+    with pytest.raises(ValueError, match="stop"):
+        await client.acall([], stop=["END"])
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cached_account_read_recovers_when_reused_server_dies_on_thread_start(monkeypatch):
+    class FlakyThreadStartServer(Server):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.thread_starts = 0
+
+        async def request(self, method, params, **kwargs):
+            if method == "thread/start":
+                self.thread_starts += 1
+                if self.thread_starts == 2:
+                    raise CodexError("Codex server is not running")
+            result = await super().request(method, params, **kwargs)
+            if method == "turn/start":
+                self.events.append(
+                    event(
+                        "turn/completed",
+                        turn={
+                            "id": "turn",
+                            "status": "completed",
+                            "items": [{"type": "agentMessage", "id": "m1", "text": "ok-1"}],
+                        },
+                    )
+                )
+            return result
+
+    recovery = Server(
+        [
+            event(
+                "turn/completed",
+                turn={
+                    "id": "turn",
+                    "status": "completed",
+                    "items": [{"type": "agentMessage", "id": "m2", "text": "recovered-2"}],
+                },
+            )
+        ]
+    )
+    first_server = FlakyThreadStartServer()
+    servers = iter([first_server, recovery])
+    monkeypatch.setattr(codex_client, "CodexAppServer", lambda: next(servers))
+
+    client = CodexClient("codex/test")
+    assert (await client.acall([])).content == "ok-1"
+    assert (await client.acall([])).content == "recovered-2"
+    assert [m for m, _ in first_server.requests if m == "account/read"] == ["account/read"]
+    assert [m for m, _ in recovery.requests if m == "account/read"] == ["account/read"]
+    await client.aclose()
 
 
 @pytest.mark.asyncio
