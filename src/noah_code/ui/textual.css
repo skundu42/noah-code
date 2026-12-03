@@ -321,7 +321,11 @@ ContextVisibilityScreen,
 ActivityHistoryScreen,
 ConversationHistoryScreen,
 WorkLedgerScreen,
-TeamLauncherScreen {
+TeamLauncherScreen,
+TimelineScreen,
+CommandPaletteModal,
+QuickModelPickerModal,
+ThemePickerModal {
     align: center middle;
     background: $nc-canvas 75%;
 }
@@ -406,7 +410,8 @@ DiffReviewScreen {
 #diff-filter,
 #history-filter,
 #activity-filter,
-#work-filter {
+#work-filter,
+#timeline-filter {
     height: 3;
     margin: 0;
     border: round $nc-border;
@@ -415,7 +420,8 @@ DiffReviewScreen {
 #diff-filter:focus,
 #history-filter:focus,
 #activity-filter:focus,
-#work-filter:focus {
+#work-filter:focus,
+#timeline-filter:focus {
     border: round $nc-accent;
 }
 
@@ -1022,4 +1028,300 @@ OptionList > .option-list--option-highlighted {
     background: $nc-raised;
     color: $nc-text;
     text-style: bold;
+}
+
+/* --------------------------------------------------------------------------
+ * Message-level Timeline Screen
+ * -------------------------------------------------------------------------- */
+
+#timeline-dialog {
+    width: 114;
+    max-width: 96%;
+    height: 36;
+    max-height: 94%;
+    padding: 1 2;
+    background: $nc-surface;
+    border: round $nc-border;
+}
+
+#timeline-title {
+    height: 1;
+    color: $nc-accent;
+    text-style: bold;
+}
+
+#timeline-summary {
+    height: 2;
+    padding-top: 1;
+    color: $nc-muted;
+}
+
+#timeline-body {
+    height: 1fr;
+}
+
+#timeline-list {
+    width: 48;
+    min-width: 32;
+    height: 1fr;
+    background: $nc-canvas;
+    border-right: solid $nc-border;
+    scrollbar-color: $nc-border;
+    scrollbar-background: $nc-canvas;
+}
+
+#timeline-detail {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 2;
+    background: $nc-canvas;
+    border: none;
+    scrollbar-color: $nc-border;
+    scrollbar-background: $nc-canvas;
+}
+
+#timeline-status {
+    height: 1;
+    color: $nc-warning;
+}
+
+#timeline-hint {
+    height: 1;
+    color: $nc-muted;
+}
+
+/* --------------------------------------------------------------------------
+ * Responsive Narrow-Terminal Rules (< 100 cols / 80x24 safe)
+ * -------------------------------------------------------------------------- */
+
+.narrow #context-dialog,
+ContextVisibilityScreen.narrow #context-dialog {
+    width: 96%;
+    max-width: 98%;
+    height: 94%;
+    max-height: 96%;
+    padding: 0 1;
+}
+
+.narrow #context-summary,
+ContextVisibilityScreen.narrow #context-summary {
+    height: auto;
+    max-height: 2;
+    padding-top: 0;
+}
+
+.narrow #context-body,
+ContextVisibilityScreen.narrow #context-body {
+    layout: vertical;
+}
+
+.narrow #context-list,
+ContextVisibilityScreen.narrow #context-list {
+    width: 1fr;
+    min-width: 0;
+    height: 6;
+    border-right: none;
+    border-bottom: solid $nc-border;
+}
+
+.narrow #context-detail,
+ContextVisibilityScreen.narrow #context-detail {
+    width: 1fr;
+    padding: 0 1;
+}
+
+.narrow #context-detail-hint,
+ContextVisibilityScreen.narrow #context-detail-hint {
+    margin-top: 0;
+}
+
+.narrow #detail-dialog,
+.narrow #history-dialog,
+ActivityHistoryScreen.narrow #detail-dialog {
+    width: 96%;
+    max-width: 98%;
+    height: 94%;
+    max-height: 96%;
+    padding: 0 1;
+}
+
+.narrow #detail-body,
+ActivityHistoryScreen.narrow #detail-body {
+    layout: vertical;
+}
+
+.narrow #activity-list,
+ActivityHistoryScreen.narrow #activity-list {
+    width: 1fr;
+    min-width: 0;
+    height: 6;
+    border-right: none;
+    border-bottom: solid $nc-border;
+}
+
+.narrow #activity-detail,
+ActivityHistoryScreen.narrow #activity-detail {
+    width: 1fr;
+    padding: 0 1;
+}
+
+.narrow #detail-hint,
+ActivityHistoryScreen.narrow #detail-hint {
+    margin-top: 0;
+}
+
+.narrow #timeline-dialog,
+TimelineScreen.narrow #timeline-dialog {
+    width: 96%;
+    max-width: 98%;
+    height: 94%;
+    max-height: 96%;
+    padding: 0 1;
+}
+
+.narrow #timeline-summary,
+TimelineScreen.narrow #timeline-summary {
+    height: 1;
+    padding-top: 0;
+}
+
+.narrow #timeline-body,
+TimelineScreen.narrow #timeline-body {
+    layout: vertical;
+}
+
+.narrow #timeline-list,
+TimelineScreen.narrow #timeline-list {
+    width: 1fr;
+    min-width: 0;
+    height: 6;
+    border-right: none;
+    border-bottom: solid $nc-border;
+}
+
+.narrow #timeline-detail,
+TimelineScreen.narrow #timeline-detail {
+    width: 1fr;
+    padding: 0 1;
+}
+
+.narrow #timeline-status,
+.narrow #timeline-hint,
+TimelineScreen.narrow #timeline-status,
+TimelineScreen.narrow #timeline-hint {
+    height: 1;
+    margin-top: 0;
+}
+
+.narrow #picker-dialog,
+.narrow #session-dialog,
+CommandPaletteModal.narrow > Vertical,
+QuickModelPickerModal.narrow > Vertical,
+ThemePickerModal.narrow > Vertical {
+    width: 96%;
+    max-width: 98%;
+    height: auto;
+    max-height: 94%;
+    padding: 0 1;
+}
+
+CommandPaletteModal.narrow Horizontal,
+QuickModelPickerModal.narrow Horizontal,
+ThemePickerModal.narrow Horizontal {
+    layout: vertical;
+    height: auto;
+}
+
+CommandPaletteModal.narrow OptionList,
+QuickModelPickerModal.narrow OptionList,
+ThemePickerModal.narrow OptionList {
+    width: 1fr;
+    min-width: 0;
+    max-height: 12;
+}
+
+CommandPaletteModal.narrow RichLog,
+QuickModelPickerModal.narrow RichLog,
+ThemePickerModal.narrow RichLog {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Rich Transcript Cards, Reasoning Panels, Active Hunk & Paste Chips
+ * -------------------------------------------------------------------------- */
+
+.inline-diff-card {
+    height: auto;
+    margin: 0 2 1 2;
+    padding: 0 1;
+    background: $nc-surface;
+    color: $nc-text;
+    border-left: thick $nc-accent;
+}
+
+.inline-diff-header {
+    height: 1;
+    color: $nc-text;
+    text-style: bold;
+}
+
+.inline-diff-overflow {
+    height: 1;
+    color: $nc-muted;
+    text-style: italic;
+}
+
+.reasoning-panel {
+    height: auto;
+    margin: 0 2 1 2;
+    padding: 0 1;
+    background: $nc-canvas;
+    color: $nc-muted;
+    border-left: tall $nc-border;
+    text-style: italic;
+}
+
+.reasoning-panel-collapsed {
+    height: 1;
+    margin: 0 2;
+    padding: 0 1;
+    background: $nc-canvas;
+    color: $nc-muted;
+    border-left: tall $nc-border;
+    text-style: italic;
+}
+
+.diff-hunk-active {
+    background: $nc-raised;
+    border-left: thick $nc-accent;
+    text-style: bold;
+}
+
+.diff-hunk-badge {
+    background: $nc-accent;
+    color: $nc-canvas;
+    text-style: bold;
+}
+
+.paste-chip-bar {
+    height: auto;
+    max-height: 2;
+    margin: 0 2;
+    padding: 0 1;
+    background: $nc-raised;
+    color: $nc-accent;
+    border-left: tall $nc-accent;
+}
+
+.compact .inline-diff-card,
+.compact .reasoning-panel,
+.compact .reasoning-panel-collapsed,
+.compact .paste-chip-bar,
+.narrow .inline-diff-card,
+.narrow .reasoning-panel,
+.narrow .reasoning-panel-collapsed,
+.narrow .paste-chip-bar {
+    margin: 0 1;
 }

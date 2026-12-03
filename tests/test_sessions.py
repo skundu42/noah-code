@@ -403,3 +403,134 @@ def test_session_store_externalizes_journal_blobs_caches_list_and_cleans_on_dele
     assert CheckpointManager(repo, child_id).list() == []
     assert wt_manager.list() == []
     assert not wt_info.directory.exists()
+
+
+def test_session_store_fork_at_prunes_events_active_tags_and_snapshots(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    store = SessionStore(tmp_path / "sessions")
+    ws = Workspace(root=repo)
+    meta = store.create(ws, model="gpt-5.2")
+
+    storage = store.open_storage(meta.session_id)
+    manager = EventManager(storage.event_backend)
+    try:
+        manager.add(Task(prompt="turn 1 prompt"))
+        manager.add(Message(content="turn 1 reply"))
+        manager.add(Task(prompt="turn 2 prompt"))
+        manager.add(Message(content="turn 2 reply"))
+        manager.add(Task(prompt="turn 3 prompt"))
+        manager.add(Message(content="turn 3 reply"))
+        storage.save_snapshot_json(json.dumps({"turn": 3}))
+    finally:
+        storage.close()
+
+    all_events = store.load_all_events(meta.session_id)
+    assert len(all_events) == 6
+    turn2_order = all_events[2].insertion_order
+    turn2_reply_order = all_events[3].insertion_order
+
+    # Fork strictly before turn 2 (positional argument form).
+    forked_before = store.fork_at(meta.session_id, turn2_order)
+    kept_before = store.load_all_events(forked_before.session_id)
+    assert [e.insertion_order for e in kept_before] == [0, 1]
+    assert [e.payload.get("prompt") or e.payload.get("content") for e in kept_before] == [
+        "turn 1 prompt",
+        "turn 1 reply",
+    ]
+    assert forked_before.journal == {}
+    assert not (store.session_dir / forked_before.session_id / "journal.json").exists()
+
+    # Verify NOOA SQLiteStorageManager opens the forked DB with clean active_tags & no stale snapshot.
+    with store.open_storage(forked_before.session_id) as forked_storage:
+        assert forked_storage.get_latest_snapshot_id() is None
+        active_tags = forked_storage.event_backend.active_tags()
+        assert len(active_tags) == 2
+        replayed = list(forked_storage.event_backend.all_events())
+        assert len(replayed) == 2
+
+    # Fork inclusively up_to_event_order (through turn 2 reply) with explicit workspace & title.
+    forked_upto = store.fork_at(
+        meta.session_id,
+        up_to_event_order=turn2_reply_order,
+        workspace=ws,
+        title="Branch after turn 2",
+    )
+    assert forked_upto.title == "Branch after turn 2"
+    kept_upto = store.load_all_events(forked_upto.session_id)
+    assert len(kept_upto) == 4
+    assert kept_upto[-1].payload["content"] == "turn 2 reply"
+
+    # Fork before order 0 retains zero events cleanly.
+    empty_fork = store.fork_at(meta.session_id, before_event_order=0)
+    assert store.load_all_events(empty_fork.session_id) == []
+
+    # Invalid arguments raise ValueError.
+    with pytest.raises(ValueError, match="not both"):
+        store.fork_at(meta.session_id, before_event_order=2, up_to_event_order=3)
+    with pytest.raises(ValueError, match="non-negative"):
+        store.fork_at(meta.session_id, before_event_order=-1)
+
+
+def test_session_store_export_markdown_and_json(tmp_path: Path) -> None:
+    from noah_code.checkpoints import CheckpointManager
+    from noah_code.sessions import export_session_json, export_session_markdown
+
+    repo = _init_repo(tmp_path / "repo")
+    store = SessionStore(tmp_path / "sessions")
+    ws = Workspace(root=repo)
+    meta = store.create(ws, model="claude-sonnet-4-6", mode="build")
+    store.rename(meta.session_id, "Refactor Auth")
+
+    storage = store.open_storage(meta.session_id)
+    manager = EventManager(storage.event_backend)
+    try:
+        manager.add(Task(prompt="Fix token refresh edge case"))
+        manager.add(Message(content="Updated `auth.py` with retry guard."))
+    finally:
+        storage.close()
+
+    # Add a synthetic ToolCallEvent row to test tool-call rendering in exports.
+    db_path = store.session_dir / meta.session_id / "session.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO events(tag, event_id, event_type, status, data, insertion_order) "
+            "VALUES (?, ?, ?, 'active', ?, ?)",
+            (
+                "99",
+                "ev-tool-1",
+                "ToolCallEvent",
+                json.dumps(
+                    {
+                        "name": "execute_python",
+                        "arguments": {"code": "await self.ws.read('auth.py')"},
+                        "result": {"result_status": "complete"},
+                    }
+                ),
+                10,
+            ),
+        )
+
+    cp = CheckpointManager(repo, meta.session_id)
+    cp.capture("before auth edit")
+
+    md = store.export_session_markdown(meta.session_id)
+    assert "# Refactor Auth" in md
+    assert f"`{meta.session_id}`" in md
+    assert "## User" in md and "Fix token refresh edge case" in md
+    assert "## Assistant" in md and "Updated `auth.py` with retry guard." in md
+    assert "Tool `execute_python`" in md
+    assert "## Checkpoints" in md and "before auth edit" in md
+
+    md_no_tools = export_session_markdown(store, meta.session_id, include_tool_calls=False)
+    assert "Tool `execute_python`" not in md_no_tools
+    assert "Fix token refresh edge case" in md_no_tools
+
+    raw_json = export_session_json(store, meta.session_id)
+    parsed = json.loads(raw_json)
+    assert parsed["schema_version"] == 1
+    assert parsed["session"]["session_id"] == meta.session_id
+    assert parsed["session"]["title"] == "Refactor Auth"
+    assert len(parsed["messages"]) == 3
+    assert len(parsed["events"]) == 3
+    assert len(parsed["checkpoints"]) == 1
+    assert parsed["checkpoints"][0]["label"] == "before auth edit"

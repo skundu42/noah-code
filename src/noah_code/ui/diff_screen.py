@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import difflib
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -45,6 +46,74 @@ _SYNTHETIC_PATCH_FOOTERS = (
     "… Patch truncated at ",
     "File changed while loading.",
 )
+
+SPLIT_MIN_WIDTH = 100
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+
+
+def parse_hunk_header(line: str) -> tuple[int, int, int, int, str] | None:
+    """Parse ``@@ -old_start[,old_len] +new_start[,new_len] @@[context]``."""
+
+    match = _HUNK_HEADER_RE.match(line)
+    if match is None:
+        return None
+    old_start = int(match.group(1))
+    old_len = int(match.group(2)) if match.group(2) is not None else 1
+    new_start = int(match.group(3))
+    new_len = int(match.group(4)) if match.group(4) is not None else 1
+    context = match.group(5) or ""
+    return old_start, old_len, new_start, new_len, context
+
+
+def compute_diff_line_numbers(
+    raw_lines: list[str],
+) -> tuple[list[tuple[int | None, int | None]], int]:
+    """Compute aligned ``(old_line, new_line)`` numbers for each line in a unified diff."""
+
+    numbers: list[tuple[int | None, int | None]] = []
+    old_no: int | None = None
+    new_no: int | None = None
+    max_line = 0
+
+    for raw in raw_lines:
+        sanitized = _sanitize_line(raw)
+        if sanitized.startswith("@@"):
+            parsed = parse_hunk_header(sanitized)
+            if parsed is not None:
+                old_no = parsed[0]
+                new_no = parsed[2]
+            else:
+                old_no = None
+                new_no = None
+            numbers.append((None, None))
+            continue
+
+        if old_no is None or new_no is None:
+            numbers.append((None, None))
+            continue
+
+        if sanitized.startswith("-") and not sanitized.startswith("--- "):
+            numbers.append((old_no, None))
+            if old_no > max_line:
+                max_line = old_no
+            old_no += 1
+        elif sanitized.startswith("+") and not sanitized.startswith("+++ "):
+            numbers.append((None, new_no))
+            if new_no > max_line:
+                max_line = new_no
+            new_no += 1
+        elif sanitized.startswith(" "):
+            numbers.append((old_no, new_no))
+            if old_no > max_line:
+                max_line = old_no
+            if new_no > max_line:
+                max_line = new_no
+            old_no += 1
+            new_no += 1
+        else:
+            numbers.append((None, None))
+
+    return numbers, max_line
 
 
 def _hex_rgb(value: str) -> tuple[int, int, int]:
@@ -239,8 +308,8 @@ def _apply_intraline_emphasis(
             add_text.stylize(Style(bgcolor=add_emph_bg, bold=True), 1 + j1, 1 + j2)
 
 
-def _style_hunk_lines(
-    raw_lines: list[str],
+def _style_code_lines_with_intraline(
+    sanitized: list[str],
     palette: ThemePalette,
     *,
     lexer: Any,
@@ -250,7 +319,6 @@ def _style_hunk_lines(
     add_emph_bg: str,
     del_emph_bg: str,
 ) -> list[Text]:
-    sanitized = [_sanitize_line(raw) for raw in raw_lines]
     styled = [
         _style_code_diff_line(
             line,
@@ -268,14 +336,24 @@ def _style_hunk_lines(
         line = sanitized[idx]
         if line.startswith("-") and not line.startswith("--- "):
             del_start = idx
-            while idx < total and sanitized[idx].startswith("-") and not sanitized[idx].startswith("--- "):
+            while (
+                idx < total
+                and sanitized[idx].startswith("-")
+                and not sanitized[idx].startswith("--- ")
+            ):
                 idx += 1
             del_end = idx
             add_start = idx
-            while idx < total and sanitized[idx].startswith("+") and not sanitized[idx].startswith("+++ "):
+            while (
+                idx < total
+                and sanitized[idx].startswith("+")
+                and not sanitized[idx].startswith("+++ ")
+            ):
                 idx += 1
             add_end = idx
-            for d_i, a_i in zip(range(del_start, del_end), range(add_start, add_end), strict=False):
+            for d_i, a_i in zip(
+                range(del_start, del_end), range(add_start, add_end), strict=False
+            ):
                 _apply_intraline_emphasis(
                     styled[d_i],
                     styled[a_i],
@@ -289,6 +367,142 @@ def _style_hunk_lines(
     return styled
 
 
+def _style_hunk_header(
+    sanitized: str,
+    base: Text,
+    palette: ThemePalette,
+    *,
+    active: bool = False,
+    hunk_number: int | None = None,
+    total_hunks: int | None = None,
+    show_active_rail: bool = False,
+) -> Text:
+    if not active:
+        if show_active_rail:
+            out = Text("  ", no_wrap=False)
+            out.append_text(base)
+            return out
+        return base
+
+    badge_text = (
+        f" HUNK {hunk_number}/{total_hunks} "
+        if hunk_number is not None and total_hunks is not None
+        else " ACTIVE HUNK "
+    )
+    out = Text(no_wrap=False)
+    out.append("▌ ", style=Style(color=palette.accent, bold=True))
+    out.append(
+        badge_text,
+        style=Style(color=palette.canvas, bgcolor=palette.accent, bold=True),
+    )
+    out.append(" ", style=Style(bgcolor=palette.raised))
+    closing = sanitized.find("@@", 2)
+    if closing != -1:
+        out.append(
+            sanitized[: closing + 2],
+            style=Style(color=palette.accent, bgcolor=palette.raised, bold=True),
+        )
+        context = sanitized[closing + 2 :]
+        if context:
+            out.append(context, style=Style(color=palette.text, bgcolor=palette.raised))
+    else:
+        out.append(sanitized, style=Style(color=palette.accent, bgcolor=palette.raised, bold=True))
+    return out
+
+
+def _style_hunk_lines(
+    raw_lines: list[str],
+    palette: ThemePalette,
+    *,
+    lexer: Any,
+    token_lookup: dict[Any, tuple[str | None, bool, bool]],
+    add_bg: str,
+    del_bg: str,
+    add_emph_bg: str,
+    del_emph_bg: str,
+    gutter_width: int = 0,
+    active: bool = False,
+    hunk_number: int | None = None,
+    total_hunks: int | None = None,
+    show_active_rail: bool = False,
+) -> list[Text]:
+    sanitized = [_sanitize_line(raw) for raw in raw_lines]
+    styled_code = _style_code_lines_with_intraline(
+        sanitized,
+        palette,
+        lexer=lexer,
+        token_lookup=token_lookup,
+        add_bg=add_bg,
+        del_bg=del_bg,
+        add_emph_bg=add_emph_bg,
+        del_emph_bg=del_emph_bg,
+    )
+    line_numbers, max_line = compute_diff_line_numbers(sanitized)
+    resolved_gw = (
+        gutter_width
+        if gutter_width > 0
+        else (max(3, len(str(max_line))) if max_line > 0 else 0)
+    )
+    use_rail = show_active_rail or active
+    in_hunk = False
+    out: list[Text] = []
+
+    for line, code_text, (old_no, new_no) in zip(
+        sanitized, styled_code, line_numbers, strict=True
+    ):
+        if line.startswith("@@"):
+            in_hunk = True
+            out.append(
+                _style_hunk_header(
+                    line,
+                    code_text,
+                    palette,
+                    active=active,
+                    hunk_number=hunk_number,
+                    total_hunks=total_hunks,
+                    show_active_rail=use_rail,
+                )
+            )
+            continue
+
+        if resolved_gw > 0 and (old_no is not None or new_no is not None):
+            sign = line[0] if line else " "
+            gutter_bg: str | None = (
+                add_bg if sign == "+" else del_bg if sign == "-" else None
+            )
+            row = Text(no_wrap=False)
+            if use_rail:
+                row.append(
+                    "▌ " if active else "  ",
+                    style=Style(color=palette.accent, bold=True) if active else Style(),
+                )
+            old_str = f"{old_no:>{resolved_gw}}" if old_no is not None else " " * resolved_gw
+            new_str = f"{new_no:>{resolved_gw}}" if new_no is not None else " " * resolved_gw
+            gutter_style = Style(color=palette.muted, bgcolor=gutter_bg)
+            sep_style = Style(
+                color=palette.accent if active else palette.border,
+                bgcolor=gutter_bg,
+            )
+            row.append(f"{old_str} {new_str}", style=gutter_style)
+            row.append(" │ ", style=sep_style)
+            row.append_text(code_text)
+            out.append(row)
+            continue
+
+        if use_rail and in_hunk:
+            row = Text(no_wrap=False)
+            row.append(
+                "▌ " if active else "  ",
+                style=Style(color=palette.accent, bold=True) if active else Style(),
+            )
+            row.append_text(code_text)
+            out.append(row)
+        else:
+            out.append(code_text)
+
+    return out
+
+
 def _style_hunk_lines_split(
     raw_lines: list[str],
     palette: ThemePalette,
@@ -300,9 +514,14 @@ def _style_hunk_lines_split(
     del_bg: str,
     add_emph_bg: str,
     del_emph_bg: str,
+    gutter_width: int = 0,
+    active: bool = False,
+    hunk_number: int | None = None,
+    total_hunks: int | None = None,
+    show_active_rail: bool = False,
 ) -> list[Text]:
     sanitized = [_sanitize_line(raw) for raw in raw_lines]
-    styled = _style_hunk_lines(
+    styled = _style_code_lines_with_intraline(
         sanitized,
         palette,
         lexer=lexer,
@@ -312,9 +531,40 @@ def _style_hunk_lines_split(
         add_emph_bg=add_emph_bg,
         del_emph_bg=del_emph_bg,
     )
+    line_numbers, max_line = compute_diff_line_numbers(sanitized)
+    resolved_gw = (
+        gutter_width
+        if gutter_width > 0
+        else (max(3, len(str(max_line))) if max_line > 0 else 0)
+    )
+    use_rail = show_active_rail or active
+    center_sep_style = Style(color=palette.accent if active else palette.border, bold=active or None)
 
-    def _fit(cell: Text | None) -> Text:
-        out = cell.copy() if cell is not None else Text("")
+    def _fit_side(
+        cell: Text | None,
+        line_no: int | None,
+        *,
+        is_left: bool,
+        line_bg: str | None = None,
+    ) -> Text:
+        out = Text(no_wrap=True)
+        if is_left and use_rail:
+            out.append(
+                "▌ " if active else "  ",
+                style=Style(color=palette.accent, bold=True) if active else Style(),
+            )
+        if resolved_gw > 0:
+            num_str = f"{line_no:>{resolved_gw}}" if line_no is not None else " " * resolved_gw
+            out.append(num_str, style=Style(color=palette.muted, bgcolor=line_bg))
+            out.append(
+                " │ ",
+                style=Style(
+                    color=palette.accent if (active and is_left) else palette.border,
+                    bgcolor=line_bg,
+                ),
+            )
+        if cell is not None:
+            out.append_text(cell.copy())
         out.no_wrap = True
         out.truncate(col_width, overflow="ellipsis", pad=True)
         return out
@@ -325,50 +575,95 @@ def _style_hunk_lines_split(
     while idx < total:
         line = sanitized[idx]
         if idx == 0 and line.startswith("@@"):
-            rows.append(styled[0])
+            rows.append(
+                _style_hunk_header(
+                    line,
+                    styled[0],
+                    palette,
+                    active=active,
+                    hunk_number=hunk_number,
+                    total_hunks=total_hunks,
+                    show_active_rail=use_rail,
+                )
+            )
             idx += 1
             continue
         if line.startswith("-") and not line.startswith("--- "):
             del_start = idx
-            while idx < total and sanitized[idx].startswith("-") and not sanitized[idx].startswith("--- "):
+            while (
+                idx < total
+                and sanitized[idx].startswith("-")
+                and not sanitized[idx].startswith("--- ")
+            ):
                 idx += 1
             del_end = idx
             add_start = idx
-            while idx < total and sanitized[idx].startswith("+") and not sanitized[idx].startswith("+++ "):
+            while (
+                idx < total
+                and sanitized[idx].startswith("+")
+                and not sanitized[idx].startswith("+++ ")
+            ):
                 idx += 1
             add_end = idx
             del_count = del_end - del_start
             add_count = add_end - add_start
             for offset in range(max(del_count, add_count)):
-                left = _fit(styled[del_start + offset] if offset < del_count else None)
-                right = _fit(styled[add_start + offset] if offset < add_count else None)
+                has_del = offset < del_count
+                has_add = offset < add_count
+                left = _fit_side(
+                    styled[del_start + offset] if has_del else None,
+                    line_numbers[del_start + offset][0] if has_del else None,
+                    is_left=True,
+                    line_bg=del_bg if has_del else None,
+                )
+                right = _fit_side(
+                    styled[add_start + offset] if has_add else None,
+                    line_numbers[add_start + offset][1] if has_add else None,
+                    is_left=False,
+                    line_bg=add_bg if has_add else None,
+                )
                 combined = Text(no_wrap=True)
                 combined.append_text(left)
-                combined.append(" │ ", style=palette.border)
+                combined.append(" │ ", style=center_sep_style)
                 combined.append_text(right)
                 rows.append(combined)
             continue
         if line.startswith("+") and not line.startswith("+++ "):
-            left = _fit(None)
-            right = _fit(styled[idx])
+            left = _fit_side(None, None, is_left=True)
+            right = _fit_side(
+                styled[idx],
+                line_numbers[idx][1],
+                is_left=False,
+                line_bg=add_bg,
+            )
             combined = Text(no_wrap=True)
             combined.append_text(left)
-            combined.append(" │ ", style=palette.border)
+            combined.append(" │ ", style=center_sep_style)
             combined.append_text(right)
             rows.append(combined)
             idx += 1
             continue
         if line.startswith(" "):
-            left = _fit(styled[idx])
-            right = _fit(styled[idx])
+            old_no, new_no = line_numbers[idx]
+            left = _fit_side(styled[idx], old_no, is_left=True)
+            right = _fit_side(styled[idx], new_no, is_left=False)
             combined = Text(no_wrap=True)
             combined.append_text(left)
-            combined.append(" │ ", style=palette.border)
+            combined.append(" │ ", style=center_sep_style)
             combined.append_text(right)
             rows.append(combined)
             idx += 1
             continue
-        rows.append(styled[idx])
+        if use_rail:
+            row = Text(no_wrap=False)
+            row.append(
+                "▌ " if active else "  ",
+                style=Style(color=palette.accent, bold=True) if active else Style(),
+            )
+            row.append_text(styled[idx])
+            rows.append(row)
+        else:
+            rows.append(styled[idx])
         idx += 1
     return rows
 
@@ -395,8 +690,9 @@ def _diff_renderable(
     palette: ThemePalette | None = None,
     *,
     path: str | None = None,
+    active_hunk: int = -1,
 ) -> Group:
-    """Render a syntax-highlighted, intraline-aware unified diff."""
+    """Render a syntax-highlighted, line-numbered, intraline-aware unified diff."""
 
     resolved = palette or THEMES["atom-one-dark"]
     raw_lines = _split_patch_lines(patch)
@@ -409,8 +705,35 @@ def _diff_renderable(
     del_bg = _blend_hex(resolved.error, resolved.canvas, line_alpha)
     add_emph_bg = _blend_hex(resolved.success, resolved.canvas, emph_alpha)
     del_emph_bg = _blend_hex(resolved.error, resolved.canvas, emph_alpha)
-    styled = _style_hunk_lines(
-        raw_lines,
+    _, max_line = compute_diff_line_numbers(raw_lines)
+    gutter_width = max(3, len(str(max_line))) if max_line > 0 else 0
+
+    if active_hunk < 0:
+        styled = _style_hunk_lines(
+            raw_lines,
+            resolved,
+            lexer=lexer,
+            token_lookup=token_lookup,
+            add_bg=add_bg,
+            del_bg=del_bg,
+            add_emph_bg=add_emph_bg,
+            del_emph_bg=del_emph_bg,
+            gutter_width=gutter_width,
+        )
+        return Group(*styled)
+
+    raw_preamble: list[str] = []
+    raw_hunks: list[list[str]] = []
+    for raw in raw_lines:
+        if raw.startswith("@@"):
+            raw_hunks.append([raw])
+        elif raw_hunks:
+            raw_hunks[-1].append(raw)
+        else:
+            raw_preamble.append(raw)
+
+    styled_all = _style_hunk_lines(
+        raw_preamble,
         resolved,
         lexer=lexer,
         token_lookup=token_lookup,
@@ -419,7 +742,26 @@ def _diff_renderable(
         add_emph_bg=add_emph_bg,
         del_emph_bg=del_emph_bg,
     )
-    return Group(*styled)
+    total_hunks = len(raw_hunks)
+    for idx, hunk_raw in enumerate(raw_hunks):
+        styled_all.extend(
+            _style_hunk_lines(
+                hunk_raw,
+                resolved,
+                lexer=lexer,
+                token_lookup=token_lookup,
+                add_bg=add_bg,
+                del_bg=del_bg,
+                add_emph_bg=add_emph_bg,
+                del_emph_bg=del_emph_bg,
+                gutter_width=gutter_width,
+                active=(idx == active_hunk),
+                hunk_number=idx + 1,
+                total_hunks=total_hunks,
+                show_active_rail=True,
+            )
+        )
+    return Group(*styled_all)
 
 
 def extract_patch_hunks(patch: str, path: str = "") -> list[str]:
@@ -509,9 +851,13 @@ class DiffReviewScreen(ModalScreen[None]):
         self._hunk_blocks: list[list[Text]] = []
         self._raw_hunk_patches: list[str] = []
         self._hunks: list[int] = []
-        self._hunk_layout_key: tuple[int, bool, int, bool] | None = None
+        self._hunk_layout_key: tuple[int, bool, int, bool, int] | None = None
         self._hunk_index = -1
+        self._split_requested = False
         self._split_view = False
+
+    def _effective_split_view(self) -> bool:
+        return self._split_requested and self.app.size.width >= SPLIT_MIN_WIDTH
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         _ = parameters
@@ -546,18 +892,30 @@ class DiffReviewScreen(ModalScreen[None]):
             )
 
     def on_mount(self) -> None:
-        self.set_class(self.app.size.width < 100, "narrow")
+        self.set_class(self.app.size.width < SPLIT_MIN_WIDTH, "narrow")
+        self._split_view = self._effective_split_view()
         self._render_review()
         self.query_one("#diff-files", OptionList).focus()
 
     def on_resize(self) -> None:
-        self.set_class(self.app.size.width < 100, "narrow")
+        self.set_class(self.app.size.width < SPLIT_MIN_WIDTH, "narrow")
+        prev_split = self._split_view
+        self._split_view = self._effective_split_view()
         self._hunk_layout_key = None
-        if self._split_view:
-            item = self._selected_item()
+        item = self._selected_item()
+        if prev_split != self._split_view:
             if item is not None:
                 self._rerender_patch_only(item)
-                return
+            if prev_split and not self._split_view:
+                self.query_one("#diff-status", Static).update(
+                    f"Terminal <{SPLIT_MIN_WIDTH} cols — split view fell back to unified"
+                )
+            elif not prev_split and self._split_view:
+                self.query_one("#diff-status", Static).update("Diff view: side-by-side split")
+            return
+        if self._split_view and item is not None:
+            self._rerender_patch_only(item)
+            return
         self.call_after_refresh(self._recompute_hunk_offsets)
 
     def _render_review(self) -> None:
@@ -634,6 +992,7 @@ class DiffReviewScreen(ModalScreen[None]):
         path: str | None = None,
         split: bool = False,
         split_width: int = 0,
+        active_hunk: int = -1,
     ) -> Group:
         raw_lines = _split_patch_lines(raw_patch) if raw_patch else []
         resolved_path = path if path is not None else _infer_patch_path(raw_lines)
@@ -654,6 +1013,8 @@ class DiffReviewScreen(ModalScreen[None]):
         del_bg = _blend_hex(palette.error, palette.canvas, line_alpha)
         add_emph_bg = _blend_hex(palette.success, palette.canvas, emph_alpha)
         del_emph_bg = _blend_hex(palette.error, palette.canvas, emph_alpha)
+        _, max_line = compute_diff_line_numbers(raw_lines)
+        gutter_width = max(3, len(str(max_line))) if max_line > 0 else 0
 
         raw_preamble: list[str] = []
         raw_hunks: list[list[str]] = []
@@ -680,9 +1041,12 @@ class DiffReviewScreen(ModalScreen[None]):
         styled_all: list[Text] = list(preamble)
         effective_width = split_width if split_width > 0 else max(self.app.size.width - 44, 72)
         col_width = max((effective_width - 3) // 2, 24)
+        total_hunks = len(raw_hunks)
+        show_rail = total_hunks > 0
 
-        for hunk_raw in raw_hunks:
+        for idx, hunk_raw in enumerate(raw_hunks):
             logical_offsets.append(len(styled_all))
+            is_active = idx == active_hunk
             if split:
                 block = _style_hunk_lines_split(
                     hunk_raw,
@@ -694,6 +1058,11 @@ class DiffReviewScreen(ModalScreen[None]):
                     del_bg=del_bg,
                     add_emph_bg=add_emph_bg,
                     del_emph_bg=del_emph_bg,
+                    gutter_width=gutter_width,
+                    active=is_active,
+                    hunk_number=idx + 1,
+                    total_hunks=total_hunks,
+                    show_active_rail=show_rail,
                 )
             else:
                 block = _style_hunk_lines(
@@ -705,6 +1074,11 @@ class DiffReviewScreen(ModalScreen[None]):
                     del_bg=del_bg,
                     add_emph_bg=add_emph_bg,
                     del_emph_bg=del_emph_bg,
+                    gutter_width=gutter_width,
+                    active=is_active,
+                    hunk_number=idx + 1,
+                    total_hunks=total_hunks,
+                    show_active_rail=show_rail,
                 )
             blocks.append(block)
             styled_all.extend(block)
@@ -746,7 +1120,7 @@ class DiffReviewScreen(ModalScreen[None]):
         width = patch.scrollable_content_region.width
         wrap = bool(patch.wrap)
         min_width = patch.min_width
-        layout_key = (width, wrap, min_width, self._split_view)
+        layout_key = (width, wrap, min_width, self._split_view, self._hunk_index)
         if layout_key == self._hunk_layout_key:
             return
         offset = self._block_visual_rows(
@@ -782,8 +1156,12 @@ class DiffReviewScreen(ModalScreen[None]):
         modes: list[str] = []
         if self._split_view:
             modes.append("split")
+        elif self._split_requested:
+            modes.append("unified (narrow)")
         if patch_widget.wrap:
             modes.append("wrap")
+        if 0 <= self._hunk_index < len(self._hunks):
+            modes.append(f"hunk {self._hunk_index + 1}/{len(self._hunks)}")
         mode_suffix = f" · {'+'.join(modes)}" if modes else ""
         self.query_one("#diff-file-header", Static).update(
             Text.assemble(
@@ -798,7 +1176,6 @@ class DiffReviewScreen(ModalScreen[None]):
         patch = self.query_one("#diff-patch", RichLog)
         prev_scroll = patch.scroll_y
         prev_hunk = self._hunk_index
-        self._update_file_header(item, palette)
         patch.clear()
         renderable = self._prepare_hunk_blocks(
             item.patch,
@@ -806,6 +1183,7 @@ class DiffReviewScreen(ModalScreen[None]):
             path=item.path,
             split=self._split_view,
             split_width=patch.scrollable_content_region.width,
+            active_hunk=prev_hunk,
         )
         patch.write(renderable, scroll_end=False)
         self._recompute_hunk_offsets()
@@ -815,12 +1193,13 @@ class DiffReviewScreen(ModalScreen[None]):
             patch.scroll_to(y=target_y, animate=False, force=True)
         else:
             patch.scroll_to(y=prev_scroll, animate=False, force=True)
+        self._update_file_header(item, palette)
         self.call_after_refresh(self._recompute_hunk_offsets)
 
     def _show_item(self, item: Any) -> None:
         self._selected_key = item.key
+        self._hunk_index = -1
         palette: ThemePalette = self.app.theme_palette  # type: ignore[attr-defined]
-        self._update_file_header(item, palette)
         patch = self.query_one("#diff-patch", RichLog)
         patch.clear()
         renderable = self._prepare_hunk_blocks(
@@ -829,12 +1208,13 @@ class DiffReviewScreen(ModalScreen[None]):
             path=item.path,
             split=self._split_view,
             split_width=patch.scrollable_content_region.width,
+            active_hunk=-1,
         )
         patch.write(renderable, scroll_end=False)
         patch.scroll_home(animate=False)
         self._recompute_hunk_offsets()
+        self._update_file_header(item, palette)
         self.call_after_refresh(self._recompute_hunk_offsets)
-        self._hunk_index = -1
         self.query_one("#diff-validation", Static).update(
             self._validation_text(item, self._symbols.get(item.path, "Loading symbols…")),
             layout=False,
@@ -915,11 +1295,15 @@ class DiffReviewScreen(ModalScreen[None]):
                 self._hunk_index = 0 if delta > 0 else len(self._hunks) - 1
             else:
                 self._hunk_index = (self._hunk_index + delta) % len(self._hunks)
-            patch = self.query_one("#diff-patch", RichLog)
-            target_y = max(self._hunks[self._hunk_index] - getattr(patch, "_start_line", 0), 0)
-            patch.scroll_to(y=target_y, animate=False, force=True)
+            item = self._selected_item()
+            if item is not None:
+                self._rerender_patch_only(item)
+            else:
+                patch = self.query_one("#diff-patch", RichLog)
+                target_y = max(self._hunks[self._hunk_index] - getattr(patch, "_start_line", 0), 0)
+                patch.scroll_to(y=target_y, animate=False, force=True)
             self.query_one("#diff-status", Static).update(
-                f"Hunk {self._hunk_index + 1}/{len(self._hunks)}"
+                f"Hunk {self._hunk_index + 1}/{len(self._hunks)} active · G stage · H revert"
             )
 
     def action_next_hunk(self) -> None:
@@ -939,11 +1323,17 @@ class DiffReviewScreen(ModalScreen[None]):
         self.query_one("#diff-status", Static).update(f"Soft wrap {state}")
 
     def action_toggle_split(self) -> None:
-        self._split_view = not self._split_view
+        self._split_requested = not self._split_requested
+        self._split_view = self._effective_split_view()
         self._hunk_layout_key = None
         item = self._selected_item()
         if item is not None:
             self._rerender_patch_only(item)
+        if self._split_requested and not self._split_view:
+            self.query_one("#diff-status", Static).update(
+                f"Terminal <{SPLIT_MIN_WIDTH} cols — split view fell back to unified"
+            )
+            return
         mode_name = "side-by-side split" if self._split_view else "unified"
         self.query_one("#diff-status", Static).update(f"Diff view: {mode_name}")
 

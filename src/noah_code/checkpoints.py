@@ -12,12 +12,15 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from noah_code.permissions import is_secret_path
 
@@ -29,10 +32,51 @@ REF_PREFIX = "refs/noah-code/checkpoints"
 _STRIPPED_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 
 _GIT_TIMEOUT = 60
+_CHECKPOINT_SUBJECT_RE = re.compile(r"^noah-code checkpoint \d+(?:\s*·\s*(.*))?$")
 
 
 class CheckpointError(RuntimeError):
     """Checkpoint capture/restore failure."""
+
+
+@dataclass(frozen=True)
+class CheckpointRestoreResult:
+    """Structured outcome returned when restoring a Git checkpoint."""
+
+    ref: str
+    commit: str
+    seq: int
+    label: str
+    restored_tracked: int
+    restored_untracked: int
+    removed_tracked: int
+    removed_untracked: int
+    message: str
+    ok: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "ref": self.ref,
+            "commit": self.commit,
+            "seq": self.seq,
+            "label": self.label,
+            "restored_tracked": self.restored_tracked,
+            "restored_untracked": self.restored_untracked,
+            "removed_tracked": self.removed_tracked,
+            "removed_untracked": self.removed_untracked,
+            "message": self.message,
+        }
+
+
+def _extract_checkpoint_label(subject: str) -> str:
+    cleaned = subject.strip()
+    if not cleaned:
+        return ""
+    match = _CHECKPOINT_SUBJECT_RE.match(cleaned)
+    if match is not None:
+        return (match.group(1) or "").strip()
+    return cleaned
 
 
 class CheckpointManager:
@@ -321,7 +365,10 @@ class CheckpointManager:
             self.prune_to(max(self._max - 1, 0))
 
         parents = ["-p", head] if head else []
-        message = f"noah-code checkpoint {self._seq + 1:08d}" + (f" · {label}" if label else "")
+        clean_label = " ".join(str(label or "").split())
+        message = f"noah-code checkpoint {self._seq + 1:08d}" + (
+            f" · {clean_label}" if clean_label else ""
+        )
         commit = self._git("commit-tree", tree_id, *parents, "-m", message)
         if commit.returncode != 0:
             raise CheckpointError(f"checkpoint commit failed: {_err(commit)}")
@@ -336,7 +383,7 @@ class CheckpointManager:
             "commit": commit_id,
             "tree": tree_id,
             "parent": head,
-            "label": label,
+            "label": clean_label,
             "timestamp": time.time(),
         }
         return self.last
@@ -519,29 +566,71 @@ class CheckpointManager:
             return result.stdout.decode().strip()
         return None
 
-    def list(self) -> list[dict]:
-        refs = self._git("for-each-ref", "--format=%(refname) %(objectname)", self.ref_namespace)
+    def list(self) -> list[dict[str, Any]]:
+        refs = self._git(
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(subject)",
+            self.ref_namespace,
+        )
         if refs.returncode != 0:
             return []
-        out: list[dict] = []
-        for line in refs.stdout.decode().splitlines():
-            refname, _, objectname = line.strip().partition(" ")
+        out: list[dict[str, Any]] = []
+        for raw_line in refs.stdout.decode("utf-8", errors="replace").splitlines():
+            if not raw_line.strip():
+                continue
+            parts = raw_line.split("\t", 3)
+            if len(parts) >= 2:
+                refname = parts[0].strip()
+                objectname = parts[1].strip()
+                raw_ts = parts[2].strip() if len(parts) >= 3 else ""
+                subject = parts[3].strip() if len(parts) >= 4 else ""
+            else:
+                refname, _, objectname = raw_line.strip().partition(" ")
+                raw_ts = ""
+                subject = ""
             if not refname:
                 continue
             seq_text = refname.rsplit("/", 1)[-1]
+            try:
+                timestamp = float(raw_ts) if raw_ts else 0.0
+            except ValueError:
+                timestamp = 0.0
             out.append(
                 {
                     "ref": refname,
                     "commit": objectname,
                     "seq": int(seq_text) if seq_text.isdigit() else 0,
-                    "label": "",
+                    "label": _extract_checkpoint_label(subject),
+                    "subject": subject,
+                    "timestamp": timestamp,
                 }
             )
         out.sort(key=lambda item: item["seq"])
         return out
 
-    def restore(self, ref: str) -> str:
-        """Restore worktree and index state from a checkpoint.
+    def resolve_ref(self, ref_or_seq: str | int) -> dict[str, Any] | None:
+        """Resolve a full ref, sequence number, or commit prefix to a checkpoint entry."""
+
+        entries = self.list()
+        if isinstance(ref_or_seq, int):
+            return next((item for item in entries if item["seq"] == ref_or_seq), None)
+        cleaned = str(ref_or_seq or "").strip()
+        if not cleaned:
+            return None
+        for item in entries:
+            if item["ref"] == cleaned:
+                return item
+        if cleaned.isdigit():
+            target_seq = int(cleaned)
+            return next((item for item in entries if item["seq"] == target_seq), None)
+        if len(cleaned) >= 7:
+            commit_matches = [item for item in entries if str(item["commit"]).startswith(cleaned)]
+            if len(commit_matches) == 1:
+                return commit_matches[0]
+        return None
+
+    def restore_checkpoint(self, ref_or_seq: str | int) -> CheckpointRestoreResult:
+        """Restore worktree and index state from a checkpoint and return structured status.
 
         HEAD does not move. Tracked paths in HEAD are restored into index+worktree;
         checkpoint files that were untracked in HEAD are written only to the
@@ -550,9 +639,14 @@ class CheckpointManager:
         retain their current contents and index entries.
         """
 
-        valid = [item["ref"] for item in self.list()]
-        if ref not in valid:
-            raise CheckpointError(f"unknown checkpoint ref: {ref}")
+        entry = self.resolve_ref(ref_or_seq)
+        if entry is None:
+            raise CheckpointError(f"unknown checkpoint ref: {ref_or_seq}")
+        ref = str(entry["ref"])
+        commit = str(entry["commit"])
+        seq = int(entry["seq"])
+        label = str(entry.get("label", ""))
+
         head = self._head_commit()
         head_paths: set[str] = set()
         if head:
@@ -560,7 +654,7 @@ class CheckpointManager:
             if head_listing.returncode != 0:
                 raise CheckpointError(f"restore HEAD listing failed: {_err(head_listing)}")
             head_paths = {
-                entry.split("\t", 1)[1] for entry in _split_nul(head_listing.stdout)
+                entry_line.split("\t", 1)[1] for entry_line in _split_nul(head_listing.stdout)
             }
         tracked = self._git("ls-files", "-z", "--full-name", "--", ":/")
         untracked = self._git(
@@ -571,8 +665,8 @@ class CheckpointManager:
             if listing.returncode != 0:
                 raise CheckpointError(f"restore file listing failed: {_err(listing)}")
         source_modes: dict[str, str] = {}
-        for entry in _split_nul(snapshot.stdout):
-            metadata, path = entry.split("\t", 1)
+        for snap_entry in _split_nul(snapshot.stdout):
+            metadata, path = snap_entry.split("\t", 1)
             source_modes[path] = metadata.split()[0]
         tracked_paths = set(_split_nul(tracked.stdout))
         untracked_paths = set(_split_nul(untracked.stdout))
@@ -587,15 +681,26 @@ class CheckpointManager:
             if not is_secret_path(path)
         }
         if not paths:
-            return f"restored {ref}: no unprotected files (HEAD unchanged)"
+            message = f"restored {ref}: no unprotected files (HEAD unchanged)"
+            return CheckpointRestoreResult(
+                ref=ref,
+                commit=commit,
+                seq=seq,
+                label=label,
+                restored_tracked=0,
+                restored_untracked=0,
+                removed_tracked=0,
+                removed_untracked=0,
+                message=message,
+            )
 
         def check_directory(directory: Path) -> None:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    child = Path(entry.path)
+            with os.scandir(directory) as dir_entries:
+                for dir_entry in dir_entries:
+                    child = Path(dir_entry.path)
                     if is_secret_path(child.relative_to(top)):
                         raise CheckpointError(f"restore would displace protected path: {child}")
-                    if entry.is_dir(follow_symlinks=False):
+                    if dir_entry.is_dir(follow_symlinks=False):
                         check_directory(child)
 
         # A literal file path can still replace a whole directory, including
@@ -691,7 +796,29 @@ class CheckpointManager:
             if restored_wt.returncode != 0:
                 raise CheckpointError(f"restore worktree failed: {_err(restored_wt)}")
 
-        return f"restored {ref} into index+worktree (HEAD unchanged)"
+        # Invalidate shadow-index caches because the worktree and index changed.
+        self._shadow_entries = None
+        self._non_head_paths.clear()
+        self._stat_cache.clear()
+        self.last = None
+
+        message = f"restored {ref} into index+worktree (HEAD unchanged)"
+        return CheckpointRestoreResult(
+            ref=ref,
+            commit=commit,
+            seq=seq,
+            label=label,
+            restored_tracked=len(present_tracked),
+            restored_untracked=len(present_untracked),
+            removed_tracked=len(added_tracked),
+            removed_untracked=len(added_untracked),
+            message=message,
+        )
+
+    def restore(self, ref: str) -> str:
+        """Restore worktree and index state from a checkpoint."""
+
+        return self.restore_checkpoint(ref).message
 
     def prune_to(self, keep: int) -> int:
         entries = self.list()

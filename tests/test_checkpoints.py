@@ -528,3 +528,76 @@ def test_skip_if_unchanged_large_untracked_exclusion_and_delete_all(git_repo: Pa
     assert manager.delete_all() == 2
     assert manager.list() == []
     assert len(other.list()) == 1
+
+
+def test_list_populates_labels_and_timestamps_from_commit_subject(git_repo: Path) -> None:
+    manager = CheckpointManager(git_repo, "sess-labels")
+    (git_repo / "base.txt").write_text("turn 1\n")
+    first = manager.capture("Fix auth\nmultiline label")
+    assert first is not None
+    (git_repo / "base.txt").write_text("turn 2\n")
+    second = manager.capture("")
+    assert second is not None
+
+    # Re-open from a fresh manager to verify labels persist in git commit subjects.
+    reloaded = CheckpointManager(git_repo, "sess-labels")
+    entries = reloaded.list()
+    assert len(entries) == 2
+    assert entries[0]["label"] == "Fix auth multiline label"
+    assert "Fix auth multiline label" in entries[0]["subject"]
+    assert entries[0]["timestamp"] > 0
+    assert entries[1]["label"] == ""
+    assert entries[1]["subject"] == "noah-code checkpoint 00000002"
+
+
+def test_restore_checkpoint_specific_ref_returns_structured_status_and_resets_cache(
+    git_repo: Path,
+) -> None:
+    from noah_code.checkpoints import CheckpointRestoreResult
+
+    manager = CheckpointManager(git_repo, "sess-structured")
+    (git_repo / "base.txt").write_text("state one\n")
+    (git_repo / "draft.txt").write_text("draft one\n")
+    cp1 = manager.capture("checkpoint one")
+    assert cp1 is not None
+
+    (git_repo / "base.txt").write_text("state two\n")
+    (git_repo / "later.txt").write_text("created in turn 2\n")
+    cp2 = manager.capture("checkpoint two")
+    assert cp2 is not None
+
+    (git_repo / "base.txt").write_text("state three\n")
+    cp3 = manager.capture("checkpoint three")
+    assert cp3 is not None
+
+    # Resolve by full ref, numeric sequence, and commit prefix.
+    assert manager.resolve_ref(cp1["ref"]) is not None
+    assert manager.resolve_ref(1) is not None
+    assert manager.resolve_ref("00000002") is not None
+    assert manager.resolve_ref(cp3["commit"][:10]) is not None
+    assert manager.resolve_ref("999") is None
+
+    # Restore specifically back to checkpoint 1 (not just latest).
+    result = manager.restore_checkpoint(cp1["ref"])
+    assert isinstance(result, CheckpointRestoreResult)
+    assert result.ok is True
+    assert result.ref == cp1["ref"]
+    assert result.seq == 1
+    assert result.label == "checkpoint one"
+    assert result.restored_tracked >= 1
+    assert result.restored_untracked >= 1
+    assert result.removed_untracked >= 1
+    assert "HEAD unchanged" in result.message
+    payload = result.to_dict()
+    assert payload["ok"] is True and payload["label"] == "checkpoint one"
+
+    assert (git_repo / "base.txt").read_text() == "state one\n"
+    assert (git_repo / "draft.txt").read_text() == "draft one\n"
+    assert not (git_repo / "later.txt").exists()
+
+    # Subsequent capture with skip_if_unchanged=True must not falsely reuse cp3's cache.
+    cp4 = manager.capture("after restore", skip_if_unchanged=True)
+    assert cp4 is not None
+    assert cp4["ref"] != cp3["ref"]
+    assert _show(git_repo, cp4["ref"], "base.txt").stdout == "state one\n"
+    assert _show(git_repo, cp4["ref"], "later.txt").returncode != 0

@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -359,10 +360,51 @@ class SessionStore:
     def fork(self, session_id: str, workspace: Workspace) -> SessionMeta:
         """Clone a session's SQLite history and undo journal into a new session."""
 
+        return self.fork_at(session_id, workspace=workspace)
+
+    def fork_at(
+        self,
+        session_id: str,
+        before_event_order: int | None = None,
+        *,
+        up_to_event_order: int | None = None,
+        workspace: Workspace | None = None,
+        title: str | None = None,
+    ) -> SessionMeta:
+        """Clone a session into a new session, optionally keeping history strictly up to a cutoff.
+
+        Args:
+            session_id: Existing source session id.
+            before_event_order: If given, retain only events with
+                ``insertion_order < before_event_order``.
+            up_to_event_order: If given, retain only events with
+                ``insertion_order <= up_to_event_order``.
+            workspace: Optional workspace to validate/rebind against. When
+                omitted, retains the source session's workspace metadata.
+            title: Optional explicit title for the forked session.
+        """
+
         import shutil
 
+        if before_event_order is not None and up_to_event_order is not None:
+            raise ValueError("specify either before_event_order or up_to_event_order, not both")
+        if before_event_order is not None and before_event_order < 0:
+            raise ValueError("before_event_order must be non-negative")
+        if up_to_event_order is not None and up_to_event_order < 0:
+            raise ValueError("up_to_event_order must be non-negative")
+
+        trimmed = before_event_order is not None or up_to_event_order is not None
         source_meta = self.load_meta(session_id)
-        rebound = self.workspace_for_resume(source_meta, workspace)
+        if workspace is not None:
+            rebound = self.workspace_for_resume(source_meta, workspace)
+            workspace_path = str(rebound.root)
+            workspace_identity = rebound.identity
+            repo_id = source_meta.repo_id or repo_id_for(rebound.root)
+        else:
+            workspace_path = source_meta.workspace_path
+            workspace_identity = source_meta.workspace_identity
+            repo_id = source_meta.repo_id
+
         new_id = uuid.uuid4().hex[:12]
         dest_dir = self._session_path(new_id)
         dest_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -376,40 +418,52 @@ class SessionStore:
                     contextlib.closing(sqlite3.connect(dst_db, timeout=5.0)) as dst_conn,
                 ):
                     src_conn.backup(dst_conn)
+                    if trimmed:
+                        _prune_forked_database(
+                            dst_conn,
+                            before_event_order=before_event_order,
+                            up_to_event_order=up_to_event_order,
+                        )
                 dst_db.chmod(0o600)
 
-            src_journal = self._journal_path(session_id)
-            if src_journal.is_file():
-                self._atomic_write_json(
-                    self._journal_path(new_id),
-                    src_journal.read_text(encoding="utf-8"),
-                )
+            if not trimmed:
+                src_journal = self._journal_path(session_id)
+                if src_journal.is_file():
+                    self._atomic_write_json(
+                        self._journal_path(new_id),
+                        src_journal.read_text(encoding="utf-8"),
+                    )
 
-            src_blobs = self.blob_dir(session_id)
-            if src_blobs.is_dir():
-                dst_blobs = self.blob_dir(new_id)
-                dst_blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
-                for blob in src_blobs.iterdir():
-                    if blob.is_file():
-                        target_blob = dst_blobs / blob.name
-                        shutil.copy2(blob, target_blob)
-                        target_blob.chmod(0o600)
+                src_blobs = self.blob_dir(session_id)
+                if src_blobs.is_dir():
+                    dst_blobs = self.blob_dir(new_id)
+                    dst_blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    for blob in src_blobs.iterdir():
+                        if blob.is_file():
+                            target_blob = dst_blobs / blob.name
+                            shutil.copy2(blob, target_blob)
+                            target_blob.chmod(0o600)
 
+            resolved_title = (
+                re.sub(r"[\x00-\x1f\x7f]+", " ", title).strip()[:60]
+                if title is not None and title.strip()
+                else f"{source_meta.title} (fork)"[:60]
+            )
             now = time.time()
             forked = SessionMeta(
                 session_id=new_id,
-                workspace_path=str(rebound.root),
-                workspace_identity=rebound.identity,
-                title=f"{source_meta.title} (fork)"[:60],
+                workspace_path=workspace_path,
+                workspace_identity=workspace_identity,
+                title=resolved_title,
                 mode=source_meta.mode,
                 model=source_meta.model,
                 reasoning_effort=source_meta.reasoning_effort,
                 created_at=now,
                 updated_at=now,
                 permission_rules=list(source_meta.permission_rules),
-                journal=dict(source_meta.journal),
+                journal={} if trimmed else dict(source_meta.journal),
                 todos=dict(source_meta.todos),
-                repo_id=source_meta.repo_id or repo_id_for(rebound.root),
+                repo_id=repo_id,
                 worktree_name=source_meta.worktree_name,
             )
             self.save_meta(forked)
@@ -670,6 +724,405 @@ class SessionStore:
                     os.utime(session_path, ns=orig_dir_ns)
 
         return _format_preview_snippet(snippet, max_chars=max_chars)
+
+    def load_all_events(self, session_id: str) -> list[SessionEventRecord]:
+        """Read all valid persisted events for ``session_id`` in chronological order."""
+
+        session_path = self._session_path(session_id)
+        db_path = session_path / "session.db"
+        if not db_path.is_file():
+            return []
+
+        orig_dir_ns: tuple[int, int] | None = None
+        with contextlib.suppress(OSError):
+            dir_stat = session_path.stat()
+            orig_dir_ns = (dir_stat.st_atime_ns, dir_stat.st_mtime_ns)
+
+        has_wal = (session_path / "session.db-wal").exists()
+        uri = (
+            f"{db_path.resolve().as_uri()}?mode=ro"
+            if has_wal
+            else f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        )
+        query = (
+            "SELECT insertion_order, event_id, event_type, data FROM events "
+            "WHERE json_valid(data) AND json_type(data) = 'object' "
+            "ORDER BY insertion_order ASC"
+        )
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+                rows = conn.execute(query).fetchall()
+        except sqlite3.Error as exc:
+            raise SessionError(f"cannot read history for session {session_id}: {exc}") from exc
+        finally:
+            if orig_dir_ns is not None:
+                with contextlib.suppress(OSError):
+                    os.utime(session_path, ns=orig_dir_ns)
+
+        records: list[SessionEventRecord] = []
+        for insertion_order, event_id, event_type, raw_data in rows:
+            try:
+                payload = json.loads(raw_data)
+            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            records.append(
+                SessionEventRecord(
+                    insertion_order=int(insertion_order),
+                    event_id=str(event_id),
+                    event_type=str(event_type),
+                    payload=payload,
+                )
+            )
+        return records
+
+    def _session_checkpoints(self, meta: SessionMeta) -> list[dict[str, Any]]:
+        if not meta.workspace_path:
+            return []
+        ws_dir = Path(meta.workspace_path)
+        if not ws_dir.is_dir():
+            return []
+        from noah_code.checkpoints import CheckpointManager
+
+        with contextlib.suppress(Exception):
+            manager = CheckpointManager(ws_dir, meta.session_id)
+            if manager.available():
+                return manager.list()
+        return []
+
+    def export_session_data(self, session_id: str) -> dict[str, Any]:
+        """Build a structured, JSON-serializable export snapshot of a session."""
+
+        meta = self.load_meta(session_id)
+        events = self.load_all_events(session_id)
+        messages: list[dict[str, Any]] = []
+        for record in events:
+            entry = _record_to_export_message(record)
+            if entry is not None:
+                messages.append(entry)
+        checkpoints = self._session_checkpoints(meta)
+        return {
+            "schema_version": 1,
+            "exported_at": _format_iso_ts(time.time()),
+            "session": {
+                "session_id": meta.session_id,
+                "title": meta.title,
+                "workspace_path": meta.workspace_path,
+                "workspace_identity": meta.workspace_identity,
+                "mode": meta.mode,
+                "model": meta.model,
+                "reasoning_effort": meta.reasoning_effort,
+                "created_at": meta.created_at,
+                "updated_at": meta.updated_at,
+                "created_at_iso": _format_iso_ts(meta.created_at),
+                "updated_at_iso": _format_iso_ts(meta.updated_at),
+                "repo_id": meta.repo_id,
+                "worktree_name": meta.worktree_name,
+            },
+            "messages": messages,
+            "events": [
+                {
+                    "insertion_order": rec.insertion_order,
+                    "event_id": rec.event_id,
+                    "event_type": rec.event_type,
+                    "payload": rec.payload,
+                }
+                for rec in events
+            ],
+            "checkpoints": checkpoints,
+        }
+
+    def export_session_json(self, session_id: str, *, indent: int = 2) -> str:
+        """Export a session's metadata, messages, events, and checkpoints as JSON."""
+
+        return json.dumps(
+            self.export_session_data(session_id),
+            indent=indent,
+            ensure_ascii=False,
+        )
+
+    def export_session_markdown(
+        self,
+        session_id: str,
+        *,
+        include_tool_calls: bool = True,
+    ) -> str:
+        """Export a session's conversation and checkpoints as clean Markdown."""
+
+        data = self.export_session_data(session_id)
+        sess = data["session"]
+        messages: list[dict[str, Any]] = data["messages"]
+        checkpoints: list[dict[str, Any]] = data["checkpoints"]
+
+        lines: list[str] = [
+            f"# {sess['title']}",
+            "",
+            f"- **Session ID**: `{sess['session_id']}`",
+            f"- **Model**: `{sess['model']}`",
+            f"- **Mode**: `{sess['mode']}`",
+            f"- **Workspace**: `{sess['workspace_path']}`",
+            f"- **Created**: {sess['created_at_iso']}",
+            f"- **Updated**: {sess['updated_at_iso']}",
+            "",
+            "---",
+            "",
+        ]
+
+        rendered_any = False
+        for item in messages:
+            role = str(item.get("role", ""))
+            content = str(item.get("content", "") or "").rstrip()
+            if role == "tool" and not include_tool_calls:
+                continue
+            rendered_any = True
+            ts_str = str(item.get("timestamp_iso", "") or "")
+            ts_suffix = f" ({ts_str})" if ts_str else ""
+            if role == "user":
+                lines.append(f"## User{ts_suffix}")
+                lines.append("")
+                lines.append(content)
+                lines.append("")
+            elif role == "assistant":
+                lines.append(f"## Assistant{ts_suffix}")
+                lines.append("")
+                lines.append(content)
+                lines.append("")
+            elif role == "summary":
+                lines.append(f"## Summary{ts_suffix}")
+                lines.append("")
+                lines.append(content)
+                lines.append("")
+            elif role == "error":
+                lines.append(f"## Error{ts_suffix}")
+                lines.append("")
+                lines.append(f"```text\n{content}\n```")
+                lines.append("")
+            elif role == "tool":
+                tool_name = str(item.get("tool", "tool") or "tool")
+                status = str(item.get("status", "recorded") or "recorded")
+                lines.append(f"> **Tool `{tool_name}`** · {status}{ts_suffix}")
+                if content:
+                    snippet_lines = content.splitlines()[:12]
+                    for sline in snippet_lines:
+                        lines.append(f"> {sline}")
+                    if len(content.splitlines()) > 12:
+                        lines.append("> …")
+                lines.append("")
+
+        if not rendered_any:
+            lines.append("_No conversation messages recorded._")
+            lines.append("")
+
+        if checkpoints:
+            lines.append("---")
+            lines.append("")
+            lines.append("## Checkpoints")
+            lines.append("")
+            for cp in checkpoints:
+                seq = cp.get("seq", 0)
+                commit = str(cp.get("commit", ""))[:12]
+                label = str(cp.get("label", "") or "")
+                ref = str(cp.get("ref", ""))
+                suffix = f" — {label}" if label else ""
+                lines.append(f"- `#{seq}` `{commit}` `{ref}`{suffix}")
+            lines.append("")
+
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def _prune_forked_database(
+    conn: sqlite3.Connection,
+    *,
+    before_event_order: int | None = None,
+    up_to_event_order: int | None = None,
+) -> None:
+    """Trim events past the requested cutoff and keep active_tags/snapshots consistent."""
+
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    with conn:
+        if "events" in tables:
+            if before_event_order is not None:
+                conn.execute(
+                    "DELETE FROM events WHERE insertion_order >= ?",
+                    (before_event_order,),
+                )
+            elif up_to_event_order is not None:
+                conn.execute(
+                    "DELETE FROM events WHERE insertion_order > ?",
+                    (up_to_event_order,),
+                )
+        if "active_tags" in tables and "events" in tables:
+            conn.execute("DELETE FROM active_tags WHERE tag NOT IN (SELECT tag FROM events)")
+            remaining_tags = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT tag FROM active_tags ORDER BY position ASC"
+                ).fetchall()
+            ]
+            conn.execute("DELETE FROM active_tags")
+            conn.executemany(
+                "INSERT INTO active_tags(position, tag) VALUES (?, ?)",
+                list(enumerate(remaining_tags)),
+            )
+        if "snapshots" in tables:
+            # Drop snapshots captured at later turns so resuming the fork replays
+            # only the retained events instead of restoring future agent state.
+            conn.execute("DELETE FROM snapshots")
+
+
+def _format_iso_ts(raw_ts: Any) -> str:
+    if raw_ts is None or raw_ts == "":
+        return ""
+    if isinstance(raw_ts, (int, float)):
+        if raw_ts <= 0:
+            return ""
+        try:
+            return datetime.fromtimestamp(float(raw_ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
+            return ""
+    if isinstance(raw_ts, str):
+        return raw_ts.strip()
+    return ""
+
+
+def _parse_event_timestamp(payload: dict[str, Any]) -> float:
+    for key in ("timestamp", "created_at"):
+        val = payload.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            with contextlib.suppress(ValueError):
+                return datetime.fromisoformat(raw).timestamp()
+    return 0.0
+
+
+def extract_user_prompt(record: SessionEventRecord) -> str:
+    """Extract the user-authored prompt text from a persisted session event, if any."""
+
+    etype = record.event_type
+    payload = record.payload
+    if etype == "Task":
+        prompt = str(payload.get("prompt", "") or "").strip()
+        if prompt and not prompt.startswith("## Task: handle"):
+            return prompt
+        return ""
+    if etype == "QueueOutput" and "user_messages" in str(payload.get("source", "")):
+        val = payload.get("value") or payload.get("value_preview") or ""
+        return val.strip() if isinstance(val, str) else ""
+    if etype == "Notification" and "user" in str(payload.get("source", "")).lower():
+        return str(payload.get("description", "") or "").strip()
+    if etype == "PythonOutput":
+        meta = payload.get("metadata")
+        if isinstance(meta, dict) and meta.get("prefill_type") == "inspect_inputs":
+            return _extract_prefill_user_message(str(payload.get("stdout", "") or ""))
+    return ""
+
+
+def _record_to_export_message(record: SessionEventRecord) -> dict[str, Any] | None:
+    payload = record.payload
+    etype = record.event_type
+    ts = _parse_event_timestamp(payload)
+    ts_iso = _format_iso_ts(ts)
+
+    user_prompt = extract_user_prompt(record)
+    if user_prompt:
+        return {
+            "insertion_order": record.insertion_order,
+            "event_id": record.event_id,
+            "role": "user",
+            "content": user_prompt,
+            "timestamp": ts,
+            "timestamp_iso": ts_iso,
+        }
+    if etype in {"Message", "AgentMessage", "AssistantEvent", "TextOnlyReply"}:
+        content = str(payload.get("content", "") or "").strip()
+        if not content:
+            return None
+        return {
+            "insertion_order": record.insertion_order,
+            "event_id": record.event_id,
+            "role": "assistant",
+            "content": content,
+            "timestamp": ts,
+            "timestamp_iso": ts_iso,
+        }
+    if etype == "Summary":
+        content = str(payload.get("content", "") or payload.get("summary", "") or "").strip()
+        if not content:
+            return None
+        return {
+            "insertion_order": record.insertion_order,
+            "event_id": record.event_id,
+            "role": "summary",
+            "content": content,
+            "timestamp": ts,
+            "timestamp_iso": ts_iso,
+        }
+    if etype == "Error":
+        content = str(payload.get("content", "") or "").strip()
+        if not content:
+            return None
+        return {
+            "insertion_order": record.insertion_order,
+            "event_id": record.event_id,
+            "role": "error",
+            "content": content,
+            "timestamp": ts,
+            "timestamp_iso": ts_iso,
+        }
+    if etype == "ToolCallEvent":
+        tool_name = str(payload.get("name", "tool") or "tool")
+        result = payload.get("result")
+        status = "recorded"
+        if isinstance(result, dict):
+            status = str(result.get("result_status", "complete") or "complete").lower()
+        arguments = payload.get("arguments")
+        snippet = ""
+        if isinstance(arguments, dict):
+            if "code" in arguments and isinstance(arguments["code"], str):
+                snippet = arguments["code"].strip()
+            elif arguments:
+                snippet = json.dumps(arguments, ensure_ascii=False)
+        return {
+            "insertion_order": record.insertion_order,
+            "event_id": record.event_id,
+            "role": "tool",
+            "tool": tool_name,
+            "status": status,
+            "content": snippet,
+            "timestamp": ts,
+            "timestamp_iso": ts_iso,
+        }
+    return None
+
+
+def export_session_markdown(
+    store: SessionStore,
+    session_id: str,
+    *,
+    include_tool_calls: bool = True,
+) -> str:
+    """Convenience wrapper around ``SessionStore.export_session_markdown``."""
+
+    return store.export_session_markdown(session_id, include_tool_calls=include_tool_calls)
+
+
+def export_session_json(
+    store: SessionStore,
+    session_id: str,
+    *,
+    indent: int = 2,
+) -> str:
+    """Convenience wrapper around ``SessionStore.export_session_json``."""
+
+    return store.export_session_json(session_id, indent=indent)
 
 
 def _extract_prefill_user_message(stdout: str) -> str:
