@@ -331,7 +331,14 @@ class BudgetedLLM(UnifiedLLM):
                 else remaining
             )
 
-    async def acall(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    def _media_recovery_attempts(self) -> int:
+        # Delegate rejected-media recovery to the wrapped client so budget
+        # accounting runs once per completed response.
+        return 0
+
+    async def _acall_once(
+        self, messages: list[dict], tools=None, output_model=None, **kwargs
+    ) -> Any:
         async with self._guard._async_provider_lock:
             self._guard.enforce()
             self._observe_prefix(messages, route=kwargs.get("prompt_cache_key"))
@@ -367,7 +374,7 @@ class BudgetedLLM(UnifiedLLM):
             self._guard.enforce()
         return response
 
-    def call(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    def _call_once(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
         with self._guard._provider_lock:
             self._guard.enforce()
             self._observe_prefix(messages, route=kwargs.get("prompt_cache_key"))
@@ -467,13 +474,19 @@ class _PrefixObserverOnly(UnifiedLLM):
             return get_limits(overrides, fallback_reserve=fallback_reserve)
         return super().get_context_limits(overrides, fallback_reserve=fallback_reserve)
 
-    async def acall(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    def _media_recovery_attempts(self) -> int:
+        # Delegate rejected-media recovery to the wrapped client.
+        return 0
+
+    async def _acall_once(
+        self, messages: list[dict], tools=None, output_model=None, **kwargs
+    ) -> Any:
         self._observer.observe_prefix(messages, route=kwargs.get("prompt_cache_key"))
         response = await self._inner.acall(messages, tools=tools, output_model=output_model, **kwargs)
         _usage_from_response(response)  # stamp cost_usd for NOOA's LLMComplete telemetry
         return response
 
-    def call(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    def _call_once(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
         self._observer.observe_prefix(messages, route=kwargs.get("prompt_cache_key"))
         response = self._inner.call(messages, tools=tools, output_model=output_model, **kwargs)
         _usage_from_response(response)  # stamp cost_usd for NOOA's LLMComplete telemetry

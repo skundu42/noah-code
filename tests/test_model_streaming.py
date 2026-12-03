@@ -315,9 +315,19 @@ def test_collector_seam_rejects_unaudited_nooa(monkeypatch):
     from noah_code import nooa_compat
 
     monkeypatch.setattr(nooa_compat, "_stream_observer_installed", False)
-    monkeypatch.setattr(nooa_compat, "version", lambda name: "0.0.11")
-    with pytest.raises(RuntimeError, match="audited nooa"):
+    monkeypatch.setattr(nooa_compat, "_responses_stream_observer_installed", False)
+    monkeypatch.setattr(nooa_compat, "_cell_indent_installed", False)
+    monkeypatch.setattr(nooa_compat, "version", lambda name: "0.0.12")
+    with pytest.raises(RuntimeError, match="audited nooa==0.0.13"):
         nooa_compat.install_completion_stream_observer(lambda response: response)
+    with pytest.raises(RuntimeError, match="audited nooa==0.0.13"):
+        nooa_compat.install_responses_stream_observer(lambda raw: raw, _noop_async_collector)
+    with pytest.raises(RuntimeError, match="audited nooa==0.0.13"):
+        nooa_compat.install_cell_literal_preservation()
+
+
+async def _noop_async_collector(raw: Any) -> Any:
+    return raw
 
 
 def test_parse_failure_emits_error_instead_of_finish(monkeypatch):

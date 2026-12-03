@@ -1153,30 +1153,41 @@ class ConversationalReplyLLM(UnifiedLLM):
             return get_limits(overrides, fallback_reserve=fallback_reserve)
         return super().get_context_limits(overrides, fallback_reserve=fallback_reserve)
 
+    def _media_recovery_attempts(self) -> int:
+        # Delegate rejected-media recovery to the wrapped client.
+        return 0
+
     def _coerce(self, response: Any, tools: Any) -> Any:
         if not _codeact_session(tools) or nooa_compat.in_summary_fork():
             return response
-        truncated_without_tools = (
-            getattr(response, "finish_reason", None) == "length"
-            and not getattr(response, "tool_calls", None)
-        )
-        response = recover_empty_truncated_response(response)
-        response = recover_truncated_prose_response(response)
-        if truncated_without_tools:
+        recovered_empty = recover_empty_truncated_response(response)
+        if recovered_empty is not response:
+            # Empty finish_reason="length" turns (e.g. reasoning models that
+            # exhausted output tokens before emitting visible text) route
+            # through Noah's explicit empty-output recovery notice and the
+            # text-only retry counter.
             return (
-                response.model_copy(update={"finish_reason": "stop"})
-                if hasattr(response, "model_copy")
-                else response
+                recovered_empty.model_copy(update={"finish_reason": "stop"})
+                if hasattr(recovered_empty, "model_copy")
+                else recovered_empty
             )
+        response = recover_truncated_prose_response(response)
+        if getattr(response, "finish_reason", None) == "length":
+            # Preserve finish_reason="length" so NOOA 0.0.13's native CodeAct
+            # length auto-continuation (MAX_LENGTH_RECOVERIES=2) runs and
+            # records length-continuation metrics before failing.
+            return response
         return coerce_text_only_response(response)
 
-    async def acall(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    async def _acall_once(
+        self, messages: list[dict], tools=None, output_model=None, **kwargs
+    ) -> Any:
         response = await self._inner.acall(
             messages, tools=tools, output_model=output_model, **kwargs
         )
         return self._coerce(response, tools)
 
-    def call(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
+    def _call_once(self, messages: list[dict], tools=None, output_model=None, **kwargs) -> Any:
         response = self._inner.call(messages, tools=tools, output_model=output_model, **kwargs)
         return self._coerce(response, tools)
 

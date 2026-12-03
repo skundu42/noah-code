@@ -1,7 +1,7 @@
 """Single seam for NOOA internals that have no public API yet.
 
 Every private-attribute reach-through into the framework lives here so an
-upgrade only requires auditing this one module. Pinned upstream: nooa==0.0.12.
+upgrade only requires auditing this one module. Pinned upstream: nooa==0.0.13.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def _indent_cell_preserving_literals(code: str, prefix: str) -> str:
 
 
 def install_cell_literal_preservation() -> None:
-    """Patch NOOA 0.0.12's sandbox-only textual indentation defect once.
+    """Patch NOOA 0.0.13's sandbox-only textual indentation defect once.
 
     Install in the parent before Linux forks and in the macOS spawned worker
     before OS guards. The in-process actor already uses token-aware indentation.
@@ -60,8 +60,8 @@ def install_cell_literal_preservation() -> None:
     with _stream_install_lock:
         if _cell_indent_installed:
             return
-        if version("nooa") != "0.0.12":
-            raise RuntimeError("cell literal preservation requires audited nooa==0.0.12")
+        if version("nooa") != "0.0.13":
+            raise RuntimeError("cell literal preservation requires audited nooa==0.0.13")
         from nooa.runtime.sandbox import cell_core
 
         if tuple(inspect.signature(cell_core._indent).parameters) != ("code", "prefix"):
@@ -73,7 +73,7 @@ def install_cell_literal_preservation() -> None:
 def install_completion_stream_observer(observer: Callable[[Any], Any]) -> None:
     """Observe NOOA's completion iterators without replacing its response parser.
 
-    NOOA 0.0.12 exposes no per-chunk callback. Its two collectors are the narrow
+    NOOA 0.0.13 exposes no per-chunk callback. Its two collectors are the narrow
     interception point: the observer returns the same response or a transparent
     iterator, and the original collector still assembles usage and tool calls.
     Install once; the observer itself must use call-local context, never global
@@ -84,8 +84,8 @@ def install_completion_stream_observer(observer: Callable[[Any], Any]) -> None:
     with _stream_install_lock:
         if _stream_observer_installed:
             return
-        if version("nooa") != "0.0.12":
-            raise RuntimeError("model streaming requires the audited nooa==0.0.12 collectors")
+        if version("nooa") != "0.0.13":
+            raise RuntimeError("model streaming requires the audited nooa==0.0.13 collectors")
         from nooa.unifiedllm import unifiedllm
 
         sync_collect = unifiedllm._collect_sync
@@ -148,8 +148,8 @@ def install_responses_stream_observer(
     with _stream_install_lock:
         if _responses_stream_observer_installed:
             return
-        if version("nooa") != "0.0.12":
-            raise RuntimeError("model streaming requires the audited nooa==0.0.12 collectors")
+        if version("nooa") != "0.0.13":
+            raise RuntimeError("model streaming requires the audited nooa==0.0.13 collectors")
         import litellm as real_litellm
         from nooa.unifiedllm import unifiedllm
 
@@ -248,6 +248,11 @@ def init_llm_wrapper(wrapper: Any, delegate: Any) -> None:
     object.__setattr__(wrapper, "reasoning_level", getattr(delegate, "reasoning_level", None))
     object.__setattr__(wrapper, "structured_output_mode", getattr(delegate, "structured_output_mode", None))
     object.__setattr__(wrapper, "media_inputs", getattr(delegate, "media_inputs", ()))
+    object.__setattr__(wrapper, "_media_exclusions", (None, set()))
+    retry_config = getattr(delegate, "retry_config", None)
+    if retry_config is not None and hasattr(retry_config, "model_copy"):
+        retry_config = retry_config.model_copy()
+    object.__setattr__(wrapper, "retry_config", retry_config)
     object.__setattr__(wrapper, "_context_window", getattr(delegate, "_context_window", None))
     object.__setattr__(
         wrapper,

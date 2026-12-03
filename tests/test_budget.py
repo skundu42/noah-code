@@ -340,17 +340,26 @@ async def test_parallel_subagent_calls_execute_concurrently_under_shared_budget(
 
 
 def test_init_llm_wrapper_preserves_context_window_and_route_metadata() -> None:
+    from nooa.unifiedllm.retry_config import RetryConfig as NooaRetryConfig
+
     from noah_code import nooa_compat
 
+    retry_cfg = NooaRetryConfig(max_retries=2, rate_limit_extra_retries=1)
     delegate = SimpleNamespace(
         model="openai/gpt-5",
         _context_window=272_000,
         _registry_context_route=("openai/gpt-5", {"api_base": "https://api.example"}, "responses"),
+        media_inputs=("image",),
+        retry_config=retry_cfg,
     )
     wrapper = SimpleNamespace()
     nooa_compat.init_llm_wrapper(wrapper, delegate)
     assert wrapper._context_window == 272_000
     assert wrapper._registry_context_route == delegate._registry_context_route
+    assert wrapper.media_inputs == ("image",)
+    assert wrapper._media_exclusions == (None, set())
+    assert wrapper.retry_config is not retry_cfg
+    assert wrapper.retry_config.max_retries == 2
 
 
 @pytest.mark.asyncio

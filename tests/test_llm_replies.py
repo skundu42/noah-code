@@ -433,3 +433,79 @@ async def test_native_claude_and_nested_skill_tool_calls_translate_in_codeact(
         await agent.close_tools()
     assert isinstance(result, Done)
     assert (tmp_path / "hello.py").read_text() == "GREETING = 'new'\n"
+
+
+@pytest.mark.asyncio
+async def test_conversational_wrapper_preserves_length_for_native_codeact_continuation(
+    tmp_path: Path,
+) -> None:
+    from nooa.events import Feedback
+    from nooa.interactive import Done
+    from nooa.strategies.codeact import LENGTH_CONTINUATION_NUDGE
+
+    from noah_code.agent import CodingAgent
+
+    partial = LLMResponse(
+        raw_response=None,
+        content="Partial analysis cut off at output limit.",
+        tool_calls=[],
+        finish_reason="length",
+        usage=None,
+    )
+    wrapper = ConversationalReplyLLM(FakeLLMClient([partial]))
+    tools = [SimpleNamespace(name="execute_python")]
+    coerced = await wrapper.acall([], tools=tools)
+    # Non-empty truncated prose preserves finish_reason="length" for NOOA 0.0.13 auto-continuation.
+    assert coerced.finish_reason == "length"
+    assert "Partial analysis cut off at output limit." in coerced.content
+
+    cut_off_tool = LLMResponse(
+        raw_response=None,
+        content="",
+        tool_calls=[ToolCall(id="tc-cut", name="execute_python", arguments='{"code": "x = 1')],
+        finish_reason="length",
+        usage=None,
+    )
+    tool_wrapper = ConversationalReplyLLM(FakeLLMClient([cut_off_tool]))
+    coerced_tool = await tool_wrapper.acall([], tools=tools)
+    assert coerced_tool.finish_reason == "length"
+
+    # End-to-end: NOOA 0.0.13's CodeActStrategy emits LENGTH_CONTINUATION_NUDGE and continues.
+    workspace = Workspace(root=tmp_path.resolve())
+    config = load_config(
+        workspace.root,
+        cli_overrides={
+            "session_dir": str(tmp_path / "sessions"),
+            "auto_approve": True,
+            "unsafe_inprocess_code_execution": True,
+            "summarization": {"policy": "none"},
+        },
+    )
+    model = FakeLLMClient(
+        scripted_responses=[
+            partial,
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-done",
+                        name="return_result",
+                        arguments=json.dumps({"explanation": "continued natively"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage=None,
+            ),
+        ]
+    )
+    agent = CodingAgent(workspace, config, llm=model)
+    try:
+        result = await agent.handle({"user_messages": ["Analyze and finish"]})
+        events = agent.event_manager.values()
+    finally:
+        await agent.close_tools()
+    assert isinstance(result, Done)
+    assert model.call_count == 2
+    feedbacks = [ev for ev in events if isinstance(ev, Feedback)]
+    assert any(LENGTH_CONTINUATION_NUDGE in str(ev.content) for ev in feedbacks)

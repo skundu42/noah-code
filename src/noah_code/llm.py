@@ -6,11 +6,13 @@ import asyncio
 import contextlib
 import email.utils
 import inspect
+import logging
 import math
 import os
 import random
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,8 +22,13 @@ from noah_code import nooa_compat
 from noah_code.config import REASONING_EFFORTS, RetryConfig
 from noah_code.model_catalog import ModelCapabilities, resolve_model_capabilities
 
+logger = logging.getLogger(__name__)
+
 _REASONING_LADDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 _REPLY_CAP_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_DEFAULT_MEDIA_RECOVERY_ATTEMPTS = 3
+_MEDIA_KINDS: tuple[str, ...] = ("image", "audio", "video", "pdf")
+_attempt_client: ContextVar[Any] = ContextVar("noah_resilient_attempt_client", default=None)
 
 
 def _adapt_reasoning_effort(normalized: str, supported: tuple[str, ...]) -> str | None:
@@ -278,9 +285,26 @@ def _extract_status_code(exc: BaseException) -> int | None:
         return None
 
 
+def is_media_rejection_error(exc: BaseException) -> bool:
+    """Return True when the provider explicitly rejected an attached media item."""
+
+    from nooa.unifiedllm.media_inputs import (
+        explicitly_rejected,
+        unsupported_attachment_format,
+    )
+
+    if unsupported_attachment_format(exc):
+        return True
+    return any(explicitly_rejected(exc, kind) for kind in _MEDIA_KINDS)
+
+
 def is_transient_llm_error(exc: BaseException) -> bool:
     """Classify failures which are safe to retry before a response exists."""
 
+    from nooa.unifiedllm.media_inputs import unsupported_attachment_format
+
+    if unsupported_attachment_format(exc):
+        return False
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
         return True
     status = _extract_status_code(exc)
@@ -297,6 +321,10 @@ def is_transient_llm_error(exc: BaseException) -> bool:
 def is_failover_llm_error(exc: BaseException) -> bool:
     """Classify non-transient model/provider failures that should immediately fail over."""
 
+    from nooa.unifiedllm.media_inputs import image_limit
+
+    if is_media_rejection_error(exc) or image_limit(exc) is not None:
+        return False
     status = _extract_status_code(exc)
     text = str(exc).lower()
     if status is not None:
@@ -312,6 +340,20 @@ def is_failover_llm_error(exc: BaseException) -> bool:
     if any(marker in text for marker in _HARD_NON_FAILOVER_MARKERS):
         return False
     return any(marker in text for marker in _FAILOVER_MARKERS)
+
+
+def _unwrap_llm(client: Any) -> Any:
+    """Follow ``_inner`` links to the concrete leaf LLM client."""
+
+    seen: set[int] = set()
+    current = client
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        nxt = getattr(current, "_inner", None)
+        if nxt is None:
+            return current
+        current = nxt
+    return current
 
 
 def _disable_inner_retries(client: Any) -> None:
@@ -384,6 +426,8 @@ class ResilientLLM(UnifiedLLM):
         *,
         fallbacks: Sequence[Any] = (),
         on_retry: Callable[[dict[str, Any]], None] | None = None,
+        on_media_recovery: Callable[[dict[str, Any]], None] | None = None,
+        media_recovery_attempts: int = _DEFAULT_MEDIA_RECOVERY_ATTEMPTS,
         cooldown_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -392,12 +436,55 @@ class ResilientLLM(UnifiedLLM):
             _disable_inner_retries(wrapped)
         self._config = config
         self._on_retry = on_retry
+        self._on_media_recovery = on_media_recovery
+        self._media_recovery_attempts_budget = max(0, int(media_recovery_attempts))
+        self._media_recovery_count = 0
         self._cooldown_seconds = max(0.0, float(cooldown_seconds))
         self._clock = clock
         self._active_index = 0
         self._cooldown_until: list[float] = [0.0] * len(self._clients)
         self._consecutive_failures: list[int] = [0] * len(self._clients)
         nooa_compat.init_llm_wrapper(self, primary)
+
+    @property
+    def media_recovery_count(self) -> int:
+        return self._media_recovery_count
+
+    def set_on_media_recovery(
+        self, callback: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._on_media_recovery = callback
+
+    def _media_recovery_attempts(self) -> int:
+        # Inner clients have retry_config.max_retries=0 so ResilientLLM owns
+        # retries; keep rejected-media recovery enabled at this wrapper layer.
+        return self._media_recovery_attempts_budget
+
+    def _exclude_rejected_media(
+        self,
+        messages: Any,
+        kwargs: dict[str, Any],
+        exc: Exception,
+        staged: list[tuple[set, Any]],
+    ) -> bool:
+        target = _attempt_client.get()
+        _attempt_client.set(None)
+        if target is None:
+            target = self.active_client
+        leaf = _unwrap_llm(target)
+        exclude = getattr(leaf, "_exclude_rejected_media", None)
+        if not callable(exclude):
+            return False
+        before = len(staged)
+        excluded = bool(exclude(messages, kwargs, exc, staged))
+        if excluded:
+            newly_staged = staged[before:]
+            first_key = newly_staged[0][1] if newly_staged else None
+            kind = str(first_key[0]) if isinstance(first_key, tuple) and first_key else "media"
+            replaced_count = len(newly_staged)
+            self._media_recovery_count += 1
+            self._report_media_recovery(target, kind, replaced_count, exc)
+        return excluded
 
     @property
     def active_client(self) -> Any:
@@ -460,7 +547,7 @@ class ResilientLLM(UnifiedLLM):
         duration = min(self._cooldown_seconds * factor, max(self._cooldown_seconds, 600.0))
         self._cooldown_until[client_index] = self._clock() + duration
 
-    async def acall(
+    async def _acall_once(
         self,
         messages: list[dict],
         tools: Any = None,
@@ -476,6 +563,7 @@ class ResilientLLM(UnifiedLLM):
             has_more_clients = position < len(candidates) - 1
             attempts = 1 if (is_probe and has_more_clients) else self._config.max_attempts
             for attempt in range(1, attempts + 1):
+                _attempt_client.set(client)
                 try:
                     call = client.acall(
                         messages,
@@ -487,9 +575,11 @@ class ResilientLLM(UnifiedLLM):
                         call,
                         timeout=self._config.request_timeout_seconds,
                     )
+                    _attempt_client.set(None)
                     self._mark_success(client_index)
                     return response
                 except asyncio.CancelledError:
+                    _attempt_client.set(None)
                     raise
                 except Exception as exc:  # noqa: BLE001 - provider exceptions vary
                     last_error = exc
@@ -497,14 +587,20 @@ class ResilientLLM(UnifiedLLM):
                     failover_only = (not transient) and is_failover_llm_error(exc)
                     if failover_only:
                         if not has_more_clients:
+                            if self._media_recovery_attempts_budget == 0:
+                                _attempt_client.set(None)
                             raise
                         self._trip_cooldown(client_index)
                         self._report_retry(client, attempt, client_index, 0.0, exc)
                         break
                     if not transient:
+                        if self._media_recovery_attempts_budget == 0:
+                            _attempt_client.set(None)
                         raise
                     final_attempt = attempt >= attempts
                     if final_attempt and not has_more_clients:
+                        if self._media_recovery_attempts_budget == 0:
+                            _attempt_client.set(None)
                         raise
                     delay = 0.0 if final_attempt else self._delay(attempt, exc)
                     self._report_retry(client, attempt, client_index, delay, exc)
@@ -516,7 +612,7 @@ class ResilientLLM(UnifiedLLM):
         assert last_error is not None
         raise last_error
 
-    def call(
+    def _call_once(
         self,
         messages: list[dict],
         tools: Any = None,
@@ -532,6 +628,7 @@ class ResilientLLM(UnifiedLLM):
             has_more_clients = position < len(candidates) - 1
             attempts = 1 if (is_probe and has_more_clients) else self._config.max_attempts
             for attempt in range(1, attempts + 1):
+                _attempt_client.set(client)
                 try:
                     response = client.call(
                         messages,
@@ -539,6 +636,7 @@ class ResilientLLM(UnifiedLLM):
                         output_model=output_model,
                         **call_kwargs,
                     )
+                    _attempt_client.set(None)
                     self._mark_success(client_index)
                     return response
                 except Exception as exc:  # noqa: BLE001 - provider exceptions vary
@@ -547,14 +645,20 @@ class ResilientLLM(UnifiedLLM):
                     failover_only = (not transient) and is_failover_llm_error(exc)
                     if failover_only:
                         if not has_more_clients:
+                            if self._media_recovery_attempts_budget == 0:
+                                _attempt_client.set(None)
                             raise
                         self._trip_cooldown(client_index)
                         self._report_retry(client, attempt, client_index, 0.0, exc)
                         break
                     if not transient:
+                        if self._media_recovery_attempts_budget == 0:
+                            _attempt_client.set(None)
                         raise
                     final_attempt = attempt >= attempts
                     if final_attempt and not has_more_clients:
+                        if self._media_recovery_attempts_budget == 0:
+                            _attempt_client.set(None)
                         raise
                     delay = 0.0 if final_attempt else self._delay(attempt, exc)
                     self._report_retry(client, attempt, client_index, delay, exc)
@@ -596,6 +700,28 @@ class ResilientLLM(UnifiedLLM):
                 "error": type(exc).__name__,
             }
         )
+
+    def _report_media_recovery(
+        self,
+        client: Any,
+        kind: str,
+        replaced_count: int,
+        exc: BaseException,
+    ) -> None:
+        if self._on_media_recovery is None:
+            return
+        try:
+            self._on_media_recovery(
+                {
+                    "model": str(getattr(client, "model", "unknown")),
+                    "kind": kind,
+                    "replaced_count": replaced_count,
+                    "total_recoveries": self._media_recovery_count,
+                    "error": type(exc).__name__,
+                }
+            )
+        except Exception:  # noqa: BLE001 - telemetry/UI hooks must never break a model call
+            logger.warning("Media recovery observer failed; model execution continues")
 
     def count_tokens(self, text: str) -> int:
         return self.active_client.count_tokens(text)

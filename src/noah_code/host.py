@@ -652,7 +652,6 @@ class AgentHost(HostCommandsMixin):
 
         agent._approvals.set_handler(self.ui.ask_approval)
         agent.ask.set_handler(self.ui.ask_questions)
-        agent._render_message = self._on_agent_message
         agent.ws.set_shell_chunk_handler(self._on_shell_chunk)
         agent.processes.set_lifecycle_handler(self._on_process_lifecycle)
         if getattr(agent, "task", None) is not None:
@@ -698,6 +697,14 @@ class AgentHost(HostCommandsMixin):
             self._usage,
             self._budget_guard,
             self._telemetry,
+        )
+        # NOOA 0.0.13 emits AgentMessage events from InteractiveAgent.message()
+        # instead of calling agent._render_message directly.
+        self._event_unsubs.append(
+            agent.event_manager.on(
+                "AgentMessage",
+                lambda event: self._on_agent_message(str(getattr(event, "content", "") or "")),
+            )
         )
 
         self._custom_commands = await asyncio.to_thread(

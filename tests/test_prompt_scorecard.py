@@ -56,7 +56,7 @@ class _PredictRecordingLLM(UnifiedLLM):
         super().__init__(model="gpt-4o-mini", context_window=128_000)
         self.requests: list[tuple[list[dict[str, Any]], Any, str]] = []
 
-    def call(
+    def _call_once(
         self,
         messages: list[dict[str, Any]],
         tools: Any = None,
@@ -65,7 +65,7 @@ class _PredictRecordingLLM(UnifiedLLM):
     ) -> LLMResponse:
         raise NotImplementedError("async only")
 
-    async def acall(
+    async def _acall_once(
         self,
         messages: list[dict[str, Any]],
         tools: Any = None,
@@ -131,7 +131,8 @@ async def test_initial_prompt_token_cache_and_accuracy_scorecard(tmp_path: Path)
     second_system = str(second_messages[0].get("content") or "")
     assert first_system == second_system
     assert first_cache_key == second_cache_key
-    assert first_cache_key.startswith(f"noah:{host.meta.session_id}-")
+    assert first_cache_key.startswith("nooa-")
+    assert len(first_cache_key) <= 64
 
     # Accuracy guard: compacting must not drop the operational and safety contract.
     for required in (
@@ -197,7 +198,7 @@ async def test_auxiliary_routes_are_compact_cacheable_and_history_isolated(tmp_p
     assert all(len(messages) == 2 for messages, _tools, _key in llm.requests)
 
     keys = [key for _messages, _tools, key in llm.requests]
-    assert keys[0].startswith("noah:session-a:aux:name_session-")
+    assert all(key.startswith("nooa-") and len(key) <= 64 for key in keys)
     assert keys[1] == keys[2]
     assert len({keys[0], keys[1], keys[3]}) == 3
 
@@ -232,5 +233,6 @@ async def test_auxiliary_routes_are_compact_cacheable_and_history_isolated(tmp_p
     assert len(forwarded_starts) == 1
     assert other.event_manager.keys() == []
     assert agent.event_manager.keys() == original_history
-    assert other_llm.requests[0][2].startswith("noah:session-b:aux:name_session-")
+    assert other_llm.requests[0][2].startswith("nooa-")
+    assert len(other_llm.requests[0][2]) <= 64
     assert other_llm.requests[0][2] != keys[0]

@@ -461,7 +461,7 @@ def _observe(raw: Any) -> Any:
     call = _call.get()
     counter = _chunk_counter.get()
     # OpenInference's LiteLLM instrumentation returns a plain generator,
-    # while NOOA 0.0.12 only recognizes CustomStreamWrapper as a stream.
+    # while NOOA 0.0.13 only recognizes CustomStreamWrapper as a stream.
     # Keep the provider iterator intact behind the collector-compatible facade.
     if not isinstance(raw, (CustomStreamWrapper, AsyncIterator, Iterator)):
         return raw
@@ -673,7 +673,11 @@ class StreamingLLM(UnifiedLLM):
         finally:
             _call.reset(token)
 
-    async def acall(
+    def _media_recovery_attempts(self) -> int:
+        # Delegate rejected-media recovery to the inner client (or outer ResilientLLM).
+        return 0
+
+    async def _acall_once(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         call_kwargs = dict(kwargs)
@@ -707,7 +711,7 @@ class StreamingLLM(UnifiedLLM):
                     messages, tools=tools, output_model=output_model, **retry_kwargs
                 )
 
-    def call(
+    def _call_once(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         call_kwargs = dict(kwargs)

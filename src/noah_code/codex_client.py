@@ -310,14 +310,14 @@ class CodexClient(UnifiedLLM):
         await self._reset_server()
         await super().aclose()
 
-    def call(
+    def _call_once(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(
-                self.acall(messages, tools=tools, output_model=output_model, **kwargs)
+                self._acall_once(messages, tools=tools, output_model=output_model, **kwargs)
             )
         raise RuntimeError("Use CodexClient.acall() inside an active event loop.")
 
@@ -332,7 +332,7 @@ class CodexClient(UnifiedLLM):
             raise CodexError("Connect your Codex account in Noah's provider setup first.")
         self._account_verified_server = server
 
-    async def acall(
+    async def _acall_once(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
         from nooa.unifiedllm import LLMResponse, ToolCall

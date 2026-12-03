@@ -56,7 +56,7 @@ def test_claude_sonnet_4_6_context_window_is_one_million() -> None:
 
     caps = resolve_model_capabilities("anthropic/claude-sonnet-4-6")
     assert caps.context_window == 1_000_000
-    assert caps.max_output_tokens == 64_000
+    assert caps.max_output_tokens == 128_000
     assert caps.client_type == "chat"
     assert caps.supports_reasoning is True
     assert caps.supported_reasoning_efforts == ("low", "medium", "high")

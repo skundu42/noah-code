@@ -471,3 +471,178 @@ def test_resilient_llm_sync_failover_on_unsupported_param_and_cooldown() -> None
     assert resilient.call([]) is ok2
     assert primary.calls == 1
     assert fallback.calls == 2
+
+
+def test_unsupported_attachment_format_and_media_rejections_bypass_retries_and_failover() -> None:
+    from noah_code.llm import is_media_rejection_error
+
+    unsupported_500 = _StatusError(
+        "Unsupported image format: svg+xml. Supported formats: [png, jpeg]", 500
+    )
+    generic_500 = _StatusError("internal server error", 500)
+    rejected_400 = _StatusError("This model does not support image input", 400)
+    rejected_422 = _StatusError("Invalid image data provided", 422)
+    image_limit_422 = _StatusError("Too many images: 7 (max 5)", 422)
+    generic_422 = _StatusError("unprocessable entity: invalid tool schema", 422)
+
+    assert is_media_rejection_error(unsupported_500) is True
+    assert is_transient_llm_error(unsupported_500) is False
+    assert is_failover_llm_error(unsupported_500) is False
+
+    assert is_media_rejection_error(generic_500) is False
+    assert is_transient_llm_error(generic_500) is True
+
+    assert is_media_rejection_error(rejected_400) is True
+    assert is_failover_llm_error(rejected_400) is False
+
+    assert is_media_rejection_error(rejected_422) is True
+    assert is_failover_llm_error(rejected_422) is False
+
+    assert is_failover_llm_error(image_limit_422) is False
+    assert is_failover_llm_error(generic_422) is True
+
+
+@pytest.mark.asyncio
+async def test_resilient_llm_recovers_rejected_media_without_retries_or_failover(
+    monkeypatch,
+) -> None:
+    import litellm
+    from nooa.unifiedllm import CompletionClient
+
+    from noah_code.llm_replies import wrap_conversational_replies
+    from noah_code.model_streaming import with_model_streaming
+
+    sent_payloads: list[list[dict]] = []
+
+    async def fake_acompletion(**kwargs):
+        sent_payloads.append(kwargs["messages"])
+        if len(sent_payloads) == 1:
+            raise _StatusError(
+                "Unsupported image format: webp. Supported formats: [png, jpeg]",
+                500,
+            )
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "recovered"}, "finish_reason": "stop"}],
+            usage={"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    raw_primary = CompletionClient(
+        "openai/test-vision",
+        api_key="test-only",
+        media_inputs=("image",),
+    )
+    primary = with_model_streaming(raw_primary)
+    fallback = _RichClient(
+        SimpleNamespace(content="should-not-failover"),
+        model="anthropic/fallback",
+        context_window=200_000,
+    )
+    retries: list[dict] = []
+    recoveries: list[dict] = []
+    resilient = ResilientLLM(
+        primary,
+        _retry_config(attempts=3),
+        fallbacks=[fallback],
+        on_retry=retries.append,
+        on_media_recovery=recoveries.append,
+    )
+    # Inner retries were disabled, yet ResilientLLM keeps media recovery active.
+    assert raw_primary.retry_config is not None
+    assert raw_primary.retry_config.max_retries == 0
+    assert resilient._media_recovery_attempts() > 0
+
+    # Wrap through the full production stack (ConversationalReplyLLM + BudgetedLLM).
+    stacked, guard = wrap_with_budget(
+        wrap_conversational_replies(resilient),
+        BudgetConfig(max_tokens=1000),
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this"},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklGRg=="}},
+            ],
+        }
+    ]
+    try:
+        response = await stacked.acall(messages)
+    finally:
+        await stacked.aclose()
+
+    assert response.content == "recovered"
+    assert len(sent_payloads) == 2
+    assert retries == []
+    assert fallback.calls == 0
+    assert resilient.model == "openai/test-vision"
+    assert resilient.media_recovery_count == 1
+    assert recoveries == [
+        {
+            "model": "openai/test-vision",
+            "kind": "image",
+            "replaced_count": 1,
+            "total_recoveries": 1,
+            "error": "_StatusError",
+        }
+    ]
+    # Second attempt replaced the rejected image with NOOA's text notice.
+    second_content = sent_payloads[1][0]["content"]
+    assert any(
+        isinstance(block, dict)
+        and block.get("type") == "text"
+        and "provider could not read it" in str(block.get("text", ""))
+        for block in second_content
+    )
+    assert guard.total_tokens == 16
+
+
+def test_resilient_llm_sync_recovers_rejected_media(monkeypatch) -> None:
+    import litellm
+    from nooa.unifiedllm import CompletionClient
+
+    from noah_code.model_streaming import with_model_streaming
+
+    sent_payloads: list[list[dict]] = []
+
+    def fake_completion(**kwargs):
+        sent_payloads.append(kwargs["messages"])
+        if len(sent_payloads) == 1:
+            raise _StatusError("This model does not support image input", 400)
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "sync-recovered"}, "finish_reason": "stop"}],
+        )
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+
+    raw_primary = CompletionClient(
+        "openai/test-sync",
+        api_key="test-only",
+        media_inputs=("image",),
+    )
+    recoveries: list[dict] = []
+    resilient = ResilientLLM(
+        with_model_streaming(raw_primary),
+        _retry_config(attempts=2),
+    )
+    resilient.set_on_media_recovery(recoveries.append)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ],
+        }
+    ]
+    try:
+        response = resilient.call(messages)
+    finally:
+        resilient.close()
+
+    assert response.content == "sync-recovered"
+    assert len(sent_payloads) == 2
+    assert resilient.media_recovery_count == 1
+    assert len(recoveries) == 1
+    assert recoveries[0]["kind"] == "image"
