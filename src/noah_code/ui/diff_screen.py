@@ -887,7 +887,7 @@ class DiffReviewScreen(ModalScreen[None]):
                     yield Static("", id="diff-validation")
             yield Static("", id="diff-status", markup=False)
             yield Static(
-                "J/K file · N/P hunk · G stage · H revert hunk · W wrap · S split · C copy · O edit · V diag · R revert · U undo · Esc",
+                "J/K file · N/P hunk · G stage · H rev hunk · W/S wrap/split · C/O copy/edit · V diag · R rev · U undo · Esc",
                 id="diff-hint",
             )
 

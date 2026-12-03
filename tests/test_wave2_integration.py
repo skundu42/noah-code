@@ -911,3 +911,115 @@ async def test_viewport_and_theme_matrix_modals_and_transcript(
             assert screen_obj.has_class("narrow") is is_narrow
             await pilot.press("escape")
             await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("theme_name", ["tokyo-night", "daylight"])
+async def test_wave1_modals_use_nc_theme_tokens_and_live_preview_retints_rows(
+    tmp_path: Path,
+    theme_name: str,
+) -> None:
+    from rich.text import Text as RichText
+    from textual.widgets import OptionList
+
+    from noah_code.tools.git_tools import DiffFile, DiffReview
+    from noah_code.ui.diff_screen import DiffReviewScreen
+
+    host = _fake_host(tmp_path)
+    host.config.ui.theme = theme_name
+    host.list_provider_infos.return_value = [
+        SimpleNamespace(
+            key="openai",
+            label="OpenAI",
+            description="OpenAI API",
+            model_hint="openai/MODEL",
+            credential_hint="OPENAI_API_KEY",
+            configured=True,
+            active=True,
+        )
+    ]
+    pal = get_theme(theme_name)
+    app = NoahCodeApp(host, TextualUI())
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        # 1. CommandPaletteModal resolves $nc-* tokens (not stock Textual $surface/$primary/$background)
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandPaletteModal)
+        assert app.screen.query_one("#palette-dialog").styles.background.hex.lower() == pal.surface.lower()
+        assert app.screen.query_one("#palette-title").styles.color.hex.lower() == pal.accent.lower()
+        assert app.screen.query_one("#palette-list").styles.background.hex.lower() == pal.canvas.lower()
+        assert app.screen.query_one("#palette-filter").styles.background.hex.lower() == pal.canvas.lower()
+        assert app.screen.query_one("#palette-hint").styles.color.hex.lower() == pal.muted.lower()
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 2. QuickModelPickerModal resolves $nc-* tokens
+        await pilot.press("ctrl+l")
+        await pilot.pause()
+        assert isinstance(app.screen, QuickModelPickerModal)
+        assert app.screen.query_one("#model-picker-dialog").styles.background.hex.lower() == pal.surface.lower()
+        assert app.screen.query_one("#model-picker-title").styles.color.hex.lower() == pal.accent.lower()
+        assert app.screen.query_one("#model-picker-list").styles.background.hex.lower() == pal.canvas.lower()
+        assert app.screen.query_one("#model-picker-filter").styles.background.hex.lower() == pal.canvas.lower()
+        assert app.screen.query_one("#model-picker-hint").styles.color.hex.lower() == pal.muted.lower()
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 3. ThemePickerModal resolves $nc-* tokens & live-preview re-tints rows in-place across dark <-> light
+        await pilot.press("ctrl+x", "t")
+        await pilot.pause()
+        assert isinstance(app.screen, ThemePickerModal)
+        assert app.screen.query_one("#theme-picker-dialog").styles.background.hex.lower() == pal.surface.lower()
+        assert app.screen.query_one("#theme-picker-list").styles.background.hex.lower() == pal.canvas.lower()
+
+        target_theme = "daylight" if not pal.is_light else "tokyo-night"
+        target_pal = get_theme(target_theme)
+        opt_list = app.screen.query_one("#theme-picker-list", OptionList)
+        target_idx = next(
+            idx for idx, (row, _) in enumerate(app.screen._filtered) if row.name == target_theme
+        )
+        opt_list.highlighted = target_idx
+        await pilot.pause()
+
+        assert app._theme_name == target_theme
+        assert opt_list.highlighted == target_idx
+        assert app.screen.query_one("#theme-picker-dialog").styles.background.hex.lower() == target_pal.surface.lower()
+        assert app.screen.query_one("#theme-picker-list").styles.background.hex.lower() == target_pal.canvas.lower()
+        prompt = opt_list.get_option_at_index(target_idx).prompt
+        assert isinstance(prompt, RichText)
+        assert any(
+            target_pal.text.lower() in str(span.style).lower()
+            for span in prompt.spans
+        )
+        assert not any(
+            pal.text.lower() in str(span.style).lower()
+            for span in prompt.spans
+        )
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._theme_name == theme_name
+
+        # 4. DiffReviewScreen #diff-hint fits cleanly without clipping U undo · Esc at 120 cols
+        review = DiffReview(
+            [
+                DiffFile(
+                    "app.py",
+                    "unstaged",
+                    "modified",
+                    additions=1,
+                    deletions=1,
+                    patch="--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+                    loaded=True,
+                )
+            ]
+        )
+        diff_screen = DiffReviewScreen(host, review)
+        await app.push_screen(diff_screen)
+        await pilot.pause()
+        diff_hint = diff_screen.query_one("#diff-hint", Static)
+        hint_plain = _rendered_text(diff_hint.content)
+        assert "U undo · Esc" in hint_plain
+        assert len(hint_plain) <= diff_hint.content_size.width
+        await pilot.press("escape")
+        await pilot.pause()

@@ -301,6 +301,23 @@ class ThemePickerModal(ModalScreen[str | None]):
         preview.append(f" · {mode} · code:{pal.code_theme}", style=pal.muted)
         strip.update(preview)
 
+    def _restyle_visible_options(self, ui_palette: ThemePalette) -> None:
+        """Re-tint visible theme rows in-place after live preview switches the active theme."""
+
+        if not self._filtered:
+            return
+        try:
+            option_list = self.query_one("#theme-picker-list", OptionList)
+        except Exception:  # noqa: BLE001
+            return
+        if option_list.option_count != len(self._filtered):
+            return
+        for idx, (item_row, indices) in enumerate(self._filtered):
+            option_list.replace_option_prompt_at_index(
+                idx,
+                self._format_row_prompt(item_row, indices, ui_palette),
+            )
+
     def _preview_theme(self, row: _ThemeRow | None) -> None:
         self._update_preview_strip(row)
         if row is None:
@@ -310,6 +327,9 @@ class ThemePickerModal(ModalScreen[str | None]):
         self._last_previewed = row.name
         if self._on_preview is not None:
             self._on_preview(row.name)
+            app_palette = getattr(self.app, "theme_palette", None)
+            ui_palette = app_palette if isinstance(app_palette, ThemePalette) else row.palette
+            self._restyle_visible_options(ui_palette)
 
     def _revert_if_needed(self) -> None:
         if self._committed:

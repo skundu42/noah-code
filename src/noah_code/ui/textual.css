@@ -1091,6 +1091,111 @@ OptionList > .option-list--option-highlighted {
 }
 
 /* --------------------------------------------------------------------------
+ * Unified Command Palette, 1-Step Quick Model Picker & Live Theme Picker
+ * -------------------------------------------------------------------------- */
+
+CommandPaletteModal #palette-dialog,
+QuickModelPickerModal #model-picker-dialog,
+ThemePickerModal #theme-picker-dialog {
+    background: $nc-surface;
+    color: $nc-text;
+    border: round $nc-border;
+}
+
+CommandPaletteModal #palette-title,
+QuickModelPickerModal #model-picker-title,
+ThemePickerModal #theme-picker-title {
+    height: 1;
+    margin-bottom: 1;
+    color: $nc-accent;
+    text-style: bold;
+}
+
+CommandPaletteModal #palette-filter,
+QuickModelPickerModal #model-picker-filter,
+ThemePickerModal #theme-picker-filter {
+    margin: 0 0 1 0;
+    background: $nc-canvas;
+    color: $nc-text;
+    border: round $nc-border;
+}
+
+CommandPaletteModal #palette-filter:focus,
+QuickModelPickerModal #model-picker-filter:focus,
+ThemePickerModal #theme-picker-filter:focus {
+    background: $nc-canvas;
+    background-tint: transparent;
+    color: $nc-text;
+    border: round $nc-accent;
+}
+
+CommandPaletteModal #palette-filter > .input--placeholder,
+QuickModelPickerModal #model-picker-filter > .input--placeholder,
+ThemePickerModal #theme-picker-filter > .input--placeholder {
+    color: $nc-muted;
+}
+
+CommandPaletteModal #palette-filter > .input--cursor,
+QuickModelPickerModal #model-picker-filter > .input--cursor,
+ThemePickerModal #theme-picker-filter > .input--cursor {
+    background: $nc-accent;
+    color: $nc-canvas;
+}
+
+ThemePickerModal #theme-picker-preview {
+    height: 1;
+    margin: 0 0 1 0;
+    color: $nc-muted;
+}
+
+CommandPaletteModal #palette-list,
+QuickModelPickerModal #model-picker-list,
+ThemePickerModal #theme-picker-list {
+    height: 1fr;
+    background: $nc-canvas;
+    color: $nc-text;
+    border: none;
+    scrollbar-color: $nc-border;
+    scrollbar-color-hover: $nc-muted;
+    scrollbar-color-active: $nc-accent;
+    scrollbar-background: $nc-canvas;
+    scrollbar-background-hover: $nc-canvas;
+    scrollbar-background-active: $nc-canvas;
+}
+
+CommandPaletteModal #palette-list:focus,
+QuickModelPickerModal #model-picker-list:focus,
+ThemePickerModal #theme-picker-list:focus {
+    background: $nc-canvas;
+    background-tint: transparent;
+}
+
+CommandPaletteModal #palette-list > .option-list--option-highlighted,
+CommandPaletteModal #palette-list:focus > .option-list--option-highlighted,
+QuickModelPickerModal #model-picker-list > .option-list--option-highlighted,
+QuickModelPickerModal #model-picker-list:focus > .option-list--option-highlighted,
+ThemePickerModal #theme-picker-list > .option-list--option-highlighted,
+ThemePickerModal #theme-picker-list:focus > .option-list--option-highlighted {
+    background: $nc-raised;
+    color: $nc-text;
+    text-style: bold;
+}
+
+CommandPaletteModal #palette-list > .option-list--option-hover,
+QuickModelPickerModal #model-picker-list > .option-list--option-hover,
+ThemePickerModal #theme-picker-list > .option-list--option-hover {
+    background: $nc-surface;
+}
+
+CommandPaletteModal #palette-hint,
+QuickModelPickerModal #model-picker-hint,
+ThemePickerModal #theme-picker-hint {
+    height: 1;
+    margin-top: 1;
+    color: $nc-muted;
+}
+
+/* --------------------------------------------------------------------------
  * Responsive Narrow-Terminal Rules (< 100 cols / 80x24 safe)
  * -------------------------------------------------------------------------- */
 
