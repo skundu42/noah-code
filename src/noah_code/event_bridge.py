@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from noah_code.events import HostEvent, HostEventKind
+from noah_code.permissions import is_secret_path
 
 Unsubscribe = Callable[[], None]
 EmitFn = Callable[[HostEvent], None]
@@ -220,6 +223,193 @@ def _describe_code_activity(code: str) -> str:
     return "Working"
 
 
+_EDIT_TOOL_NAMES = frozenset(
+    {
+        "ws_edit",
+        "ws_write",
+        "write_file",
+        "write",
+        "edit",
+        "replace",
+        "apply_patch",
+        "apply_unified_diff",
+    }
+)
+_MAX_INLINE_DIFF_LINES = 60
+_MAX_INLINE_DIFF_CHARS = 4_000
+
+
+def _bound_diff_text(
+    diff_text: str,
+    *,
+    max_lines: int = _MAX_INLINE_DIFF_LINES,
+    max_chars: int = _MAX_INLINE_DIFF_CHARS,
+) -> str:
+    lines = diff_text.splitlines()
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = [*lines[:max_lines], f"... ({omitted} more diff lines)"]
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 24].rstrip() + "\n... (diff truncated)"
+    return rendered
+
+
+def _count_diff_changes(diff_text: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    return added, removed
+
+
+def _diff_entry_from_bytes(
+    rel_path: str,
+    before_bytes: bytes | None,
+    after_bytes: bytes | None,
+) -> dict[str, Any] | None:
+    if not rel_path or is_secret_path(rel_path):
+        return None
+    if (before_bytes is not None and b"\0" in before_bytes) or (
+        after_bytes is not None and b"\0" in after_bytes
+    ):
+        return None
+    before_text = (
+        before_bytes.decode("utf-8", errors="replace") if before_bytes is not None else ""
+    )
+    after_text = (
+        after_bytes.decode("utf-8", errors="replace") if after_bytes is not None else ""
+    )
+    diff_lines = list(
+        difflib.unified_diff(
+            before_text.splitlines(),
+            after_text.splitlines(),
+            fromfile=f"a/{rel_path}" if before_bytes is not None else "/dev/null",
+            tofile=f"b/{rel_path}" if after_bytes is not None else "/dev/null",
+            lineterm="",
+            n=2,
+        )
+    )
+    if not diff_lines:
+        return None
+    raw_diff = "\n".join(diff_lines)
+    added, removed = _count_diff_changes(raw_diff)
+    return {
+        "path": rel_path,
+        "edit_diff": _bound_diff_text(raw_diff),
+        "added_lines": added,
+        "removed_lines": removed,
+    }
+
+
+def _relative_display_path(raw_path: str, agent: Any) -> str:
+    candidate = Path(raw_path)
+    roots: list[Path] = []
+    ws = getattr(agent, "ws", None)
+    ws_root = getattr(getattr(ws, "_workspace", None), "root", None)
+    if isinstance(ws_root, Path):
+        roots.append(ws_root)
+    journal_root = getattr(getattr(agent, "_journal", None), "_root", None)
+    if isinstance(journal_root, Path):
+        roots.append(journal_root)
+    for root in roots:
+        with contextlib.suppress(ValueError, OSError):
+            return candidate.resolve().relative_to(root.resolve()).as_posix()
+    return raw_path
+
+
+def _extract_direct_result_diff(
+    tool_name: str,
+    args: dict[str, Any],
+    result: Any,
+    agent: Any,
+) -> list[dict[str, Any]]:
+    normalized_name = tool_name.strip().lower()
+    if isinstance(result, dict):
+        diff_raw = result.get("edit_diff") or result.get("diff")
+        path_raw = result.get("diff_path") or result.get("path") or args.get("path")
+        if isinstance(diff_raw, str) and diff_raw.strip() and isinstance(path_raw, str) and path_raw.strip():
+            rel = _relative_display_path(path_raw.strip(), agent)
+            if is_secret_path(rel):
+                return []
+            added_val = result.get("added_lines")
+            removed_val = result.get("removed_lines")
+            if isinstance(added_val, int) and isinstance(removed_val, int):
+                added, removed = added_val, removed_val
+            else:
+                added, removed = _count_diff_changes(diff_raw)
+            if added == 0 and removed == 0 and "@@" not in diff_raw:
+                return []
+            return [
+                {
+                    "path": rel,
+                    "edit_diff": _bound_diff_text(diff_raw),
+                    "added_lines": added,
+                    "removed_lines": removed,
+                }
+            ]
+        return []
+
+    diff_attr = getattr(result, "diff", None)
+    path_attr = getattr(result, "path", None) or args.get("path")
+    if (
+        normalized_name in _EDIT_TOOL_NAMES
+        and isinstance(diff_attr, str)
+        and diff_attr.strip()
+        and isinstance(path_attr, str)
+        and path_attr.strip()
+    ):
+        rel = _relative_display_path(path_attr.strip(), agent)
+        if is_secret_path(rel):
+            return []
+        added, removed = _count_diff_changes(diff_attr)
+        if added == 0 and removed == 0 and "@@" not in diff_attr:
+            return []
+        return [
+            {
+                "path": rel,
+                "edit_diff": _bound_diff_text(diff_attr),
+                "added_lines": added,
+                "removed_lines": removed,
+            }
+        ]
+    return []
+
+
+def _combine_edit_diff_meta(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    if not entries:
+        return {}
+    total_added = sum(int(entry.get("added_lines", 0)) for entry in entries)
+    total_removed = sum(int(entry.get("removed_lines", 0)) for entry in entries)
+    combined_chunks = [
+        str(entry.get("edit_diff", ""))
+        for entry in entries
+        if str(entry.get("edit_diff", "")).strip()
+    ]
+    combined_diff = _bound_diff_text("\n".join(combined_chunks)) if combined_chunks else ""
+    meta: dict[str, Any] = {
+        "diff_path": str(entries[0]["path"]),
+        "edit_diff": combined_diff,
+        "added_lines": total_added,
+        "removed_lines": total_removed,
+    }
+    if len(entries) > 1:
+        meta["diff_paths"] = [str(entry["path"]) for entry in entries]
+        meta["edit_diffs"] = [
+            {
+                "path": str(entry["path"]),
+                "edit_diff": str(entry.get("edit_diff", "")),
+                "added_lines": int(entry.get("added_lines", 0)),
+                "removed_lines": int(entry.get("removed_lines", 0)),
+            }
+            for entry in entries[:8]
+        ]
+    return meta
+
+
 def install_event_bridge(
     agent: Any,
     emit: EmitFn,
@@ -233,6 +423,67 @@ def install_event_bridge(
     """
     em = agent.event_manager
     unsubs: list[Unsubscribe] = []
+    pending_watermarks: dict[str, tuple[int | None, int | None, dict[str, Any]]] = {}
+    last_watermark: tuple[int | None, int | None, dict[str, Any]] | None = None
+
+    def _capture_watermark(args: dict[str, Any]) -> tuple[int | None, int | None, dict[str, Any]]:
+        ws = getattr(agent, "ws", None)
+        ws_seq = getattr(ws, "_edit_seq", None)
+        if not isinstance(ws_seq, int):
+            ws_seq = None
+        journal = getattr(agent, "_journal", None)
+        current_turn = getattr(journal, "_current", None)
+        mutations = getattr(current_turn, "mutations", None)
+        journal_len = len(mutations) if isinstance(mutations, list) else None
+        return ws_seq, journal_len, dict(args) if isinstance(args, dict) else {}
+
+    def _collect_edit_diff_meta(
+        activity_id: str,
+        tool_name: str,
+        result: Any = None,
+    ) -> dict[str, Any]:
+        nonlocal last_watermark
+        mark = pending_watermarks.pop(activity_id, None) if activity_id else None
+        if mark is None and not activity_id:
+            mark = last_watermark
+            last_watermark = None
+        start_ws_seq, start_journal_len, start_args = (
+            mark if mark is not None else (None, None, {})
+        )
+
+        entries: list[dict[str, Any]] = []
+        ws = getattr(agent, "ws", None)
+        recent_edits = getattr(ws, "_recent_edits", None)
+        if start_ws_seq is not None and recent_edits is not None:
+            for item in list(recent_edits):
+                if isinstance(item, dict) and int(item.get("seq", 0)) > start_ws_seq:
+                    path = str(item.get("path", ""))
+                    if path and not is_secret_path(path):
+                        entries.append(item)
+
+        if not entries and start_journal_len is not None:
+            journal = getattr(agent, "_journal", None)
+            current_turn = getattr(journal, "_current", None)
+            mutations = getattr(current_turn, "mutations", None)
+            if isinstance(mutations, list) and len(mutations) > start_journal_len:
+                for mut in mutations[start_journal_len:]:
+                    mut_path = getattr(mut, "path", None)
+                    if not isinstance(mut_path, str):
+                        continue
+                    existed = bool(getattr(mut, "existed_before", False))
+                    pre = getattr(mut, "pre_bytes", None)
+                    post = getattr(mut, "post_bytes", None)
+                    if existed and pre is None:
+                        continue
+                    rel = _relative_display_path(mut_path, agent)
+                    entry = _diff_entry_from_bytes(rel, pre if existed else None, post)
+                    if entry is not None:
+                        entries.append(entry)
+
+        if not entries and result is not None:
+            entries = _extract_direct_result_diff(tool_name, start_args, result, agent)
+
+        return _combine_edit_diff_meta(entries)
 
     def observe(method: str, *args: Any) -> None:
         if telemetry is None:
@@ -241,6 +492,7 @@ def install_event_bridge(
             getattr(telemetry, method)(*args)
 
     def on_tool_call(event: Any) -> None:
+        nonlocal last_watermark
         # Fresh ToolCallEvent has result=None; paired completion arrives later
         # with result populated. Direct non-Python tools (e.g. return_result)
         # do not emit PythonOutput, so close their activity on that update.
@@ -261,20 +513,30 @@ def install_event_bridge(
                 )
                 status = str(status_raw or ("failed" if error else "success")).lower()
                 observe("tool_finish", name, activity_id, status)
+                finish_meta: dict[str, Any] = {
+                    "activity_id": activity_id,
+                    "tool": name,
+                    "state": "finished",
+                    "result_status": status,
+                }
+                finish_meta.update(_collect_edit_diff_meta(activity_id, name, result=result))
                 emit(
                     HostEvent(
                         HostEventKind.TOOL_FINISH,
                         status,
-                        meta={
-                            "activity_id": activity_id,
-                            "tool": name,
-                            "state": "finished",
-                            "result_status": status,
-                        },
+                        meta=finish_meta,
                     )
                 )
             return
         args = getattr(event, "arguments", {}) or {}
+        watermark = _capture_watermark(args)
+        if activity_id:
+            if len(pending_watermarks) >= 128:
+                oldest = next(iter(pending_watermarks))
+                del pending_watermarks[oldest]
+            pending_watermarks[activity_id] = watermark
+        else:
+            last_watermark = watermark
         if name == "execute_python":
             code = str(args.get("code", ""))
             text = _describe_code_activity(code)
@@ -338,17 +600,19 @@ def install_event_bridge(
                     },
                 )
             )
+        finish_meta: dict[str, Any] = {
+            "activity_id": activity_id,
+            "kind": "python_output",
+            "tool": "execute_python",
+            "state": "finished",
+            "result_status": str(status_value).lower(),
+        }
+        finish_meta.update(_collect_edit_diff_meta(activity_id, "execute_python"))
         emit(
             HostEvent(
                 HostEventKind.TOOL_FINISH,
                 " · ".join(p for p in parts if p),
-                meta={
-                    "activity_id": activity_id,
-                    "kind": "python_output",
-                    "tool": "execute_python",
-                    "state": "finished",
-                    "result_status": str(status_value).lower(),
-                },
+                meta=finish_meta,
             )
         )
 

@@ -328,3 +328,91 @@ async def test_coverage_and_build_artifacts_do_not_stale_passing_checks(
     snap = await ledger.snapshot()
     assert snap[0]["state"] == "passed"
     assert await ledger.completion_blockers() == []
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("pytest && ruff check", "pytest && ruff"),
+        ("uv run pytest -q && uv run ruff check src && uv run mypy src", "pytest && ruff && mypy"),
+        ("pytest -q; ruff check src", "pytest; ruff"),
+        ("pytest tests/a.py && pytest tests/b.py", "pytest"),
+        ("pytest && echo ok", None),
+        ("pytest; true", None),
+        ("pytest || ruff check", None),
+        ("pytest &&", None),
+    ],
+)
+def test_compound_verification_commands_parsed_safely(
+    command: str, expected: str | None
+) -> None:
+    assert check_label(command) == expected
+    tokens = CheckLedger._unwrap_check_tokens(command)
+    assert (tokens is not None) == (expected is not None)
+
+
+@pytest.mark.asyncio
+async def test_compound_check_supersedes_individual_failures_safely(tmp_path: Path) -> None:
+    (tmp_path / "mod.py").write_text("x = 1\n")
+    ledger = CheckLedger(tmp_path)
+
+    f1 = await ledger.begin("pytest tests/test_a.py", cwd=tmp_path)
+    await ledger.finish(f1, 1)
+    f2 = await ledger.begin("ruff check src", cwd=tmp_path)
+    await ledger.finish(f2, 1)
+    assert len(await ledger.completion_blockers()) == 2
+
+    # Passing `&&` suite-wide chain supersedes both pytest and ruff failures.
+    both_ok = await ledger.begin("pytest -q && ruff check .", cwd=tmp_path)
+    await ledger.finish(both_ok, 0)
+    assert await ledger.completion_blockers() == []
+
+    # Passing `;` chain only guarantees final segment exited 0.
+    f3 = await ledger.begin("pytest tests/test_b.py", cwd=tmp_path)
+    await ledger.finish(f3, 1)
+    f4 = await ledger.begin("ruff check src", cwd=tmp_path)
+    await ledger.finish(f4, 1)
+    semi_ok = await ledger.begin("pytest -q; ruff check .", cwd=tmp_path)
+    await ledger.finish(semi_ok, 0)
+    remaining = await ledger.completion_blockers()
+    assert [row["label"] for row in remaining] == ["pytest"]
+
+
+@pytest.mark.asyncio
+async def test_git_fast_path_fingerprint_uses_status_not_ls_files_and_detects_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n")
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test User")
+    _git(tmp_path, "add", "a.py")
+    _git(tmp_path, "commit", "-m", "init")
+
+    git_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            git_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    ledger = CheckLedger(tmp_path)
+    rev1 = await ledger.revision()
+    assert rev1 is not None
+    assert git_cmds and all(cmd[:2] == ["git", "status"] for cmd in git_cmds)
+
+    # New nested untracked source file invalidates fingerprint.
+    nested = tmp_path / "pkg"
+    nested.mkdir()
+    (nested / "new_mod.py").write_text("y = 2\n")
+    rev2 = await ledger.revision()
+    assert rev2 is not None and rev2 != rev1
+
+    # Editing an already-dirty tracked file twice changes fingerprint each time.
+    (tmp_path / "a.py").write_text("x = 2\n")
+    rev3 = await ledger.revision()
+    (tmp_path / "a.py").write_text("x = 300\n")
+    rev4 = await ledger.revision()
+    assert rev3 is not None and rev4 is not None and rev3 != rev4

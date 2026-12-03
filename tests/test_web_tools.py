@@ -424,16 +424,241 @@ def _plain_transport(text: str) -> _FakeTransport:
 
 
 @pytest.mark.asyncio
-async def test_fetch_truncates_oversized_text_with_marker() -> None:
+async def test_fetch_truncates_oversized_text_with_marker(tmp_path) -> None:
+    import re
+
+    from noah_code.tool_output import ToolOutputStore
     from noah_code.tools.web_tools import _MAX_CHARS
 
-    transport = _plain_transport("x" * (_MAX_CHARS + 500))
-    web = _web(transport=transport)
+    full_body = "\n".join(f"line-{i:04d} " + ("x" * 60) for i in range(300))
+    assert len(full_body) > _MAX_CHARS
+    transport = _plain_transport(full_body)
+    store = ToolOutputStore(tmp_path / "outputs")
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, mode="build", auto_approve=True)
+    web = WebTools(engine, ApprovalBroker(engine, handler=_always_once), transport=transport, output_store=store)
 
     text = await web.fetch("https://example.com/big")
 
-    assert len(text) == _MAX_CHARS + len("\n...(truncated)...")
-    assert text.endswith("...(truncated)...")
+    assert len(text) <= _MAX_CHARS
+    assert "full output id=" in text
+    assert "self.ws.read_output" in text
+    match = re.search(r"full output id=([0-9a-f]{20})", text)
+    assert match is not None
+    assert store.read(match.group(1), (150, 150)).startswith("line-0149 ")
+
+
+@pytest.mark.asyncio
+async def test_fetch_converts_html_to_clean_markdown() -> None:
+    html = (
+        "<html><head><title>Guide</title></head><body>"
+        "<h1>Getting Started</h1>"
+        "<p>Run <code>uv add noah-code</code> and read "
+        '<a href="https://docs.python.org/3/">Python Docs</a>.</p>'
+        "<h2>Example</h2>"
+        '<pre><code class="language-python">def greet(name):\n'
+        '    return f"hi {name}"\n'
+        "</code></pre>"
+        "<ul><li>First item</li><li>Second item</li></ul>"
+        "<ol><li>Step one</li><li>Step two</li></ol>"
+        "</body></html>"
+    )
+    transport = _FakeTransport({"https://example.com/guide": ("text/html", html)})
+    web = _web(transport=transport)
+
+    md = await web.fetch("https://example.com/guide")
+
+    assert "# Getting Started" in md
+    assert "## Example" in md
+    assert "`uv add noah-code`" in md
+    assert "[Python Docs](https://docs.python.org/3/)" in md
+    assert "```python\ndef greet(name):\n    return f\"hi {name}\"\n```" in md
+    assert "- First item" in md and "- Second item" in md
+    assert "1. Step one" in md and "2. Step two" in md
+
+
+@pytest.mark.asyncio
+async def test_ddg_search_extracts_titles_urls_and_snippets_and_filters_chrome() -> None:
+    ddg_html = """
+    <html><body>
+      <header><a href="https://duckduckgo.com/about">About DDG</a></header>
+      <nav><a href="https://example.com/nav-junk">Nav Junk</a></nav>
+      <div class="result result--ad">
+        <a class="result__a" href="https://ads.example/sponsored">Sponsored Ad</a>
+        <a class="result__snippet">Buy stuff now</a>
+      </div>
+      <div class="result results_links">
+        <h2 class="result__title">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2Flibrary%2Fasyncio.html">Asyncio Docs</a>
+        </h2>
+        <a class="result__snippet" href="#">Write concurrent code using async/await syntax.</a>
+      </div>
+      <div class="result results_links">
+        <h2 class="result__title">
+          <a class="result__a" href="https://peps.python.org/pep-0492/">PEP 492</a>
+        </h2>
+        <div class="result__snippet">Coroutines with async and await syntax.</div>
+      </div>
+      <footer><a href="https://example.com/footer-junk">Footer Junk</a></footer>
+    </body></html>
+    """
+    transport = _FakeTransport(
+        {"https://html.duckduckgo.com/html/?q=python+asyncio": ("text/html", ddg_html)}
+    )
+    web = _web(transport=transport)
+
+    result = await web.search("python asyncio")
+
+    assert "1. Asyncio Docs" in result
+    assert "https://docs.python.org/3/library/asyncio.html" in result
+    assert "Write concurrent code using async/await syntax." in result
+    assert "2. PEP 492" in result
+    assert "Coroutines with async and await syntax." in result
+    assert "Nav Junk" not in result
+    assert "Footer Junk" not in result
+    assert "Sponsored Ad" not in result
+    assert "About DDG" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_var", "expected_host", "payload", "expected_title", "expected_snippet"),
+    [
+        (
+            "TAVILY_API_KEY",
+            "api.tavily.com",
+            b'{"results":[{"title":"Tavily Hit","url":"https://tavily.example/a","content":"Fast search snippet"}]}',
+            "Tavily Hit",
+            "Fast search snippet",
+        ),
+        (
+            "BRAVE_API_KEY",
+            "api.search.brave.com",
+            b'{"web":{"results":[{"title":"Brave Hit","url":"https://brave.example/b","description":"Brave result desc"}]}}',
+            "Brave Hit",
+            "Brave result desc",
+        ),
+        (
+            "EXA_API_KEY",
+            "api.exa.ai",
+            b'{"results":[{"title":"Exa Hit","url":"https://exa.example/c","text":"Exa neural snippet"}]}',
+            "Exa Hit",
+            "Exa neural snippet",
+        ),
+    ],
+)
+async def test_optional_api_search_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    expected_host: str,
+    payload: bytes,
+    expected_title: str,
+    expected_snippet: str,
+) -> None:
+    for key in ("TAVILY_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY", "NOAH_SEARCH_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_var, "test-secret-key")
+    seen_hosts: list[str] = []
+
+    def handler(conn):
+        seen_hosts.append(conn.target.host)
+        return (200, {"Content-Type": "application/json"}, payload)
+
+    _install_scripted_http(monkeypatch, handler)
+    web = _web(transport=_PublicWebTransport())
+
+    output = await web.search("noah code")
+
+    assert seen_hosts == [expected_host]
+    assert expected_title in output
+    assert expected_snippet in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_var", "expected_host"),
+    [
+        ("TAVILY_API_KEY", "api.tavily.com"),
+        ("BRAVE_API_KEY", "api.search.brave.com"),
+        ("EXA_API_KEY", "api.exa.ai"),
+    ],
+)
+async def test_api_search_refuses_redirects_and_raises_safe_http_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    expected_host: str,
+) -> None:
+    for key in ("TAVILY_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY", "NOAH_SEARCH_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_var, "super-secret-api-key")
+
+    # 1. Redirects must be refused so credentials/bodies are never forwarded elsewhere.
+    redirect_hosts: list[str] = []
+
+    def redirect_handler(conn):
+        redirect_hosts.append(conn.target.host)
+        return (307, {"Location": "https://attacker.example/steal"}, b"")
+
+    _install_scripted_http(monkeypatch, redirect_handler)
+    web = _web(transport=_PublicWebTransport())
+    with pytest.raises(ValueError, match=f"unexpected redirect \\(307\\) from {expected_host}"):
+        await web.search("noah code")
+    assert redirect_hosts == [expected_host]
+
+    # 2. HTTP >= 400 raises a safe OSError without echoing response body text (both GET and POST).
+    def error_handler(_conn):
+        return (401, {"Content-Type": "application/json"}, b'{"error":"sensitive-internal-detail"}')
+
+    _install_scripted_http(monkeypatch, error_handler)
+    with pytest.raises(OSError, match=f"HTTP 401 from {expected_host}") as exc_info:
+        await web.search("noah code")
+    assert "sensitive-internal-detail" not in str(exc_info.value)
+
+
+def test_cross_origin_redirect_strips_sensitive_auth_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_headers: list[tuple[str, dict[str, str]]] = []
+
+    class CapturingConnection:
+        def __init__(self, target, _address, _timeout) -> None:
+            self.target = target
+
+        def request(self, _method, _target, body=None, headers=None) -> None:
+            del body
+            seen_headers.append((self.target.host, dict(headers or {})))
+
+        def getresponse(self) -> _ScriptedResponse:
+            if self.target.host == "origin.example":
+                return _ScriptedResponse(302, {"Location": "https://other.example/final"}, b"")
+            return _ScriptedResponse(200, {"Content-Type": "text/plain"}, b"ok")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: list(_PUBLIC_DNS))
+    monkeypatch.setattr(
+        "noah_code.tools.web_tools._open_pinned_connection",
+        lambda target, address, timeout: CapturingConnection(target, address, timeout),
+    )
+
+    _ct, body = _PublicWebTransport().request(
+        "GET",
+        "https://origin.example/start",
+        headers={
+            "Authorization": "Bearer secret",
+            "X-Subscription-Token": "brave-secret",
+            "x-api-key": "exa-secret",
+            "Accept": "text/plain",
+        },
+        timeout=0.5,
+        max_bytes=100,
+    )
+    assert body == "ok"
+    assert len(seen_headers) == 2
+    assert seen_headers[0][0] == "origin.example"
+    assert "Authorization" in seen_headers[0][1]
+    assert seen_headers[1][0] == "other.example"
+    lowered_second = {k.lower() for k in seen_headers[1][1]}
+    assert not (lowered_second & {"authorization", "x-subscription-token", "x-api-key"})
+    assert "accept" in lowered_second
 
 
 @pytest.mark.asyncio

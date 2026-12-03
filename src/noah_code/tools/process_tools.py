@@ -226,16 +226,32 @@ class ProcessTools(Skill):
                         cursor=cursor,
                         marker=marker,
                         timeout=wait_timeout,
+                        capture_limit=1_000_000,
                     )
                 except TimeoutError:
                     await self._interrupt_terminal(job)
                     raise
             finally:
                 await self._ws._verification.finish(check, returncode)
-        bounded = output.strip()
-        if len(bounded) > 32_000:
-            bounded = bounded[:16_000] + "\n… terminal output bounded …\n" + bounded[-16_000:]
-        return f"{bounded or '(no output)'}\n\nterminal {job.name} · exit={returncode}"
+        raw_output = output.strip()
+        if raw_output:
+            max_chars = min(32_000, max(int(getattr(self._ws, "_max_output", 16_000)), 16_000))
+            max_lines = max(int(getattr(self._ws, "_max_output_lines", 250)), 250)
+            try:
+                bounded = self._ws._output_store.bound(
+                    raw_output,
+                    max_chars=max_chars,
+                    max_lines=max_lines,
+                ).text
+            except (OSError, RuntimeError):
+                if len(raw_output) > max_chars:
+                    half = max_chars // 2
+                    bounded = raw_output[:half] + "\n… terminal output bounded …\n" + raw_output[-half:]
+                else:
+                    bounded = raw_output
+        else:
+            bounded = "(no output)"
+        return f"{bounded}\n\nterminal {job.name} · exit={returncode}"
 
     async def close_terminal(
         self,
@@ -645,12 +661,18 @@ class ProcessTools(Skill):
         cursor: int,
         marker: str,
         timeout: float,
+        capture_limit: int | None = None,
     ) -> tuple[str, int]:
         deadline = asyncio.get_running_loop().time() + timeout
         collected = ""
         truncated = False
         # ponytail: retain a bounded terminal tail; use durable logs for older output.
-        output_limit = max(self._max_buffer, 32_000) + len(marker) + 32
+        base_limit = (
+            max(int(capture_limit), 32_000)
+            if capture_limit is not None
+            else max(self._max_buffer, 32_000)
+        )
+        output_limit = base_limit + len(marker) + 32
         next_cursor = cursor
         while True:
             events = [event for event in job.events if event.sequence > next_cursor]

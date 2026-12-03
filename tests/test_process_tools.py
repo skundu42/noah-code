@@ -723,3 +723,40 @@ async def test_terminate_uses_actual_pgid_and_skips_exited_process(
         assert signaled == []
     finally:
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_run_routes_overflow_through_tool_output_store(tmp_path: Path) -> None:
+    import re
+
+    workspace = Workspace(tmp_path.resolve())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, auto_approve=False)
+    journal = SnapshotJournal()
+    journal.begin_turn()
+    ws = WorkspaceTools(
+        workspace,
+        ShellTools(cwd=str(tmp_path)),
+        engine,
+        ApprovalBroker(engine, handler=_approve_once),
+        journal,
+        output_store_root=tmp_path / "tool-outputs",
+    )
+    manager = ProcessTools(ws, max_runtime_seconds=10, stop_grace_seconds=0.2)
+    try:
+        await manager.open_terminal("noisy", shell="/bin/sh")
+        cmd = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote("for i in range(1, 501): print(f'row-{i:04d} ' + 'x' * 80)")
+        )
+        output = await manager.terminal_run("noisy", cmd, timeout=10.0)
+        assert "terminal noisy · exit=0" in output
+        assert "full output id=" in output
+        assert "self.ws.read_output" in output
+        match = re.search(r"full output id=([0-9a-f]{20})", output)
+        assert match is not None
+        recalled = await ws.read_output(match.group(1), lines=(250, 252))
+        assert "row-0250" in recalled
+        assert "row-0252" in recalled
+    finally:
+        await manager.close()
+        await ws.close()

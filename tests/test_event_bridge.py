@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from noah_code.event_bridge import _describe_code_activity, install_event_bridge
 from noah_code.events import HostEvent, HostEventKind
 
@@ -216,3 +218,164 @@ def test_code_activity_supports_worktree_task_verbs_and_ignores_multiline_string
 
     huge_code = 'await self.ws.read("src/main.py")\n' + ("# padding\n" * 4000)
     assert _describe_code_activity(huge_code) == "Read src/main.py"
+
+
+@pytest.mark.asyncio
+async def test_event_bridge_attaches_compact_edit_diff_metadata_on_tool_finish(tmp_path) -> None:
+    from test_workspace_tools import _make_ws
+
+    (tmp_path / "app.py").write_text("value = 1\nkeep = True\n")
+    (tmp_path / "other.py").write_text("name = 'old'\n")
+    ws = _make_ws(tmp_path, auto=True)
+    manager = FakeEventManager()
+    emitted: list[HostEvent] = []
+    agent = SimpleNamespace(event_manager=manager, ws=ws, _journal=ws._journal)
+    install_event_bridge(agent, emitted.append)
+
+    try:
+        # 1. Single-file edit via execute_python attaches diff_path, edit_diff, added/removed counts.
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e1",
+                tool_call_id="call-edit",
+                name="execute_python",
+                arguments={"code": "await self.ws.edit('app.py', 'value = 1', 'value = 2')"},
+                result=None,
+            )
+        )
+        await ws.edit("app.py", "value = 1", "value = 2")
+        manager.handlers["PythonOutput"](
+            SimpleNamespace(
+                id="e2",
+                tool_call_id="call-edit",
+                execution_status=SimpleNamespace(value="complete"),
+                error="",
+                stdout="Edited app.py",
+                stderr="",
+            )
+        )
+        finish = [ev for ev in emitted if ev.kind == HostEventKind.TOOL_FINISH][-1]
+        assert finish.meta["diff_path"] == "app.py"
+        assert finish.meta["added_lines"] == 1
+        assert finish.meta["removed_lines"] == 1
+        assert "-value = 1" in finish.meta["edit_diff"]
+        assert "+value = 2" in finish.meta["edit_diff"]
+
+        # 2. Multi-file apply_patch attaches combined counts plus diff_paths / edit_diffs.
+        emitted.clear()
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e3",
+                tool_call_id="call-patch",
+                name="execute_python",
+                arguments={"code": "await self.ws.apply_patch(...)"},
+                result=None,
+            )
+        )
+        await ws.apply_patch(
+            [
+                {"path": "app.py", "old": "value = 2", "new": "value = 3\nextra = 4"},
+                {"path": "other.py", "old": "name = 'old'", "new": "name = 'new'"},
+            ]
+        )
+        manager.handlers["PythonOutput"](
+            SimpleNamespace(
+                id="e4",
+                tool_call_id="call-patch",
+                execution_status=SimpleNamespace(value="complete"),
+                error="",
+                stdout="Applied atomic patch",
+                stderr="",
+            )
+        )
+        patch_finish = [ev for ev in emitted if ev.kind == HostEventKind.TOOL_FINISH][-1]
+        assert patch_finish.meta["diff_path"] == "app.py"
+        assert patch_finish.meta["diff_paths"] == ["app.py", "other.py"]
+        assert patch_finish.meta["added_lines"] == 3
+        assert patch_finish.meta["removed_lines"] == 2
+        assert len(patch_finish.meta["edit_diffs"]) == 2
+
+        # 3. Read-only tool call emits NO edit_diff metadata keys.
+        emitted.clear()
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e5",
+                tool_call_id="call-read",
+                name="execute_python",
+                arguments={"code": "await self.ws.read('app.py')"},
+                result=None,
+            )
+        )
+        await ws.read("app.py")
+        manager.handlers["PythonOutput"](
+            SimpleNamespace(
+                id="e6",
+                tool_call_id="call-read",
+                execution_status=SimpleNamespace(value="complete"),
+                error="",
+                stdout="value = 3",
+                stderr="",
+            )
+        )
+        read_finish = [ev for ev in emitted if ev.kind == HostEventKind.TOOL_FINISH][-1]
+        assert "edit_diff" not in read_finish.meta
+        assert "diff_path" not in read_finish.meta
+
+        # 4. Large write diff is bounded so event metadata stays compact.
+        emitted.clear()
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e7",
+                tool_call_id="call-big",
+                name="execute_python",
+                arguments={"code": "await self.ws.write_file('big.txt', ...)"},
+                result=None,
+            )
+        )
+        await ws.write_file("big.txt", "\n".join(f"line {i}" for i in range(200)) + "\n")
+        manager.handlers["PythonOutput"](
+            SimpleNamespace(
+                id="e8",
+                tool_call_id="call-big",
+                execution_status=SimpleNamespace(value="complete"),
+                error="",
+                stdout="Created big.txt",
+                stderr="",
+            )
+        )
+        big_finish = [ev for ev in emitted if ev.kind == HostEventKind.TOOL_FINISH][-1]
+        assert big_finish.meta["diff_path"] == "big.txt"
+        assert big_finish.meta["added_lines"] == 200
+        assert len(big_finish.meta["edit_diff"]) <= 4_000
+        assert "more diff lines" in big_finish.meta["edit_diff"]
+
+        # 5. Direct non-Python edit tool call also extracts compact diff metadata.
+        emitted.clear()
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e9",
+                tool_call_id="call-direct",
+                name="ws_edit",
+                arguments={"path": "direct.py"},
+                result=None,
+            )
+        )
+        manager.handlers["ToolCallEvent"](
+            SimpleNamespace(
+                id="e10",
+                tool_call_id="call-direct",
+                name="ws_edit",
+                arguments={"path": "direct.py"},
+                result={
+                    "status": "success",
+                    "path": "direct.py",
+                    "diff": "--- a/direct.py\n+++ b/direct.py\n@@ -1 +1 @@\n-old\n+new",
+                },
+            )
+        )
+        direct_finish = [ev for ev in emitted if ev.kind == HostEventKind.TOOL_FINISH][-1]
+        assert direct_finish.meta["diff_path"] == "direct.py"
+        assert direct_finish.meta["added_lines"] == 1
+        assert direct_finish.meta["removed_lines"] == 1
+    finally:
+        await ws.close()

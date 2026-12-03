@@ -8,12 +8,16 @@ import difflib
 import fnmatch
 import gc
 import hashlib
+import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
+import tomllib
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from functools import lru_cache
@@ -33,7 +37,7 @@ from nooa.tools.shell_tools import (
 )
 
 from noah_code.approvals import ApprovalBroker
-from noah_code.credentials import scrubbed_env_var_names
+from noah_code.credentials import scrubbed_env_var_names, scrubbed_subprocess_env
 from noah_code.permissions import (
     PermissionCategory,
     PermissionDecision,
@@ -229,6 +233,388 @@ def _clean_shell_text(text: str) -> str:
     return cleaned
 
 
+def _find_rg_executable() -> str | None:
+    """Locate ripgrep on PATH (module helper so tests can exercise the fallback)."""
+
+    return shutil.which("rg")
+
+
+def _common_indent(lines: list[str]) -> str:
+    indents = [line[: len(line) - len(line.lstrip(" \t"))] for line in lines if line.strip()]
+    if not indents:
+        return ""
+    prefix = indents[0]
+    for indent in indents[1:]:
+        limit = min(len(prefix), len(indent))
+        pos = 0
+        while pos < limit and prefix[pos] == indent[pos]:
+            pos += 1
+        prefix = prefix[:pos]
+        if not prefix:
+            break
+    return prefix
+
+
+def _dedent_rstripped(lines: list[str]) -> list[str]:
+    prefix = _common_indent(lines)
+    plen = len(prefix)
+    return [line[plen:].rstrip() if line.strip() else "" for line in lines]
+
+
+def _reindent_new_lines(
+    matched_bodies: list[str],
+    old_lines: list[str],
+    new_lines: list[str],
+) -> list[str]:
+    target_indent = _common_indent(matched_bodies)
+    old_indent = _common_indent(old_lines)
+    if target_indent == old_indent:
+        return list(new_lines)
+    new_base = _common_indent(new_lines)
+    reindented: list[str] = []
+    for line in new_lines:
+        if not line.strip():
+            reindented.append("")
+            continue
+        if old_indent and line.startswith(old_indent):
+            rel = line[len(old_indent) :]
+        elif not old_indent:
+            rel = line
+        elif new_base and line.startswith(new_base):
+            rel = line[len(new_base) :]
+        else:
+            rel = line.lstrip(" \t")
+        reindented.append(target_indent + rel)
+    return reindented
+
+
+def _format_ambiguity_candidates(
+    lines: list[str], spans: list[tuple[int, int]], *, max_items: int = 5
+) -> str:
+    rendered: list[str] = []
+    for start_line, end_line in spans[:max_items]:
+        snippet = lines[start_line - 1].strip() if 1 <= start_line <= len(lines) else ""
+        if len(snippet) > 80:
+            snippet = snippet[:79] + "…"
+        loc = f"L{start_line}" if start_line == end_line else f"L{start_line}-{end_line}"
+        rendered.append(f"  - {loc}: {snippet!r}")
+    if len(spans) > max_items:
+        rendered.append(f"  - ... and {len(spans) - max_items} more")
+    return "\n".join(rendered)
+
+
+def _char_spans_to_line_spans(text: str, starts: list[int], length: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for pos in starts:
+        start_line = text.count("\n", 0, pos) + 1
+        end_line = text.count("\n", 0, pos + max(length - 1, 0)) + 1
+        spans.append((start_line, end_line))
+    return spans
+
+
+def _nearest_line_hint(raw_bodies: list[str], old_lines: list[str]) -> str:
+    anchor = next((line.strip() for line in old_lines if line.strip()), "")
+    if not anchor or len(anchor) < 3:
+        return ""
+    hits = [
+        (idx + 1, idx + 1)
+        for idx, body in enumerate(raw_bodies)
+        if anchor in body
+    ]
+    if not hits:
+        return ""
+    formatted = _format_ambiguity_candidates(raw_bodies, hits, max_items=3)
+    return f"\nNearest matching anchor lines:\n{formatted}"
+
+
+def _apply_unique_replacement(
+    text: str,
+    old: str,
+    new: str,
+    path_display: str,
+    *,
+    for_patch: bool = False,
+) -> tuple[str, str]:
+    """Apply a unique string edit via a 5-stage fuzzy recovery cascade.
+
+    Stages (each enforces strict uniqueness and never guesses on ambiguity):
+    1. Exact substring match.
+    2. CRLF/LF line-ending normalized match.
+    3. Line-trimmed (trailing whitespace) match.
+    4. Indentation-flexible match (dedent to match, preserve target indentation).
+       (Plus full line-trimmed fallback preserving target indentation.)
+    5. Block-anchor match (exact first & last lines + high middle similarity).
+    """
+
+    raw_lines = text.splitlines(keepends=True)
+    raw_bodies = [line.rstrip("\r\n") for line in raw_lines]
+
+    def _raise_ambiguous(stage: str, spans: list[tuple[int, int]]) -> None:
+        candidates = _format_ambiguity_candidates(raw_bodies, spans)
+        count = len(spans)
+        if for_patch:
+            raise ValueError(
+                f"update preimage must match exactly once in {path_display} "
+                f"(found {count}, {stage}):\n{candidates}"
+            )
+        raise ValueError(
+            f"old text matched {count} times in {path_display} ({stage}). "
+            f"It must match exactly once — add surrounding context to make it unique.\n"
+            f"{candidates}"
+        )
+
+    # Stage 1: Exact substring match.
+    exact_hits: list[int] = []
+    cursor = 0
+    while True:
+        found = text.find(old, cursor)
+        if found == -1:
+            break
+        exact_hits.append(found)
+        cursor = found + len(old)
+    if len(exact_hits) == 1:
+        pos = exact_hits[0]
+        return text[:pos] + new + text[pos + len(old) :], "exact"
+    if len(exact_hits) > 1:
+        _raise_ambiguous("exact", _char_spans_to_line_spans(text, exact_hits, len(old)))
+
+    # Stage 2: CRLF/LF normalized match (preserving raw untouched bytes).
+    norm_chars: list[str] = []
+    index_map: list[int] = []
+    idx = 0
+    total_chars = len(text)
+    while idx < total_chars:
+        if text[idx] == "\r" and idx + 1 < total_chars and text[idx + 1] == "\n":
+            norm_chars.append("\n")
+            index_map.append(idx)
+            idx += 2
+        else:
+            norm_chars.append(text[idx])
+            index_map.append(idx)
+            idx += 1
+    index_map.append(total_chars)
+    norm_text = "".join(norm_chars)
+    old_norm = old.replace("\r\n", "\n")
+
+    if norm_text != text or old_norm != old:
+        norm_hits: list[int] = []
+        cursor = 0
+        while True:
+            found = norm_text.find(old_norm, cursor)
+            if found == -1:
+                break
+            norm_hits.append(found)
+            cursor = found + 1
+        if len(norm_hits) == 1:
+            pos = norm_hits[0]
+            raw_start = index_map[pos]
+            raw_end = index_map[pos + len(old_norm)]
+            matched_raw = text[raw_start:raw_end]
+            replacement = new
+            if "\r\n" in matched_raw and "\r\n" not in new and "\n" in new:
+                replacement = new.replace("\n", "\r\n")
+            elif "\r\n" not in matched_raw and "\r\n" in new:
+                replacement = new.replace("\r\n", "\n")
+            return text[:raw_start] + replacement + text[raw_end:], "line_ending_normalized"
+        if len(norm_hits) > 1:
+            _raise_ambiguous(
+                "line-ending normalized",
+                _char_spans_to_line_spans(norm_text, norm_hits, len(old_norm)),
+            )
+
+    # Line-based fuzzy stages (Stages 3–5).
+    old_has_trailing_nl = old_norm.endswith("\n")
+    old_lines = old_norm[:-1].split("\n") if old_has_trailing_nl else old_norm.split("\n")
+    span = len(old_lines)
+    has_nonempty = any(line.strip() for line in old_lines)
+
+    def _splice_lines(start_idx: int, end_idx: int, *, reindent: bool) -> str:
+        matched_raw_lines = raw_lines[start_idx:end_idx]
+        matched_bodies = raw_bodies[start_idx:end_idx]
+        matched_raw = "".join(matched_raw_lines)
+        eol = "\r\n" if ("\r\n" in matched_raw or "\r\n" in text) else "\n"
+        matched_ends_with_nl = bool(
+            matched_raw_lines and matched_raw_lines[-1].endswith(("\n", "\r\n"))
+        )
+        if new == "":
+            replacement = ""
+        else:
+            new_norm = new.replace("\r\n", "\n")
+            new_has_trailing_nl = new_norm.endswith("\n")
+            new_lines = new_norm[:-1].split("\n") if new_has_trailing_nl else new_norm.split("\n")
+            if reindent:
+                new_lines = _reindent_new_lines(matched_bodies, old_lines, new_lines)
+            replacement = eol.join(new_lines)
+            if matched_ends_with_nl or new_has_trailing_nl:
+                replacement += eol
+        return "".join(raw_lines[:start_idx]) + replacement + "".join(raw_lines[end_idx:])
+
+    if has_nonempty and 0 < span <= len(raw_lines):
+        # Stage 3: Line-trimmed match (trailing whitespace ignored, leading indent exact).
+        old_rstripped = [line.rstrip() for line in old_lines]
+        raw_rstripped = [body.rstrip() for body in raw_bodies]
+        trim_hits = [
+            pos
+            for pos in range(0, len(raw_lines) - span + 1)
+            if raw_rstripped[pos : pos + span] == old_rstripped
+        ]
+        if len(trim_hits) == 1:
+            return _splice_lines(trim_hits[0], trim_hits[0] + span, reindent=False), "line_trimmed"
+        if len(trim_hits) > 1:
+            _raise_ambiguous("line-trimmed", [(p + 1, p + span) for p in trim_hits])
+
+        # Stage 4: Indentation-flexible match (dedent to match, preserve target indentation).
+        old_dedented = _dedent_rstripped(old_lines)
+        indent_hits = [
+            pos
+            for pos in range(0, len(raw_lines) - span + 1)
+            if _dedent_rstripped(raw_bodies[pos : pos + span]) == old_dedented
+        ]
+        if len(indent_hits) == 1:
+            return (
+                _splice_lines(indent_hits[0], indent_hits[0] + span, reindent=True),
+                "indentation_flexible",
+            )
+        if len(indent_hits) > 1:
+            _raise_ambiguous("indentation-flexible", [(p + 1, p + span) for p in indent_hits])
+
+        # Stage 3b: Full line-trimmed match (handles minor inner-indent drift safely).
+        old_stripped = [line.strip() for line in old_lines]
+        raw_stripped = [body.strip() for body in raw_bodies]
+        full_trim_hits = [
+            pos
+            for pos in range(0, len(raw_lines) - span + 1)
+            if raw_stripped[pos : pos + span] == old_stripped
+        ]
+        if len(full_trim_hits) == 1:
+            return (
+                _splice_lines(full_trim_hits[0], full_trim_hits[0] + span, reindent=True),
+                "line_trimmed",
+            )
+        if len(full_trim_hits) > 1:
+            _raise_ambiguous("line-trimmed", [(p + 1, p + span) for p in full_trim_hits])
+
+    # Stage 5: Block-anchor match (exact first & last lines + high middle similarity).
+    if span >= 3 and len(raw_lines) >= 3:
+        first_anchor = old_lines[0].strip()
+        last_anchor = old_lines[-1].strip()
+        if first_anchor and last_anchor:
+            old_mid = "\n".join(line.strip() for line in old_lines[1:-1])
+            min_len = max(3, span - 2)
+            max_len = span + 2
+            anchor_candidates: list[tuple[int, int, float]] = []
+            for start in range(0, len(raw_lines) - 2):
+                if raw_bodies[start].strip() != first_anchor:
+                    continue
+                best_end: int | None = None
+                best_ratio = -1.0
+                end_lo = start + min_len - 1
+                end_hi = min(len(raw_lines) - 1, start + max_len - 1)
+                for end in range(end_lo, end_hi + 1):
+                    if raw_bodies[end].strip() != last_anchor:
+                        continue
+                    actual_mid = "\n".join(b.strip() for b in raw_bodies[start + 1 : end])
+                    if not old_mid and not actual_mid:
+                        ratio = 1.0
+                    else:
+                        ratio = difflib.SequenceMatcher(None, actual_mid, old_mid).ratio()
+                    exact_span_bonus = 1e-6 if (end - start + 1) == span else 0.0
+                    if ratio + exact_span_bonus > best_ratio:
+                        best_ratio = ratio + exact_span_bonus
+                        best_end = end
+                if best_end is not None and best_ratio >= 0.65:
+                    anchor_candidates.append((start, best_end, best_ratio))
+            if len(anchor_candidates) > 1:
+                _raise_ambiguous(
+                    "block-anchor",
+                    [(s + 1, e + 1) for s, e, _r in anchor_candidates],
+                )
+            if len(anchor_candidates) == 1 and anchor_candidates[0][2] >= 0.70:
+                start, end, _ratio = anchor_candidates[0]
+                return _splice_lines(start, end + 1, reindent=True), "block_anchor"
+
+    hint = _nearest_line_hint(raw_bodies, old_lines)
+    if for_patch:
+        raise ValueError(
+            f"update preimage must match exactly once in {path_display} (found 0){hint}"
+        )
+    raise ValueError(
+        f"old text not found in {path_display}. "
+        f"It must match exactly once — check whitespace and indentation.{hint}"
+    )
+
+
+def _format_lsp_diagnostic_lines(raw: str, *, max_items: int = 8) -> list[str]:
+    """Return prioritized, bounded multi-line LSP diagnostics (errors first)."""
+
+    lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    first = lines[0]
+    if first in {"ok — no diagnostics", "not supported"} or first.startswith("unavailable"):
+        return [first]
+    errors = [line for line in lines if "[error]" in line]
+    warnings = [line for line in lines if "[warning]" in line and "[error]" not in line]
+    others = [line for line in lines if "[error]" not in line and "[warning]" not in line]
+    ordered = [*errors, *warnings, *others]
+    shown = ordered[:max_items]
+    remaining = len(ordered) - len(shown)
+    if remaining > 0:
+        shown.append(f"... (+{remaining} more diagnostics)")
+    return shown
+
+
+def _build_compact_edit_diff(
+    rel_path: str,
+    before_bytes: bytes | None,
+    after_bytes: bytes | None,
+    *,
+    max_lines: int = 60,
+    max_chars: int = 4_000,
+) -> tuple[str, int, int]:
+    """Return ``(bounded_unified_diff, added_lines, removed_lines)`` for text files."""
+
+    if is_secret_path(rel_path):
+        return "", 0, 0
+    if (before_bytes is not None and b"\0" in before_bytes) or (
+        after_bytes is not None and b"\0" in after_bytes
+    ):
+        return "", 0, 0
+    before_text = (
+        before_bytes.decode("utf-8", errors="replace") if before_bytes is not None else ""
+    )
+    after_text = (
+        after_bytes.decode("utf-8", errors="replace") if after_bytes is not None else ""
+    )
+    before_lines = before_text.splitlines()
+    after_lines = after_text.splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            before_lines,
+            after_lines,
+            fromfile=f"a/{rel_path}" if before_bytes is not None else "/dev/null",
+            tofile=f"b/{rel_path}" if after_bytes is not None else "/dev/null",
+            lineterm="",
+            n=2,
+        )
+    )
+    added = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+    if not diff_lines:
+        return "", 0, 0
+    truncated = False
+    if len(diff_lines) > max_lines:
+        omitted = len(diff_lines) - max_lines
+        diff_lines = [*diff_lines[:max_lines], f"... ({omitted} more diff lines)"]
+        truncated = True
+    rendered = "\n".join(diff_lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 24].rstrip() + "\n... (diff truncated)"
+    elif truncated:
+        pass
+    return rendered, added, removed
+
+
 class WorkspaceTools(Skill):
     """Read, search, edit, and run commands inside the active workspace.
 
@@ -306,6 +692,10 @@ class WorkspaceTools(Skill):
         self._scoped_instruction_handler: Callable[[str], None] | None = None
         self._surfaced_instruction_dirs: set[Path] = {workspace.root.resolve()}
         self._surfaced_instruction_inodes: set[tuple[int, int]] = set()
+        self._recent_edits: deque[dict[str, Any]] = deque(maxlen=64)
+        self._edit_seq = 0
+        if self._lsp is not None and hasattr(self._lsp, "set_workspace_tools"):
+            self._lsp.set_workspace_tools(self)
 
     def set_efficiency_profile(self, profile: str) -> None:
         """Adjust model-facing output limits for the current session."""
@@ -452,12 +842,38 @@ class WorkspaceTools(Skill):
             bool,
             spec(description="Use regex matching; false performs a fixed-string search"),
         ] = True,
+        glob: Annotated[
+            str | None,
+            spec(description="Optional file glob filter (e.g. '*.py', 'src/**/*.ts')"),
+        ] = None,
+        context_lines: Annotated[
+            int,
+            spec(description="Optional number of context lines around each match"),
+        ] = 0,
+        case_sensitive: Annotated[
+            bool | None,
+            spec(description="True=case-sensitive, False=ignore-case, None=smart-case"),
+        ] = None,
+        files_only: Annotated[
+            bool,
+            spec(description="Return only matching file paths"),
+        ] = False,
     ) -> ShellResult:
         """Return bounded ripgrep text plus ``.matches`` edit anchors.
 
-        ``paths`` and ``regex`` accept common search-call conventions. A string
-        ``paths`` value is treated as one path; a sequence searches every path.
+        Runs directly without holding the persistent shell lock so concurrent
+        searches (including ``ws.inspect(searches=[...])``) execute in parallel,
+        with a pure-Python regex fallback when ``rg`` is not installed.
         """
+        if context_lines < 0:
+            raise ValueError("context_lines must be non-negative")
+        context_lines = min(int(context_lines), 20)
+        if glob is not None:
+            glob = glob.strip()
+            if glob:
+                self._assert_internal_glob(glob.lstrip("!"))
+            else:
+                glob = None
         requested = [path] if paths is None else ([paths] if isinstance(paths, str) else paths)
         requested = list(dict.fromkeys(requested))
         if not requested:
@@ -471,27 +887,327 @@ class WorkspaceTools(Skill):
         ]
         for item_path in resolved_paths:
             self._surface_scoped_instructions(item_path if item_path.is_dir() else item_path.parent)
-        targets = [str(item) if item != workspace_root else "." for item in resolved_paths]
-        # Keep the command within NOOA's conservative pure-search grammar so it
-        # can independently harvest and verify editable Match anchors. ``-i``
-        # reproduces ripgrep smart-case for patterns without uppercase letters.
-        args = ["rg", "-n"]
-        if not any(character.isupper() for character in pattern):
-            args.append("-i")
-        if not regex:
-            args.append("-F")
-        args.extend(["--", pattern, *targets])
-        cmd = " ".join(shlex.quote(arg) for arg in args)
-        async with self._pinned_shell_cwd():
-            result = await self._shell.run(cmd, timeout=self._default_timeout)
-            self._absolutize_harvested_matches(result)
-        bounded = self._cap_shell_result(self._redact_secret_search(result))
+
+        rg_bin = _find_rg_executable()
+        if rg_bin is not None:
+            result = await self._run_rg_search(
+                rg_bin,
+                workspace_root,
+                resolved_paths,
+                pattern=pattern,
+                regex=regex,
+                glob=glob,
+                context_lines=context_lines,
+                case_sensitive=case_sensitive,
+                files_only=files_only,
+            )
+        else:
+            result = await asyncio.to_thread(
+                self._python_search,
+                workspace_root,
+                resolved_paths,
+                pattern=pattern,
+                regex=regex,
+                glob=glob,
+                context_lines=context_lines,
+                case_sensitive=case_sensitive,
+                files_only=files_only,
+            )
+        bounded = self._cap_shell_result(
+            self._redact_secret_search(result, files_only=files_only)
+        )
         return SearchResult(
             stdout=bounded.stdout,
             stderr=bounded.stderr,
             returncode=bounded.returncode,
             matches=bounded.matches,
             timed_out=bounded.timed_out,
+        )
+
+    async def _run_rg_search(
+        self,
+        rg_bin: str,
+        workspace_root: Path,
+        resolved_paths: list[Path],
+        *,
+        pattern: str,
+        regex: bool,
+        glob: str | None,
+        context_lines: int,
+        case_sensitive: bool | None,
+        files_only: bool,
+    ) -> ShellResult:
+        targets = [
+            item.relative_to(workspace_root).as_posix() if item != workspace_root else "."
+            for item in resolved_paths
+        ]
+        args = [rg_bin, "--no-heading", "--color=never"]
+        if files_only:
+            args.append("-l")
+        else:
+            args.extend(["-n", "-H"])
+            if context_lines > 0:
+                args.extend(["-C", str(context_lines)])
+        if case_sensitive is True:
+            args.append("-s")
+        elif case_sensitive is False or not any(character.isupper() for character in pattern):
+            args.append("-i")
+        else:
+            args.append("-s")
+        if not regex:
+            args.append("-F")
+        if glob is not None:
+            args.extend(["--glob", glob])
+        args.extend(["--", pattern, *targets])
+
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=workspace_root,
+            env=scrubbed_subprocess_env(),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        timed_out = False
+        try:
+            raw_out, raw_err = await asyncio.wait_for(
+                process.communicate(), timeout=self._default_timeout
+            )
+        except TimeoutError:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with contextlib.suppress(Exception):
+                raw_out, raw_err = await asyncio.wait_for(process.communicate(), timeout=2.0)
+            raw_out = b""
+            raw_err = b"search timed out"
+        finally:
+            transport = getattr(process, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.close()
+
+        stdout = raw_out.decode("utf-8", errors="replace").strip()
+        stderr = raw_err.decode("utf-8", errors="replace").strip()
+        returncode = 124 if timed_out else int(process.returncode or 0)
+        matches = (
+            []
+            if files_only or timed_out
+            else self._harvest_rg_matches(workspace_root, stdout)
+        )
+        return ShellResult(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=returncode,
+            matches=matches,
+            timed_out=timed_out,
+        )
+
+    def _harvest_rg_matches(self, workspace_root: Path, stdout: str) -> list[Match]:
+        if not stdout:
+            return []
+        raw_hits: list[tuple[Path, int, str]] = []
+        file_lines_needed: dict[Path, set[int]] = {}
+        for line in stdout.splitlines():
+            match = re.match(r"^(.+?):(\d+):(.*)$", line)
+            if match is None:
+                continue
+            rel_raw, lineno_raw, text_part = match.group(1), match.group(2), match.group(3)
+            rel_clean = rel_raw.removeprefix("./")
+            if is_secret_path(rel_clean):
+                continue
+            try:
+                candidate = (workspace_root / rel_clean).resolve()
+                if not candidate.is_relative_to(workspace_root) or not candidate.is_file():
+                    continue
+                lineno = int(lineno_raw)
+            except (OSError, ValueError):
+                continue
+            raw_hits.append((candidate, lineno, text_part))
+            file_lines_needed.setdefault(candidate, set()).add(lineno)
+            if len(raw_hits) >= self._max_search_results:
+                break
+
+        exact_line_cache: dict[tuple[Path, int], str] = {}
+        for candidate, needed in file_lines_needed.items():
+            max_needed = max(needed)
+            try:
+                with candidate.open(encoding="utf-8", errors="replace") as stream:
+                    for lineno, disk_line in enumerate(stream, 1):
+                        if lineno in needed:
+                            exact_line_cache[(candidate, lineno)] = disk_line
+                        if lineno >= max_needed:
+                            break
+            except OSError:
+                continue
+
+        harvested: list[Match] = []
+        for candidate, lineno, fallback_text in raw_hits:
+            disk_line = exact_line_cache.get((candidate, lineno), fallback_text + "\n")
+            harvested.append(
+                WorkspaceMatch(
+                    str(candidate),
+                    lineno,
+                    lineno,
+                    disk_line,
+                    resolved_path=candidate,
+                )
+            )
+        return harvested
+
+    def _python_search(
+        self,
+        workspace_root: Path,
+        resolved_paths: list[Path],
+        *,
+        pattern: str,
+        regex: bool,
+        glob: str | None,
+        context_lines: int,
+        case_sensitive: bool | None,
+        files_only: bool,
+    ) -> ShellResult:
+        flags = 0
+        if case_sensitive is False or (
+            case_sensitive is None and not any(ch.isupper() for ch in pattern)
+        ):
+            flags = re.IGNORECASE
+        expr = pattern if regex else re.escape(pattern)
+        try:
+            compiled = re.compile(expr, flags)
+        except re.error as exc:
+            return ShellResult(
+                stdout="",
+                stderr=f"invalid search pattern: {exc}",
+                returncode=2,
+                matches=[],
+            )
+
+        negate_glob = False
+        glob_pattern = glob
+        if glob_pattern and glob_pattern.startswith("!"):
+            negate_glob = True
+            glob_pattern = glob_pattern[1:]
+
+        def _matches_search_glob(rel_posix: str) -> bool:
+            if not glob_pattern:
+                return True
+            matched = (
+                _matches_glob(rel_posix, glob_pattern)
+                if "/" in glob_pattern
+                else (
+                    fnmatch.fnmatch(Path(rel_posix).name, glob_pattern)
+                    or _matches_glob(rel_posix, glob_pattern)
+                )
+            )
+            return not matched if negate_glob else matched
+
+        candidate_files: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
+        for root in resolved_paths:
+            if root.is_file():
+                try:
+                    rel_posix = root.relative_to(workspace_root).as_posix()
+                except ValueError:
+                    continue
+                if (
+                    root not in seen_paths
+                    and not is_secret_path(rel_posix)
+                    and _matches_search_glob(rel_posix)
+                ):
+                    seen_paths.add(root)
+                    candidate_files.append((rel_posix, root))
+                continue
+            for dirpath, dirnames, filenames in os.walk(
+                root, onerror=lambda _err: None, followlinks=False
+            ):
+                dirnames[:] = sorted(
+                    name for name in dirnames if name not in _IGNORED_LIST_DIRS
+                )
+                directory = Path(dirpath)
+                for name in sorted(filenames):
+                    item = directory / name
+                    try:
+                        if item.is_symlink() or not item.is_file():
+                            continue
+                        resolved = item.resolve()
+                        if resolved in seen_paths or not resolved.is_relative_to(workspace_root):
+                            continue
+                        rel_posix = resolved.relative_to(workspace_root).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                    if is_secret_path(rel_posix) or not _matches_search_glob(rel_posix):
+                        continue
+                    seen_paths.add(resolved)
+                    candidate_files.append((rel_posix, resolved))
+
+        out_lines: list[str] = []
+        matches: list[Match] = []
+        max_file_bytes = max(self._max_file_bytes, 2_000_000)
+
+        for rel_posix, resolved in candidate_files:
+            try:
+                if resolved.stat().st_size > max_file_bytes:
+                    continue
+                raw = resolved.read_bytes()
+            except OSError:
+                continue
+            if b"\0" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            file_lines = text.splitlines(keepends=True)
+            hit_indices = [
+                idx
+                for idx, line in enumerate(file_lines)
+                if compiled.search(line.rstrip("\r\n")) is not None
+            ]
+            if not hit_indices:
+                continue
+            if files_only:
+                out_lines.append(rel_posix)
+                continue
+
+            if context_lines > 0:
+                intervals: list[tuple[int, int]] = []
+                for idx in hit_indices:
+                    lo = max(0, idx - context_lines)
+                    hi = min(len(file_lines) - 1, idx + context_lines)
+                    if intervals and lo <= intervals[-1][1] + 1:
+                        intervals[-1] = (intervals[-1][0], max(intervals[-1][1], hi))
+                    else:
+                        intervals.append((lo, hi))
+                hit_set = set(hit_indices)
+                for block_i, (lo, hi) in enumerate(intervals):
+                    if block_i > 0:
+                        out_lines.append("--")
+                    for idx in range(lo, hi + 1):
+                        body = file_lines[idx].rstrip("\r\n")
+                        sep = ":" if idx in hit_set else "-"
+                        out_lines.append(f"{rel_posix}{sep}{idx + 1}{sep}{body}")
+            else:
+                for idx in hit_indices:
+                    body = file_lines[idx].rstrip("\r\n")
+                    out_lines.append(f"{rel_posix}:{idx + 1}:{body}")
+
+            for idx in hit_indices:
+                if len(matches) < self._max_search_results:
+                    matches.append(
+                        WorkspaceMatch(
+                            str(resolved),
+                            idx + 1,
+                            idx + 1,
+                            file_lines[idx],
+                            resolved_path=resolved,
+                        )
+                    )
+
+        stdout = "\n".join(out_lines)
+        return ShellResult(
+            stdout=stdout,
+            stderr="",
+            returncode=0 if out_lines else 1,
+            matches=matches,
+            timed_out=False,
         )
 
     async def list_files(
@@ -656,8 +1372,7 @@ class WorkspaceTools(Skill):
                     )
             result = self._native_replace_match(resolved, match, new_text)
             self._surface_scoped_instructions(resolved.parent)
-            if self._lsp is not None:
-                await self._lsp.sync_paths([resolved])
+            await self._sync_and_attach_diagnostics(resolved, result)
             return result
         if isinstance(match, str):
             if new is None:
@@ -668,8 +1383,7 @@ class WorkspaceTools(Skill):
             resolved = await self._authorize_path(match, PermissionCategory.EDIT, tool="ws_edit")
             result = self._native_replace_string(resolved, match, new_text, new)
             self._surface_scoped_instructions(resolved.parent)
-            if self._lsp is not None:
-                await self._lsp.sync_paths([resolved])
+            await self._sync_and_attach_diagnostics(resolved, result)
             return result
         raise TypeError("replace expects a Match or path string")
 
@@ -698,16 +1412,59 @@ class WorkspaceTools(Skill):
         resolved = await self._authorize_path(path, PermissionCategory.EDIT, tool="write_file")
         result = self._commit_file_write(resolved, content.encode("utf-8"), content)
         self._surface_scoped_instructions(resolved.parent)
-        if self._lsp is not None:
-            await self._lsp.sync_paths([resolved])
+        await self._sync_and_attach_diagnostics(resolved, result)
         return result
+
+    async def _sync_and_attach_diagnostics(self, resolved: Path, result: FileWrite) -> None:
+        if self._lsp is None:
+            return
+        await self._lsp.sync_paths([resolved])
+        if not hasattr(self._lsp, "diagnostics_for_paths"):
+            return
+        rel = self._workspace.relpath(resolved)
+        diagnostics: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            diagnostics = await self._lsp.diagnostics_for_paths([rel])
+        raw = diagnostics.get(rel) or ""
+        diag_lines = _format_lsp_diagnostic_lines(raw, max_items=8)
+        if not diag_lines:
+            return
+        first = diag_lines[0]
+        if first in {"ok — no diagnostics", "not supported"} or first.startswith("unavailable"):
+            return
+        result.message += "\nDiagnostics:\n" + "\n".join(f"  {line}" for line in diag_lines)
+
+    def _record_edit_diff(
+        self,
+        resolved: Path,
+        before_bytes: bytes | None,
+        after_bytes: bytes | None,
+        *,
+        operation: str,
+    ) -> str:
+        rel = self._workspace.relpath(resolved)
+        diff_text, added, removed = _build_compact_edit_diff(rel, before_bytes, after_bytes)
+        if not diff_text and added == 0 and removed == 0:
+            return ""
+        self._edit_seq += 1
+        self._recent_edits.append(
+            {
+                "seq": self._edit_seq,
+                "path": rel,
+                "operation": operation,
+                "edit_diff": diff_text,
+                "added_lines": added,
+                "removed_lines": removed,
+            }
+        )
+        return diff_text
 
     def _commit_file_write(
         self, resolved: Path, data: bytes, content: str, *, mode: int | None = None,
         result: FileWrite | None = None,
     ) -> FileWrite:
         """Validate a complete postimage before opening a journaled mutation."""
-        self._validate_python_source(resolved, data)
+        self._validate_source_postimage(resolved, data)
         oversized = self._preimage_exceeds_blob_limit(resolved)
         durable = self._begin_durable_file_operation(resolved)
         mut = self._journal.record_preimage(resolved)
@@ -721,6 +1478,15 @@ class WorkspaceTools(Skill):
             raise
         self._refresh_read_fingerprint(resolved)
         result = result or written
+        if (not mut.existed_before) or (mut.pre_bytes is not None):
+            compact_diff = self._record_edit_diff(
+                resolved,
+                mut.pre_bytes if mut.existed_before else None,
+                data,
+                operation="update" if mut.existed_before else "add",
+            )
+            if compact_diff:
+                result.diff = compact_diff
         if oversized:
             result.message += self._durable_skip_note()
         return result
@@ -767,11 +1533,12 @@ class WorkspaceTools(Skill):
             raise TypeError(f"patch changes must be a list of dictionaries; use {example}")
         if not changes:
             raise ValueError("patch requires at least one change")
-        if len(changes) > 50:
-            raise ValueError("patch accepts at most 50 files")
+        if len(changes) > 200:
+            raise ValueError("patch accepts at most 200 changes")
 
-        prepared: list[dict[str, Any]] = []
-        seen: set[Path] = set()
+        validated_steps: list[dict[str, Any]] = []
+        authorized_paths: set[Path] = set(preauthorized or ())
+        distinct_paths: set[Path] = set()
         # Resolve and authorize the entire batch before reading preimages.
         for index, raw in enumerate(changes):
             if not isinstance(raw, dict):
@@ -788,20 +1555,16 @@ class WorkspaceTools(Skill):
             for key in ("old", "new"):
                 if raw[key] is not None and not isinstance(raw[key], str):
                     raise TypeError(f"patch {key} must be a string or None for {path}; use {example}")
-            if preauthorized is not None:
-                resolved = self._workspace.resolve(path)
-                if resolved not in preauthorized:
-                    resolved = await self._authorize_path(
-                        path, PermissionCategory.EDIT, tool="apply_patch"
-                    )
-            else:
+            resolved = self._workspace.resolve(path)
+            if resolved not in authorized_paths:
                 resolved = await self._authorize_path(
                     path, PermissionCategory.EDIT, tool="apply_patch"
                 )
-            if resolved in seen:
-                raise ValueError(f"patch target repeated: {path}")
-            seen.add(resolved)
-            prepared.append(
+                authorized_paths.add(resolved)
+            distinct_paths.add(resolved)
+            if len(distinct_paths) > 50:
+                raise ValueError("patch accepts at most 50 files")
+            validated_steps.append(
                 {
                     "path": path,
                     "resolved": resolved,
@@ -810,70 +1573,95 @@ class WorkspaceTools(Skill):
                 }
             )
 
-        for item in prepared:
-            target = cast(Path, item["resolved"])
-            old = item["old"]
-            new = item["new"]
-            exists = target.is_file()
-            if target.exists() and not exists:
-                raise ValueError(f"patch target is not a file: {item['path']}")
-            before_bytes = target.read_bytes() if exists else None
-            if before_bytes is not None and len(before_bytes) > self._journal.blob_limit:
-                raise ValueError(
-                    f"patch target exceeds atomic rollback limit ({self._journal.blob_limit} bytes): "
-                    f"{item['path']}"
-                )
-            if before_bytes is not None and b"\0" in before_bytes:
-                raise ValueError(f"binary patch targets are not supported: {item['path']}")
-            before = before_bytes.decode("utf-8") if before_bytes is not None else None
-            if old is None:
-                if exists:
+        # Fold multiple ordered hunks targeting the same file atomically in memory.
+        by_path: dict[Path, dict[str, Any]] = {}
+        for step in validated_steps:
+            target = cast(Path, step["resolved"])
+            path_label = str(step["path"])
+            old = step["old"]
+            new = step["new"]
+
+            state = by_path.get(target)
+            if state is None:
+                exists = target.is_file()
+                if target.exists() and not exists:
+                    raise ValueError(f"patch target is not a file: {path_label}")
+                before_bytes = target.read_bytes() if exists else None
+                if before_bytes is not None and len(before_bytes) > self._journal.blob_limit:
                     raise ValueError(
-                        f"create preimage failed; file already exists: {item['path']}. "
+                        f"patch target exceeds atomic rollback limit ({self._journal.blob_limit} bytes): "
+                        f"{path_label}"
+                    )
+                if before_bytes is not None and b"\0" in before_bytes:
+                    raise ValueError(f"binary patch targets are not supported: {path_label}")
+                before = before_bytes.decode("utf-8") if before_bytes is not None else None
+                state = {
+                    "path": path_label,
+                    "resolved": target,
+                    "initial_exists": exists,
+                    "before": before,
+                    "before_bytes": before_bytes,
+                    "current": before,
+                    "mode": target.stat().st_mode if exists else None,
+                }
+                by_path[target] = state
+
+            current_text: str | None = state["current"]
+            if old is None:
+                if current_text is not None:
+                    raise ValueError(
+                        f"create preimage failed; file already exists: {path_label}. "
                         "Use exact old text for an update, or write(path, content) to overwrite it."
                     )
                 if new is None:
-                    raise ValueError(f"create requires new content: {item['path']}")
-                after = new
-                operation = "add"
-            elif not exists:
-                raise ValueError(f"update preimage failed; file does not exist: {item['path']}")
+                    raise ValueError(f"create requires new content: {path_label}")
+                state["current"] = new
+            elif current_text is None:
+                raise ValueError(f"update preimage failed; file does not exist: {path_label}")
             elif new is None:
-                if old != before:
+                if old != current_text:
                     raise ValueError(
-                        f"delete preimage mismatch; old must equal the full file: {item['path']}"
+                        f"delete preimage mismatch; old must equal the full file: {path_label}"
                     )
-                after = None
-                operation = "delete"
+                state["current"] = None
             else:
-                if old == "" and (before or "") != "":
+                if old == "" and current_text != "":
                     raise ValueError(
-                        f"update requires nonempty old text in {item['path']}; "
+                        f"update requires nonempty old text in {path_label}; "
                         "use write(path, content) to replace an empty file"
                     )
-                current_text = before or ""
                 if old == "":
-                    after = new
+                    state["current"] = new
                 else:
-                    occurrences = current_text.count(old)
-                    if occurrences != 1:
-                        raise ValueError(
-                            f"update preimage must match exactly once in {item['path']} "
-                            f"(found {occurrences})"
-                        )
-                    after = current_text.replace(old, new, 1)
+                    updated_text, _stage = _apply_unique_replacement(
+                        current_text, old, new, path_label, for_patch=True
+                    )
+                    state["current"] = updated_text
+
+        prepared: list[dict[str, Any]] = []
+        for item in by_path.values():
+            target = cast(Path, item["resolved"])
+            initial_exists = bool(item["initial_exists"])
+            after: str | None = item["current"]
+            if not initial_exists and after is None:
+                raise ValueError(
+                    f"patch creates and deletes {item['path']} in the same batch"
+                )
+            if not initial_exists and after is not None:
+                operation = "add"
+            elif initial_exists and after is None:
+                operation = "delete"
+            else:
                 operation = "update"
             candidate_bytes = after.encode("utf-8") if after is not None else None
             if candidate_bytes is not None:
-                self._validate_python_source(target, candidate_bytes, before=before_bytes)
+                self._validate_source_postimage(target, candidate_bytes, before=item["before_bytes"])
             item.update(
-                before=before,
-                before_bytes=before_bytes,
                 after=after,
                 after_bytes=candidate_bytes,
                 operation=operation,
-                mode=target.stat().st_mode if exists else None,
             )
+            prepared.append(item)
 
         temporary: dict[Path, Path] = {}
         mutations = []
@@ -948,6 +1736,12 @@ class WorkspaceTools(Skill):
                     self._read_fingerprints.pop(str(target), None)
                 else:
                     self._refresh_read_fingerprint(target)
+                self._record_edit_diff(
+                    target,
+                    item["before_bytes"],
+                    item["after_bytes"],
+                    operation=item["operation"],
+                )
         except Exception as exc:
             rollback_error: Exception | None = None
             try:
@@ -991,32 +1785,45 @@ class WorkspaceTools(Skill):
                 changed_paths.append(item["path"])
             else:
                 deleted_paths.append(item["path"])
-        if self._lsp is not None and deleted_paths:
-            await self._lsp.sync_paths(deleted_paths)
+        if self._lsp is not None and (deleted_paths or changed_paths):
+            await self._lsp.sync_paths([*deleted_paths, *changed_paths])
         if self._lsp is not None and changed_paths:
             diagnostics = await self._lsp.diagnostics_for_paths(changed_paths)
             rows.append("Diagnostics:")
             for path, result in diagnostics.items():
-                first = result.splitlines()[0] if result else "unavailable"
-                rows.append(f"  {path}: {first}")
+                diag_lines = _format_lsp_diagnostic_lines(result, max_items=8)
+                if not diag_lines:
+                    rows.append(f"  {path}: unavailable")
+                elif len(diag_lines) == 1:
+                    rows.append(f"  {path}: {diag_lines[0]}")
+                else:
+                    rows.append(f"  {path}:")
+                    for diag_line in diag_lines:
+                        rows.append(f"    {diag_line}")
         return "\n".join(rows)
 
     async def apply_unified_diff(
         self,
         diff_text: Annotated[
             str,
-            spec(description="Unified diff text (git-style ---/+++/@@ hunks) to apply atomically"),
+            spec(
+                description=(
+                    "Unified diff (git ---/+++/@@ hunks) or Codex *** Begin Patch text "
+                    "to apply atomically"
+                )
+            ),
         ],
     ) -> str:
-        """Apply a unified diff as one transactional, journaled patch.
+        """Apply a unified diff or Codex patch as one transactional, journaled patch.
 
         Context lines are verified against current file content; a mismatch
-        aborts before any file changes. Creates use '--- /dev/null' and
-        deletes use '+++ /dev/null'.
+        aborts before any file changes. Supports both git-style unified diffs
+        ('--- /dev/null' / '+++ /dev/null') and OpenAI/Codex '*** Begin Patch'
+        format ('*** Update File:', '*** Add File:', '*** Delete File:', '*** Move to:').
         """
         from noah_code.tools.diff_tools import (
             materialize_change,
-            parse_unified_diff,
+            parse_patch,
         )
 
         if not isinstance(diff_text, str):
@@ -1026,7 +1833,7 @@ class WorkspaceTools(Skill):
             )
         if not diff_text or not diff_text.strip():
             raise ValueError("diff text is required")
-        parsed = parse_unified_diff(diff_text)
+        parsed = parse_patch(diff_text)
         async with self._coordinator.lock:
             changes: list[dict[str, str | None]] = []
             preauthorized: set[Path] = set()
@@ -1059,13 +1866,33 @@ class WorkspaceTools(Skill):
                             f"non-UTF-8 patch targets are not supported: {file_diff.path}"
                         ) from exc
                 materialized = materialize_change(file_diff, current)
-                changes.append(
-                    {
-                        "path": str(resolved),
-                        "old": materialized.old,
-                        "new": materialized.new,
-                    }
-                )
+                if materialized.move_to:
+                    dest_resolved = await self._authorize_path(
+                        materialized.move_to, PermissionCategory.EDIT, tool="apply_patch"
+                    )
+                    preauthorized.add(dest_resolved)
+                    changes.append(
+                        {
+                            "path": str(resolved),
+                            "old": materialized.old,
+                            "new": None,
+                        }
+                    )
+                    changes.append(
+                        {
+                            "path": str(dest_resolved),
+                            "old": None,
+                            "new": materialized.new,
+                        }
+                    )
+                else:
+                    changes.append(
+                        {
+                            "path": str(resolved),
+                            "old": materialized.old,
+                            "new": materialized.new,
+                        }
+                    )
             report = await self._apply_patch_locked(changes, preauthorized=preauthorized)
         return f"Applied unified diff ({len(parsed)} file(s)):\n{report}"
 
@@ -1512,18 +2339,9 @@ class WorkspaceTools(Skill):
         except UnicodeDecodeError:
             codec = "latin-1"  # byte-lossless fallback for legacy encodings
             text = data.decode(codec)
-        count = text.count(old)
-        if count == 0:
-            raise ValueError(
-                f"old text not found in {path_display}. "
-                "It must match exactly once — check whitespace and indentation."
-            )
-        if count > 1:
-            raise ValueError(
-                f"old text matched {count} times in {path_display}. "
-                "It must match exactly once — add surrounding context to make it unique."
-            )
-        new_content = text.replace(old, new, 1)
+        new_content, _stage = _apply_unique_replacement(
+            text, old, new, path_display, for_patch=False
+        )
         mode = resolved.stat().st_mode & 0o7777
         result = FileWrite(
             path=path_display,
@@ -1599,6 +2417,91 @@ class WorkspaceTools(Skill):
         return self._commit_file_write(
             resolved, new_content.encode(codec), new_content, mode=mode, result=result
         )
+
+    def _validate_source_postimage(
+        self, resolved: Path, data: bytes, *, before: bytes | None = None
+    ) -> None:
+        """Fast stdlib syntax validation for Python, JSON, and TOML postimages."""
+        suffix = resolved.suffix.lower()
+        if suffix in {".py", ".pyi"}:
+            self._validate_python_source(resolved, data, before=before)
+        elif suffix == ".json":
+            self._validate_json_source(resolved, data, before=before)
+        elif suffix == ".toml":
+            self._validate_toml_source(resolved, data)
+
+    def _validate_json_source(
+        self, resolved: Path, data: bytes, *, before: bytes | None = None
+    ) -> None:
+        """Validate strict JSON postimages before writing; skip known JSONC configs."""
+        if resolved.name.lower() in {"tsconfig.json", "jsconfig.json"} or ".vscode" in resolved.parts:
+            return
+        display = self._workspace.relpath(resolved)
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"JSON syntax validation failed: {display}: invalid UTF-8 ({exc}). "
+                "No files changed."
+            ) from exc
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            if before is None and resolved.is_file():
+                with contextlib.suppress(OSError):
+                    before = resolved.read_bytes()
+            if before is not None:
+                before_text = before.decode("utf-8-sig", errors="replace")
+                if "//" in before_text or "/*" in before_text:
+                    try:
+                        json.loads(before_text)
+                    except json.JSONDecodeError:
+                        # Existing file is commented JSONC; do not block edits.
+                        return
+            lines = text.splitlines()
+            line_text = lines[exc.lineno - 1] if 1 <= exc.lineno <= len(lines) else ""
+            column = max(1, exc.colno)
+            left = max(0, column - 81)
+            excerpt = line_text[left : left + 200]
+            caret = " " * min(200, max(0, column - left - 1)) + "^"
+            context = f"\n{excerpt}\n{caret}" if excerpt else ""
+            raise ValueError(
+                f"JSON syntax validation failed: {display}:{exc.lineno}:{column}: "
+                f"{exc.msg}. No files changed.{context}"
+            ) from exc
+
+    def _validate_toml_source(self, resolved: Path, data: bytes) -> None:
+        """Validate TOML postimages via stdlib tomllib before writing."""
+        display = self._workspace.relpath(resolved)
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"TOML syntax validation failed: {display}: invalid UTF-8 ({exc}). "
+                "No files changed."
+            ) from exc
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            msg = str(exc)
+            loc_match = re.search(r"at line (\d+), column (\d+)", msg)
+            context = ""
+            loc_suffix = ""
+            if loc_match is not None:
+                lineno = int(loc_match.group(1))
+                column = max(1, int(loc_match.group(2)))
+                loc_suffix = f":{lineno}:{column}"
+                lines = text.splitlines()
+                line_text = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                left = max(0, column - 81)
+                excerpt = line_text[left : left + 200]
+                caret = " " * min(200, max(0, column - left - 1)) + "^"
+                if excerpt:
+                    context = f"\n{excerpt}\n{caret}"
+            raise ValueError(
+                f"TOML syntax validation failed: {display}{loc_suffix}: {msg}. "
+                f"No files changed.{context}"
+            ) from exc
 
     def _validate_python_source(
         self, resolved: Path, data: bytes, *, before: bytes | None = None
@@ -1764,12 +2667,22 @@ class WorkspaceTools(Skill):
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ValueError("glob pattern must stay inside the workspace")
 
-    def _redact_secret_search(self, result: ShellResult) -> ShellResult:
-        stdout = "".join(
-            line
-            for line in (result.stdout or "").splitlines(keepends=True)
-            if not is_secret_path(_rg_hit_path(line) or "")
-        )
+    def _redact_secret_search(
+        self, result: ShellResult, *, files_only: bool = False
+    ) -> ShellResult:
+        filtered_lines: list[str] = []
+        for line in (result.stdout or "").splitlines(keepends=True):
+            stripped = line.strip()
+            if files_only:
+                if stripped and is_secret_path(stripped.removeprefix("./")):
+                    continue
+                filtered_lines.append(line)
+                continue
+            hit_path = _rg_hit_path(line)
+            if hit_path and is_secret_path(hit_path.removeprefix("./")):
+                continue
+            filtered_lines.append(line)
+        stdout = "".join(filtered_lines)
         matches = result.matches
         if matches:
             matches = [
@@ -1825,8 +2738,14 @@ class WorkspaceTools(Skill):
 
 def _rg_hit_path(line: str) -> str | None:
     stripped = line.strip()
-    if not stripped:
+    if not stripped or stripped == "--":
         return None
+    colon_match = re.match(r"^(.+?):(\d+):", stripped)
+    if colon_match is not None:
+        return colon_match.group(1)
+    context_match = re.match(r"^(.+?)-(\d+)-", stripped)
+    if context_match is not None:
+        return context_match.group(1)
     parts = stripped.split(":", 2)
     if len(parts) < 2:
         return None

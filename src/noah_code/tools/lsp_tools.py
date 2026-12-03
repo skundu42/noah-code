@@ -11,7 +11,8 @@ import re
 import shutil
 import signal
 import subprocess
-from collections import Counter
+import time
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -136,6 +137,60 @@ def _position_for_file(resolved: Path, line: int, column: int) -> dict[str, int]
     return {"line": line - 1, "character": column - 1}
 
 
+def _utf16_offset_to_index(line: str, utf16_col: int) -> int:
+    """Translate an LSP UTF-16 code-unit offset into a Python string index."""
+    if utf16_col <= 0:
+        return 0
+    units = 0
+    for idx, ch in enumerate(line):
+        if units >= utf16_col:
+            return idx
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(line)
+
+
+def _apply_lsp_text_edits(text: str, edits: list[dict[str, Any]]) -> str:
+    """Apply LSP TextEdits to a UTF-8 file string, rejecting overlapping ranges."""
+    if not edits:
+        return text
+    lines = text.splitlines(keepends=True)
+    line_starts: list[int] = []
+    offset = 0
+    for line in lines:
+        line_starts.append(offset)
+        offset += len(line)
+    line_starts.append(offset)
+
+    def _to_char_offset(pos: dict[str, Any]) -> int:
+        lineno = int(pos.get("line", 0))
+        char = int(pos.get("character", 0))
+        if lineno < 0:
+            return 0
+        if lineno >= len(lines):
+            return len(text)
+        line_body = lines[lineno].rstrip("\r\n")
+        return line_starts[lineno] + _utf16_offset_to_index(line_body, char)
+
+    spans: list[tuple[int, int, str]] = []
+    for edit in edits:
+        rng = edit.get("range") or {}
+        start = _to_char_offset(rng.get("start") or {})
+        end = _to_char_offset(rng.get("end") or rng.get("start") or {})
+        if end < start:
+            raise ValueError("invalid LSP TextEdit range: end precedes start")
+        spans.append((start, end, str(edit.get("newText", ""))))
+
+    spans.sort(key=lambda item: (item[0], item[1]))
+    for prev, nxt in zip(spans, spans[1:], strict=False):
+        if nxt[0] < prev[1]:
+            raise ValueError("overlapping LSP TextEdits cannot be applied safely")
+
+    updated = text
+    for start, end, new_text in reversed(spans):
+        updated = updated[:start] + new_text + updated[end:]
+    return updated
+
+
 def _location_text(item: dict[str, Any], root: Path) -> str:
     target = item.get("targetUri") or item.get("uri") or ""
     target_range = item.get("targetSelectionRange") or item.get("range") or {}
@@ -165,6 +220,8 @@ class _LSPClient:
         self._diagnostics: dict[str, list[dict[str, Any]]] = {}
         self._diagnostic_events: dict[str, asyncio.Event] = {}
         self._open_documents: dict[str, tuple[tuple[int, int], int, Path, str]] = {}
+        self._seen_diagnostics = False
+        self._started_at = 0.0
         self._closed = False
 
     def _healthy(self) -> bool:
@@ -218,6 +275,8 @@ class _LSPClient:
             self._open_documents.clear()
             self._diagnostics.clear()
             self._diagnostic_events.clear()
+            self._seen_diagnostics = False
+            self._started_at = time.monotonic()
             if stale is not None:
                 # Never drop a live handle: the old server would leak.
                 await self._terminate(stale)
@@ -249,6 +308,7 @@ class _LSPClient:
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
                         "rename": {"prepareSupport": True},
+                        "callHierarchy": {"dynamicRegistration": False},
                         "diagnostic": {},
                         "synchronization": {"didSave": True},
                     },
@@ -360,10 +420,41 @@ class _LSPClient:
         with contextlib.suppress(Exception):
             await self.open_document(path, language)
 
-    async def wait_diagnostics(self, uri: str, timeout: float = 0.35) -> list[dict[str, Any]]:
+    async def wait_diagnostics(
+        self,
+        uri: str,
+        timeout: float | None = None,
+        *,
+        retries: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Wait for pushed diagnostics with adaptive retry slices for cold LSP servers."""
         event = self._diagnostic_events.setdefault(uri, asyncio.Event())
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(event.wait(), timeout=timeout)
+        if event.is_set():
+            return self._diagnostics.get(uri, [])
+
+        is_cold = not self._seen_diagnostics or (
+            self._started_at > 0.0 and (time.monotonic() - self._started_at) < 5.0
+        )
+        if timeout is None:
+            slices: tuple[float, ...] = (0.35, 0.75, 1.4) if is_cold else (0.35, 0.45)
+        else:
+            budget = max(float(timeout), 0.0)
+            attempts = max(int(retries), 1)
+            if attempts == 1 or budget <= 0.0:
+                slices = (budget,)
+            else:
+                weights = [2**idx for idx in range(attempts)]
+                total_w = sum(weights)
+                slices = tuple(budget * (w / total_w) for w in weights)
+
+        for slice_timeout in slices:
+            if event.is_set():
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=slice_timeout)
+                break
+            except TimeoutError:
+                continue
         return self._diagnostics.get(uri, [])
 
     async def _send(self, message: dict[str, Any]) -> None:
@@ -472,6 +563,7 @@ class _LSPClient:
         if method == "textDocument/publishDiagnostics":
             params = message.get("params", {})
             uri = str(params.get("uri", ""))
+            self._seen_diagnostics = True
             self._diagnostics[uri] = list(params.get("diagnostics") or [])
             self._diagnostic_events.setdefault(uri, asyncio.Event()).set()
 
@@ -1168,6 +1260,8 @@ class LSPTools(Skill):
         server_overrides: dict[str, list[str]] | None = None,
         max_symbols: int = 300,
         max_file_bytes: int = 512_000,
+        max_cache_entries: int = 256,
+        workspace_tools: Any = None,
     ) -> None:
         super().__init__()
         self._workspace = workspace
@@ -1177,9 +1271,25 @@ class LSPTools(Skill):
         self._enabled = enabled
         self._overrides = server_overrides or {}
         self._max_symbols = max_symbols
+        self._max_cache_entries = max(int(max_cache_entries), 1)
+        self._workspace_revision = 0
+        self._ws: Any = workspace_tools
         self._clients: dict[tuple[str, ...], _LSPClient] = {}
-        self._request_cache: dict[tuple[str, str, tuple[int, int], str], Any] = {}
+        self._request_cache: OrderedDict[
+            tuple[str, str, int, tuple[int, int], str], Any
+        ] = OrderedDict()
         self._map = RepositoryMap(workspace.root, max_file_bytes=max_file_bytes)
+
+    @hidden
+    def set_workspace_tools(self, workspace_tools: Any) -> None:
+        """Attach WorkspaceTools so ``rename_apply`` routes edits through ``apply_patch``."""
+        self._ws = workspace_tools
+
+    @hidden
+    def bump_workspace_revision(self) -> int:
+        """Invalidate cross-file cached LSP queries after workspace mutations."""
+        self._workspace_revision += 1
+        return self._workspace_revision
 
     async def definition(
         self,
@@ -1274,31 +1384,47 @@ class LSPTools(Skill):
     ) -> str:
         """Search workspace declarations without building an embedding index."""
         await self._authorize_target(query or "*")
-        lsp_rows: list[str] = []
-        tried: set[str] = set()
+        languages: list[str] = []
+        seen_languages: set[str] = set()
         for path in await asyncio.to_thread(self._map._files):  # noqa: SLF001 - bounded git listing
             language = _LANGUAGES.get(path.suffix.lower())
-            if language is None or language in tried or self._command(language) is None:
+            if language is None or language in seen_languages or self._command(language) is None:
                 continue
-            tried.add(language)
-            try:
-                client = await self._client(language)
-                result = await client.request("workspace/symbol", {"query": query})
-                for item in list(result or []):
-                    location = item.get("location", item)
-                    loc_uri = str(location.get("targetUri") or location.get("uri") or "")
-                    if loc_uri and _is_secret_uri(loc_uri, self._workspace.root):
-                        continue
-                    prefix = f"{_SYMBOL_KINDS.get(int(item.get('kind', 0)), 'symbol')} "
-                    lsp_rows.append(
-                        f"{_location_text(location, self._workspace.root)}  {prefix}{item.get('name', '?')}"
-                    )
+            seen_languages.add(language)
+            languages.append(language)
+            if len(languages) >= 4:
+                break
+
+        async def _probe_language(language: str) -> list[str]:
+            client = await self._client(language)
+            result = await client.request("workspace/symbol", {"query": query})
+            rows: list[str] = []
+            for item in list(result or []):
+                location = item.get("location", item)
+                loc_uri = str(location.get("targetUri") or location.get("uri") or "")
+                if loc_uri and _is_secret_uri(loc_uri, self._workspace.root):
+                    continue
+                prefix = f"{_SYMBOL_KINDS.get(int(item.get('kind', 0)), 'symbol')} "
+                rows.append(
+                    f"{_location_text(location, self._workspace.root)}  {prefix}{item.get('name', '?')}"
+                )
+                if len(rows) >= self._max_symbols:
+                    break
+            return rows
+
+        lsp_rows: list[str] = []
+        if languages:
+            probes = await asyncio.gather(
+                *(_probe_language(language) for language in languages),
+                return_exceptions=True,
+            )
+            for probe in probes:
+                if isinstance(probe, BaseException):
+                    continue
+                for row in probe:
+                    lsp_rows.append(row)
                     if len(lsp_rows) >= self._max_symbols:
                         return "\n".join(lsp_rows)
-            except Exception:  # noqa: BLE001 - fall back to the local map per language
-                pass
-            if len(tried) >= 4:
-                break
         if lsp_rows:
             return "\n".join(lsp_rows)
         rows = await asyncio.to_thread(self._map.build, query, limit=self._max_symbols)
@@ -1378,6 +1504,185 @@ class LSPTools(Skill):
                 )
         return "Rename preview (not applied):\n" + ("\n".join(rows) or "(no edits)")
 
+    async def rename_apply(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed line")],
+        column: Annotated[int, spec(description="1-indexed column")],
+        new_name: Annotated[str, spec(description="New symbol name")],
+    ) -> str:
+        """Apply an LSP workspace rename atomically via ``apply_patch``."""
+        cleaned = new_name.strip()
+        if not cleaned:
+            raise ValueError("new_name is required")
+        if self._ws is None:
+            raise RuntimeError("rename_apply requires WorkspaceTools")
+        resolved, _language, client, uri = await self._document(path)
+        position = _position_for_file(resolved, line, column)
+        with contextlib.suppress(RuntimeError):
+            await client.request(
+                "textDocument/prepareRename",
+                {"textDocument": {"uri": uri}, "position": position},
+            )
+        result = await client.request(
+            "textDocument/rename",
+            {"textDocument": {"uri": uri}, "position": position, "newName": cleaned},
+        )
+        if not isinstance(result, dict):
+            return "(rename unavailable)"
+
+        edits_by_uri: dict[str, list[dict[str, Any]]] = {}
+        for target_uri, edits in (result.get("changes") or {}).items():
+            edits_by_uri.setdefault(str(target_uri), []).extend(list(edits or []))
+        for change in result.get("documentChanges") or []:
+            if "edits" in change:
+                doc_uri = str(change.get("textDocument", {}).get("uri", ""))
+                if doc_uri:
+                    edits_by_uri.setdefault(doc_uri, []).extend(list(change.get("edits") or []))
+            elif "kind" in change:
+                raise ValueError(
+                    f"unsupported LSP rename resource operation: {change.get('kind')}"
+                )
+
+        if not edits_by_uri:
+            return "(rename produced no edits)"
+
+        patch_changes: list[dict[str, str | None]] = []
+        for target_uri, edits in edits_by_uri.items():
+            if not edits:
+                continue
+            if _is_secret_uri(target_uri, self._workspace.root):
+                raise PermissionError(f"cannot rename inside protected path: {target_uri}")
+            target_path = _uri_path(target_uri).resolve()
+            if not target_path.is_relative_to(self._workspace.root):
+                raise ValueError(f"LSP rename target escapes workspace: {target_uri}")
+            rel = self._workspace.relpath(target_path)
+            if not target_path.is_file():
+                raise ValueError(f"LSP rename target does not exist: {rel}")
+            raw_bytes = target_path.read_bytes()
+            if b"\0" in raw_bytes:
+                raise ValueError(f"cannot apply LSP rename to binary file: {rel}")
+            current_text = raw_bytes.decode("utf-8")
+            updated_text = _apply_lsp_text_edits(current_text, edits)
+            if updated_text != current_text:
+                patch_changes.append({"path": rel, "old": current_text, "new": updated_text})
+
+        if not patch_changes:
+            return "(rename produced no changes)"
+        report = await self._ws.apply_patch(patch_changes)
+        return f"Applied LSP rename to {cleaned!r} ({len(patch_changes)} file(s)):\n{report}"
+
+    async def call_hierarchy(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed line")],
+        column: Annotated[int, spec(description="1-indexed column")],
+        direction: Annotated[
+            str,
+            spec(description="Direction: 'incoming', 'outgoing', or 'both'"),
+        ] = "both",
+    ) -> str:
+        """Inspect incoming callers and/or outgoing callees at a source position."""
+        mode = direction.strip().lower()
+        if mode not in {"incoming", "outgoing", "both"}:
+            raise ValueError("direction must be 'incoming', 'outgoing', or 'both'")
+        resolved, _language, client, uri = await self._document(path)
+        prepared = await self._cached_request(
+            client,
+            "textDocument/prepareCallHierarchy",
+            resolved,
+            {"textDocument": {"uri": uri}, "position": _position_for_file(resolved, line, column)},
+        )
+        items = prepared if isinstance(prepared, list) else ([prepared] if prepared else [])
+        if not items or not isinstance(items[0], dict):
+            return "(no call hierarchy item at position)"
+        root_item = items[0]
+
+        def _render_item(entry: dict[str, Any]) -> str:
+            entry_uri = str(entry.get("uri") or "")
+            sel = entry.get("selectionRange") or entry.get("range") or {}
+            loc = _location_text({"uri": entry_uri, "range": sel}, self._workspace.root)
+            kind = _SYMBOL_KINDS.get(int(entry.get("kind", 0)), "symbol")
+            name = str(entry.get("name", "?"))
+            return f"{kind} {name} ({loc})"
+
+        incoming_raw: Any = []
+        outgoing_raw: Any = []
+        if mode == "both":
+            pair: tuple[Any, Any] = await asyncio.gather(
+                self._cached_request(
+                    client,
+                    "callHierarchy/incomingCalls",
+                    resolved,
+                    {"item": root_item},
+                ),
+                self._cached_request(
+                    client,
+                    "callHierarchy/outgoingCalls",
+                    resolved,
+                    {"item": root_item},
+                ),
+                return_exceptions=True,
+            )
+            inc_res, out_res = pair[0], pair[1]
+            incoming_raw = [] if isinstance(inc_res, BaseException) else (inc_res or [])
+            outgoing_raw = [] if isinstance(out_res, BaseException) else (out_res or [])
+        elif mode == "incoming":
+            incoming_raw = (
+                await self._cached_request(
+                    client,
+                    "callHierarchy/incomingCalls",
+                    resolved,
+                    {"item": root_item},
+                )
+                or []
+            )
+        else:
+            outgoing_raw = (
+                await self._cached_request(
+                    client,
+                    "callHierarchy/outgoingCalls",
+                    resolved,
+                    {"item": root_item},
+                )
+                or []
+            )
+
+        lines = [f"Call hierarchy for {_render_item(root_item)}"]
+        if mode in {"incoming", "both"}:
+            lines.append("Incoming callers:")
+            shown_in = 0
+            for call in list(incoming_raw):
+                caller = call.get("from") if isinstance(call, dict) else None
+                if not isinstance(caller, dict):
+                    continue
+                caller_uri = str(caller.get("uri") or "")
+                if caller_uri and _is_secret_uri(caller_uri, self._workspace.root):
+                    continue
+                lines.append(f"  <- {_render_item(caller)}")
+                shown_in += 1
+                if shown_in >= 50:
+                    break
+            if shown_in == 0:
+                lines.append("  (none)")
+        if mode in {"outgoing", "both"}:
+            lines.append("Outgoing calls:")
+            shown_out = 0
+            for call in list(outgoing_raw):
+                callee = call.get("to") if isinstance(call, dict) else None
+                if not isinstance(callee, dict):
+                    continue
+                callee_uri = str(callee.get("uri") or "")
+                if callee_uri and _is_secret_uri(callee_uri, self._workspace.root):
+                    continue
+                lines.append(f"  -> {_render_item(callee)}")
+                shown_out += 1
+                if shown_out >= 50:
+                    break
+            if shown_out == 0:
+                lines.append("  (none)")
+        return "\n".join(lines)
+
     async def changed_symbols(self) -> str:
         """Summarize declarations in Git-changed files."""
         await self._authorize_target("changed-files")
@@ -1401,6 +1706,7 @@ class LSPTools(Skill):
     @hidden
     async def sync_paths(self, paths: list[str | Path]) -> None:
         """Notify active LSP clients when tracked workspace files change or vanish."""
+        self.bump_workspace_revision()
         if not self._clients:
             return
         for raw in paths[:50]:
@@ -1482,10 +1788,22 @@ class LSPTools(Skill):
     ) -> Any:
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_size)
-        key = (" ".join(client.command), method, stamp, json.dumps(params, sort_keys=True) + extra)
-        if key not in self._request_cache:
-            self._request_cache[key] = await client.request(method, params)
-        return self._request_cache[key]
+        key = (
+            " ".join(client.command),
+            method,
+            self._workspace_revision,
+            stamp,
+            json.dumps(params, sort_keys=True) + extra,
+        )
+        if key in self._request_cache:
+            self._request_cache.move_to_end(key)
+            return self._request_cache[key]
+        result = await client.request(method, params)
+        self._request_cache[key] = result
+        self._request_cache.move_to_end(key)
+        while len(self._request_cache) > self._max_cache_entries:
+            self._request_cache.popitem(last=False)
+        return result
 
     async def _authorize_path(self, path: str) -> Path:
         resolved = self._workspace.resolve(path)

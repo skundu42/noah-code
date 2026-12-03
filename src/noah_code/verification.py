@@ -114,23 +114,15 @@ _NON_NARROWING_VALUE_FLAGS = frozenset(
 _SUITE_WIDE_TARGETS = frozenset(
     {"", ".", "./", "...", "./...", "tests", "./tests", "test", "./test", "src", "./src"}
 )
+_COMPOUND_OPERATORS = frozenset({"&&", ";"})
 
 
 def _is_ignored_artifact_name(name: str) -> bool:
     return name in {".coverage", "coverage.xml"} or name.startswith(".coverage.")
 
 
-def _unwrap_check_tokens(command: str) -> list[str] | None:
-    if any(char in command for char in "\n\r`$"):
-        return None
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return None
-    if not tokens or any(set(token) <= set(";|&<>()") for token in tokens):
-        return None
+def _unwrap_single_check_tokens(raw_tokens: list[str]) -> list[str] | None:
+    tokens = list(raw_tokens)
     while tokens and _ENV_ASSIGNMENT_RE.fullmatch(tokens[0]):
         tokens.pop(0)
     if not tokens:
@@ -184,9 +176,7 @@ def _unwrap_check_tokens(command: str) -> list[str] | None:
     return tokens
 
 
-def check_label(command: str) -> str | None:
-    """Recognize a single check command whose exit status can be attributed safely."""
-    tokens = _unwrap_check_tokens(command)
+def _label_for_tokens(tokens: list[str]) -> str | None:
     if not tokens:
         return None
     executable = Path(tokens[0]).name
@@ -224,9 +214,90 @@ def check_label(command: str) -> str | None:
     return None
 
 
-def _is_suite_wide_check(command: str) -> bool:
-    """Return True when a check command covers the suite rather than a narrow filter/path."""
-    tokens = _unwrap_check_tokens(command)
+def _split_check_segments(command: str) -> tuple[list[list[str]], list[str]] | None:
+    """Split a single or compound (``&&`` / ``;``) verification command safely."""
+
+    if any(char in command for char in "\n\r`$"):
+        return None
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    segments: list[list[str]] = []
+    operators: list[str] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in _COMPOUND_OPERATORS:
+            if not current:
+                return None
+            segments.append(current)
+            operators.append(token)
+            current = []
+            continue
+        if set(token) <= set(";|&<>()"):
+            return None
+        current.append(token)
+    if not current:
+        return None
+    segments.append(current)
+
+    unwrapped: list[list[str]] = []
+    for segment in segments:
+        cleaned = _unwrap_single_check_tokens(segment)
+        if not cleaned:
+            return None
+        unwrapped.append(cleaned)
+    return unwrapped, operators
+
+
+def _unwrap_check_tokens(command: str) -> list[str] | None:
+    """Parse check tokens for a single or compound (``&&`` / ``;``) verification command."""
+
+    parsed = _split_check_segments(command)
+    if parsed is None:
+        return None
+    segments, operators = parsed
+    if len(segments) == 1:
+        return segments[0]
+    # Every segment in a compound command must be a recognized verification check
+    # so trailing commands like `pytest; true` cannot mask check exit status.
+    if any(_label_for_tokens(segment) is None for segment in segments):
+        return None
+    flattened: list[str] = []
+    for index, segment in enumerate(segments):
+        if index > 0:
+            flattened.append(operators[index - 1])
+        flattened.extend(segment)
+    return flattened
+
+
+def check_label(command: str) -> str | None:
+    """Recognize a single or compound check command whose exit status is attributable."""
+    parsed = _split_check_segments(command)
+    if parsed is None:
+        return None
+    segments, operators = parsed
+    labels: list[str] = []
+    for segment in segments:
+        label = _label_for_tokens(segment)
+        if label is None:
+            return None
+        labels.append(label)
+    if len(labels) == 1:
+        return labels[0]
+    unique_labels = list(dict.fromkeys(labels))
+    if len(unique_labels) == 1:
+        return unique_labels[0]
+    joiner = "; " if ";" in operators else " && "
+    return joiner.join(unique_labels)
+
+
+def _is_suite_wide_tokens(tokens: list[str]) -> bool:
     if not tokens:
         return False
     executable = Path(tokens[0]).name
@@ -264,13 +335,21 @@ def _is_suite_wide_check(command: str) -> bool:
             if flag == "-k":
                 return False
             if flag in {"-s", "--start-directory"}:
-                val = tok.split("=", 1)[1] if "=" in tok else (args[idx + 1] if idx + 1 < len(args) else "")
+                val = (
+                    tok.split("=", 1)[1]
+                    if "=" in tok
+                    else (args[idx + 1] if idx + 1 < len(args) else "")
+                )
                 if val.rstrip("/") not in _SUITE_WIDE_TARGETS:
                     return False
                 idx += 1 if "=" in tok else 2
                 continue
             if flag in {"-p", "--pattern"}:
-                val = tok.split("=", 1)[1] if "=" in tok else (args[idx + 1] if idx + 1 < len(args) else "")
+                val = (
+                    tok.split("=", 1)[1]
+                    if "=" in tok
+                    else (args[idx + 1] if idx + 1 < len(args) else "")
+                )
                 if "*" not in val and "?" not in val:
                     return False
                 idx += 1 if "=" in tok else 2
@@ -309,6 +388,121 @@ def _is_suite_wide_check(command: str) -> bool:
     return True
 
 
+def _is_suite_wide_check(command: str) -> bool:
+    """Return True when a check command covers the suite rather than a narrow filter/path."""
+    parsed = _split_check_segments(command)
+    if parsed is None:
+        return False
+    segments, _operators = parsed
+    return all(
+        _label_for_tokens(segment) is not None and _is_suite_wide_tokens(segment)
+        for segment in segments
+    )
+
+
+def _verified_label_scopes(command: str) -> dict[str, bool]:
+    """Map each guaranteed-passing label in ``command`` to whether it was suite-wide."""
+    parsed = _split_check_segments(command)
+    if parsed is None:
+        return {}
+    segments, operators = parsed
+    scopes: dict[str, bool] = {}
+    # For `&&` chains, exit code 0 proves every segment succeeded.
+    # For `;` chains, exit code 0 only guarantees the final segment succeeded.
+    guaranteed = segments if ";" not in operators else segments[-1:]
+    for segment in guaranteed:
+        label = _label_for_tokens(segment)
+        if label is not None:
+            scopes[label] = scopes.get(label, False) or _is_suite_wide_tokens(segment)
+    combined = check_label(command)
+    if combined is not None:
+        scopes[combined] = scopes.get(combined, False) or _is_suite_wide_check(command)
+    return scopes
+
+
+def _resolve_local_git_dir(root: Path) -> Path | None:
+    git_entry = root / ".git"
+    try:
+        info = git_entry.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return git_entry
+    if stat.S_ISREG(info.st_mode):
+        try:
+            text = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            raw = text[len("gitdir:") :].strip()
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = (root / candidate).resolve()
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _hash_git_head_and_index(digest: Any, git_dir: Path) -> None:
+    common_dir = git_dir
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if rel_common:
+                candidate = Path(rel_common)
+                common_dir = candidate if candidate.is_absolute() else (git_dir / candidate).resolve()
+        except OSError:
+            pass
+
+    head_path = git_dir / "HEAD"
+    try:
+        head_raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        head_raw = "missing-head"
+    digest.update(b"HEAD\0")
+    digest.update(head_raw.encode("utf-8", errors="surrogateescape"))
+    digest.update(b"\0")
+
+    if head_raw.startswith("ref:"):
+        ref_rel = head_raw[len("ref:") :].strip()
+        ref_value = "missing-ref"
+        for base in (git_dir, common_dir):
+            ref_file = base / ref_rel
+            if ref_file.is_file():
+                try:
+                    ref_value = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                    break
+                except OSError:
+                    pass
+        digest.update(b"REF\0")
+        digest.update(ref_value.encode("utf-8", errors="surrogateescape"))
+        digest.update(b"\0")
+        packed = common_dir / "packed-refs"
+        try:
+            pstat = packed.lstat()
+            packed_entry: Any = (pstat.st_size, pstat.st_mtime_ns, pstat.st_ino)
+        except OSError:
+            packed_entry = "no-packed-refs"
+        digest.update(repr(packed_entry).encode("utf-8"))
+        digest.update(b"\0")
+
+    index_path = git_dir / "index"
+    try:
+        istat = index_path.lstat()
+        index_entry: Any = (
+            "index",
+            istat.st_size,
+            istat.st_mtime_ns,
+            istat.st_ctime_ns,
+            istat.st_ino,
+        )
+    except OSError:
+        index_entry = ("index", "missing")
+    digest.update(repr(index_entry).encode("utf-8"))
+    digest.update(b"\0")
+
+
 @dataclass
 class CheckRecord:
     command: str
@@ -324,6 +518,8 @@ class CheckRecord:
 
 class CheckLedger:
     """A bounded ledger shared by every agent operating on one checkout."""
+
+    _unwrap_check_tokens = staticmethod(_unwrap_check_tokens)
 
     def __init__(self, root: Path, runtime: RuntimeStateStore | None = None) -> None:
         self.root = root.resolve()
@@ -364,13 +560,172 @@ class CheckLedger:
                 self._records.clear()
                 logger.warning("Could not load verification checks (%s)", type(exc).__name__)
 
+    def _hash_paths(self, digest: Any, paths: set[str], *, repository: bool) -> bool:
+        for relative in sorted(paths):
+            path = self.root / relative
+            if Path(relative).is_absolute() or ".." in Path(relative).parts:
+                return False
+            if self.runtime is not None and path.is_relative_to(self.runtime.session_path):
+                continue
+            # lstat on a leaf still follows its parents; reject symlinked parents first.
+            parent = self.root
+            for component in Path(relative).parts[:-1]:
+                parent /= component
+                if parent.is_symlink():
+                    return False
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                entry: Any = (relative, "missing")
+            else:
+                if stat.S_ISDIR(metadata.st_mode) and repository:
+                    # Gitlinks (submodules) appear as directory entries in git output.
+                    entry = (
+                        relative,
+                        "gitlink",
+                        metadata.st_mode,
+                        metadata.st_mtime_ns,
+                        metadata.st_ino,
+                    )
+                elif (
+                    stat.S_ISFIFO(metadata.st_mode)
+                    or stat.S_ISSOCK(metadata.st_mode)
+                    or stat.S_ISCHR(metadata.st_mode)
+                    or stat.S_ISBLK(metadata.st_mode)
+                ):
+                    # Special files cannot hold workspace source edits; skip them.
+                    continue
+                elif not (stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)):
+                    return False
+                else:
+                    entry = (
+                        relative,
+                        metadata.st_mode,
+                        metadata.st_size,
+                        metadata.st_mtime_ns,
+                        metadata.st_ctime_ns,
+                        metadata.st_dev,
+                        metadata.st_ino,
+                        metadata.st_uid,
+                        metadata.st_gid,
+                        os.readlink(path) if stat.S_ISLNK(metadata.st_mode) else None,
+                    )
+            digest.update(repr(entry).encode("utf-8", errors="surrogateescape"))
+            digest.update(b"\0")
+        return True
+
+    def _fingerprint_git_fast(self, git_dir: Path, env: dict[str, str]) -> str | None:
+        """O(dirty_files) fingerprint using git index/HEAD + ``git status --porcelain``."""
+
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            return None
+
+        digest = hashlib.sha256()
+        digest.update(b"git-fast-v1\0")
+        _hash_git_head_and_index(digest, git_dir)
+
+        tracked_statuses: list[tuple[str, str]] = []
+        dirty_paths: set[str] = set()
+        tokens = status_proc.stdout.split(b"\0")
+        idx = 0
+        total = len(tokens)
+        while idx < total:
+            raw_row = tokens[idx]
+            idx += 1
+            if not raw_row:
+                continue
+            if len(raw_row) < 4 or raw_row[2:3] != b" ":
+                return None
+            status_xy = raw_row[:2].decode("ascii", errors="replace")
+            relative = os.fsdecode(raw_row[3:])
+
+            if status_xy == "??":
+                rel_clean = relative.rstrip("/")
+                if not rel_clean:
+                    continue
+                rel_path = Path(rel_clean)
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    return None
+                if any(part in _IGNORED_DIRS for part in rel_path.parts):
+                    continue
+                candidate = self.root / rel_clean
+                if self.runtime is not None and candidate.is_relative_to(self.runtime.session_path):
+                    continue
+                try:
+                    cinfo = candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(cinfo.st_mode):
+                    if not _is_ignored_artifact_name(rel_path.name):
+                        dirty_paths.add(rel_clean)
+                elif stat.S_ISDIR(cinfo.st_mode):
+                    for directory, dirs, files in os.walk(
+                        candidate, followlinks=False, onerror=_raise
+                    ):
+                        folder = Path(directory)
+                        dirs[:] = [
+                            name
+                            for name in dirs
+                            if name not in _IGNORED_DIRS
+                            and not (
+                                self.runtime is not None
+                                and (folder / name).is_relative_to(self.runtime.session_path)
+                            )
+                        ]
+                        for name in dirs[:]:
+                            if (folder / name).is_symlink():
+                                files.append(name)
+                                dirs.remove(name)
+                        for name in files:
+                            if _is_ignored_artifact_name(name):
+                                continue
+                            dirty_paths.add(str((folder / name).relative_to(self.root)))
+                else:
+                    if not _is_ignored_artifact_name(rel_path.name):
+                        dirty_paths.add(rel_clean)
+                continue
+
+            tracked_statuses.append((status_xy, relative))
+            dirty_paths.add(relative)
+            if (
+                (status_xy[0] in {"R", "C"} or status_xy[1] in {"R", "C"})
+                and idx < total
+                and tokens[idx]
+            ):
+                orig = os.fsdecode(tokens[idx])
+                idx += 1
+                tracked_statuses.append((f"{status_xy}:orig", orig))
+                dirty_paths.add(orig)
+
+        for status_xy, relative in sorted(tracked_statuses):
+            digest.update(
+                repr(("status", status_xy, relative)).encode("utf-8", errors="surrogateescape")
+            )
+            digest.update(b"\0")
+
+        if not self._hash_paths(digest, dirty_paths, repository=True):
+            return None
+        return digest.hexdigest()
+
     def _fingerprint(self) -> str | None:
         # Metadata, not content hashes; ignored untracked files are outside
         # this evidence scope. Add content hashing if metadata-preserving edits matter.
         try:
             env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+            local_git_dir = _resolve_local_git_dir(self.root)
+            if local_git_dir is not None:
+                return self._fingerprint_git_fast(local_git_dir, env)
+
             repository = False
-            for parent in (self.root, *self.root.parents):
+            for parent in self.root.parents:
                 try:
                     (parent / ".git").lstat()
                 except FileNotFoundError:
@@ -428,57 +783,8 @@ class CheckLedger:
                         if not _is_ignored_artifact_name(name)
                     )
             digest = hashlib.sha256()
-            for relative in sorted(paths):
-                path = self.root / relative
-                if Path(relative).is_absolute() or ".." in Path(relative).parts:
-                    return None
-                if self.runtime is not None and path.is_relative_to(self.runtime.session_path):
-                    continue
-                # lstat on a leaf still follows its parents; reject symlinked parents first.
-                parent = self.root
-                for component in Path(relative).parts[:-1]:
-                    parent /= component
-                    if parent.is_symlink():
-                        return None
-                try:
-                    metadata = path.lstat()
-                except FileNotFoundError:
-                    entry: Any = (relative, "missing")
-                else:
-                    if stat.S_ISDIR(metadata.st_mode) and repository:
-                        # Gitlinks (submodules) appear as directory entries in git ls-files.
-                        entry = (
-                            relative,
-                            "gitlink",
-                            metadata.st_mode,
-                            metadata.st_mtime_ns,
-                            metadata.st_ino,
-                        )
-                    elif (
-                        stat.S_ISFIFO(metadata.st_mode)
-                        or stat.S_ISSOCK(metadata.st_mode)
-                        or stat.S_ISCHR(metadata.st_mode)
-                        or stat.S_ISBLK(metadata.st_mode)
-                    ):
-                        # Special files cannot hold workspace source edits; skip them.
-                        continue
-                    elif not (stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)):
-                        return None
-                    else:
-                        entry = (
-                            relative,
-                            metadata.st_mode,
-                            metadata.st_size,
-                            metadata.st_mtime_ns,
-                            metadata.st_ctime_ns,
-                            metadata.st_dev,
-                            metadata.st_ino,
-                            metadata.st_uid,
-                            metadata.st_gid,
-                            os.readlink(path) if stat.S_ISLNK(metadata.st_mode) else None,
-                        )
-                digest.update(repr(entry).encode("utf-8", errors="surrogateescape"))
-                digest.update(b"\0")
+            if not self._hash_paths(digest, paths, repository=repository):
+                return None
             return digest.hexdigest()
         except (OSError, subprocess.SubprocessError):
             return None
@@ -566,15 +872,18 @@ class CheckLedger:
             key = (row["command"], row["cwd"])
             latest[key] = row
             if row["state"] == "passed":
-                suite_wide = _is_suite_wide_check(row["command"])
+                scopes = _verified_label_scopes(row["command"])
                 superseded = [
                     prev_key
                     for prev_key, prev_row in latest.items()
                     if prev_key != key
-                    and prev_row["label"] == row["label"]
+                    and prev_row["label"] in scopes
                     and prev_row["cwd"] == row["cwd"]
                     and (
-                        (suite_wide and prev_row["state"] in {"failed", "stale", "incomplete"})
+                        (
+                            scopes[prev_row["label"]]
+                            and prev_row["state"] in {"failed", "stale", "incomplete"}
+                        )
                         or (
                             prev_row["state"] in {"failed", "stale"}
                             and prev_row.get("returncode") in {2, 4, 5}

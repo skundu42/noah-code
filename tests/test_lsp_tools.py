@@ -459,3 +459,261 @@ def test_repository_map_ranks_central_late_alphabet_symbols_above_unreferenced_n
 
     queried = repo.build("build_coordinator", limit=5)
     assert queried[0].name == "build_coordinator"
+
+
+@pytest.mark.asyncio
+async def test_lsp_request_cache_is_bounded_lru_and_invalidates_on_sync_paths(tmp_path: Path) -> None:
+    a_py = tmp_path / "a.py"
+    b_py = tmp_path / "b.py"
+    a_py.write_text("def target():\n    return 1\n")
+    b_py.write_text("from a import target\n")
+    workspace = Workspace(tmp_path.resolve())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, auto_approve=True)
+    tools = LSPTools(workspace, engine, ApprovalBroker(engine), max_cache_entries=2)
+
+    calls: list[tuple[str, int]] = []
+    ref_version = 0
+
+    class FakeClient:
+        command = ("fake-lsp",)
+
+        async def open_document(self, path, language):
+            del language
+            return path.as_uri()
+
+        async def request(self, method, params, *, timeout=None):
+            del params, timeout
+            calls.append((method, ref_version))
+            if method == "textDocument/references":
+                return [
+                    {"uri": a_py.as_uri(), "range": {"start": {"line": 0, "character": 4}}},
+                    *(
+                        [{"uri": b_py.as_uri(), "range": {"start": {"line": ref_version, "character": 0}}}]
+                        if ref_version > 0
+                        else []
+                    ),
+                ]
+            if method == "textDocument/hover":
+                return {"contents": f"hover-{len(calls)}"}
+            if method == "textDocument/definition":
+                return [{"uri": a_py.as_uri(), "range": {"start": {"line": 0, "character": 4}}}]
+            raise AssertionError(method)
+
+    fake = FakeClient()
+    tools._client = AsyncMock(return_value=fake)  # type: ignore[method-assign]
+
+    # 1. Cross-file cache invalidation: editing b.py + sync_paths busts cached references on a.py.
+    first_refs = await tools.references("a.py", 1, 5)
+    assert "b.py" not in first_refs
+    # Same revision hits cache (no second request).
+    assert await tools.references("a.py", 1, 5) == first_refs
+    assert len(calls) == 1
+
+    ref_version = 1
+    await tools.sync_paths([b_py])
+    second_refs = await tools.references("a.py", 1, 5)
+    assert "b.py:2:1" in second_refs
+    assert len(calls) == 2
+
+    # 2. Bounded LRU cache: max_cache_entries=2 evicts least-recently-used entry.
+    await tools.hover("a.py", 1, 5)  # cache: [refs, hover]
+    await tools.references("a.py", 1, 5)  # touch refs -> cache: [hover, refs]
+    await tools.definition("a.py", 1, 5)  # evicts hover -> cache: [refs, def]
+    assert len(tools._request_cache) == 2
+    before_hover = len(calls)
+    await tools.hover("a.py", 1, 5)  # cache miss (was evicted)
+    assert len(calls) == before_hover + 1
+
+
+@pytest.mark.asyncio
+async def test_wait_diagnostics_retries_adaptively_for_cold_server(tmp_path: Path) -> None:
+    client = _LSPClient(tmp_path, ("unused",), timeout=1.0)
+    uri = (tmp_path / "mod.py").as_uri()
+    client._diagnostic_events[uri] = asyncio.Event()
+
+    async def publish_delayed() -> None:
+        await asyncio.sleep(0.04)
+        client._handle_message(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {"uri": uri, "diagnostics": [{"severity": 1, "message": "cold error"}]},
+            }
+        )
+
+    publisher = asyncio.create_task(publish_delayed())
+    diags = await client.wait_diagnostics(uri, timeout=0.3, retries=3)
+    await publisher
+    assert len(diags) == 1
+    assert diags[0]["message"] == "cold error"
+    assert client._seen_diagnostics is True
+
+
+@pytest.mark.asyncio
+async def test_workspace_symbols_probes_language_servers_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.py").write_text("def py_fn():\n    pass\n")
+    (tmp_path / "b.ts").write_text("export function tsFn() {}\n")
+    workspace = Workspace(tmp_path.resolve())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, auto_approve=True)
+    tools = LSPTools(workspace, engine, ApprovalBroker(engine))
+
+    monkeypatch.setattr(tools, "_command", lambda lang: (f"fake-{lang}",))
+    entered = 0
+    both_running = asyncio.Event()
+
+    class _BarrierClient:
+        def __init__(self, lang: str) -> None:
+            self.lang = lang
+
+        async def request(self, method: str, params: dict):
+            nonlocal entered
+            assert method == "workspace/symbol"
+            del params
+            entered += 1
+            if entered >= 2:
+                both_running.set()
+            await asyncio.wait_for(both_running.wait(), timeout=2.0)
+            target = (tmp_path / ("a.py" if self.lang == "python" else "b.ts")).as_uri()
+            return [
+                {
+                    "name": f"{self.lang}_sym",
+                    "kind": 12,
+                    "location": {"uri": target, "range": {"start": {"line": 0, "character": 0}}},
+                }
+            ]
+
+    async def fake_client(lang: str):
+        return _BarrierClient(lang)
+
+    tools._client = fake_client  # type: ignore[method-assign]
+    output = await tools.workspace_symbols("sym")
+    assert "python_sym" in output
+    assert "typescript_sym" in output
+
+
+@pytest.mark.asyncio
+async def test_lsp_call_hierarchy_and_rename_apply_via_apply_patch(tmp_path: Path) -> None:
+    from test_workspace_tools import _make_ws
+
+    a_py = tmp_path / "a.py"
+    b_py = tmp_path / "b.py"
+    a_py.write_text("def old_fn(x):\n    return helper(x)\n\ndef helper(x):\n    return x\n")
+    b_py.write_text("from a import old_fn\n\ndef caller():\n    return old_fn(1)\n")
+    ws = _make_ws(tmp_path, auto=True)
+    tools = LSPTools(
+        ws._workspace,
+        ws._engine,
+        ws._approvals,
+        workspace_tools=ws,
+    )
+
+    root_item = {
+        "name": "old_fn",
+        "kind": 12,
+        "uri": a_py.as_uri(),
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 20}},
+        "selectionRange": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
+    }
+
+    class FakeClient:
+        command = ("fake-lsp",)
+
+        async def open_document(self, path, language):
+            del language
+            return path.as_uri()
+
+        async def request(self, method, params, *, timeout=None):
+            del timeout
+            if method == "textDocument/prepareCallHierarchy":
+                return [root_item]
+            if method == "callHierarchy/incomingCalls":
+                return [
+                    {
+                        "from": {
+                            "name": "caller",
+                            "kind": 12,
+                            "uri": b_py.as_uri(),
+                            "selectionRange": {"start": {"line": 2, "character": 4}},
+                        }
+                    },
+                    {
+                        "from": {
+                            "name": "secret_caller",
+                            "kind": 12,
+                            "uri": (tmp_path / ".env").as_uri(),
+                            "selectionRange": {"start": {"line": 0, "character": 0}},
+                        }
+                    },
+                ]
+            if method == "callHierarchy/outgoingCalls":
+                return [
+                    {
+                        "to": {
+                            "name": "helper",
+                            "kind": 12,
+                            "uri": a_py.as_uri(),
+                            "selectionRange": {"start": {"line": 3, "character": 4}},
+                        }
+                    }
+                ]
+            if method == "textDocument/prepareRename":
+                return {"range": params["position"], "placeholder": "old_fn"}
+            if method == "textDocument/rename":
+                new_name = params["newName"]
+                return {
+                    "changes": {
+                        a_py.as_uri(): [
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 4},
+                                    "end": {"line": 0, "character": 10},
+                                },
+                                "newText": new_name,
+                            }
+                        ],
+                        b_py.as_uri(): [
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 14},
+                                    "end": {"line": 0, "character": 20},
+                                },
+                                "newText": new_name,
+                            },
+                            {
+                                "range": {
+                                    "start": {"line": 3, "character": 11},
+                                    "end": {"line": 3, "character": 17},
+                                },
+                                "newText": new_name,
+                            },
+                        ],
+                    }
+                }
+            raise AssertionError(method)
+
+    tools._client = AsyncMock(return_value=FakeClient())  # type: ignore[method-assign]
+    try:
+        hier = await tools.call_hierarchy("a.py", 1, 5, direction="both")
+        assert "Call hierarchy for function old_fn (a.py:1:5)" in hier
+        assert "<- function caller (b.py:3:5)" in hier
+        assert "-> function helper (a.py:4:5)" in hier
+        assert "secret_caller" not in hier
+
+        with pytest.raises(ValueError, match="direction"):
+            await tools.call_hierarchy("a.py", 1, 5, direction="sideways")
+
+        applied = await tools.rename_apply("a.py", 1, 5, "new_fn")
+        assert "Applied LSP rename to 'new_fn' (2 file(s))" in applied
+        assert a_py.read_text().startswith("def new_fn(x):")
+        assert "from a import new_fn" in b_py.read_text()
+        assert "return new_fn(1)" in b_py.read_text()
+
+        # Undo restores both files atomically.
+        ws._journal.end_turn()
+        ws._journal.undo()
+        assert a_py.read_text().startswith("def old_fn(x):")
+        assert "from a import old_fn" in b_py.read_text()
+    finally:
+        await ws.close()

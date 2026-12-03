@@ -316,7 +316,7 @@ async def test_batched_inspect_returns_search_and_file_sections(tmp_path: Path) 
     assert "## search: parse" in result
     assert "## file: parser.py" in result
     assert "## symbols: definitions" in result
-    assert ws.raw_shell.session._start_count == 1
+    assert ws.raw_shell.session._start_count == 0
     await ws.close()
 
 
@@ -723,7 +723,7 @@ async def test_restore_failure_does_not_mask_primary_error(tmp_path: Path, monke
 
         monkeypatch.setattr(ws.raw_shell, "run", fail_search)
         with pytest.raises(ValueError, match="primary search failure") as captured:
-            await ws.search("needle")
+            await ws.run_trusted_readonly("pwd")
 
         assert any(
             "cannot restore shell cwd" in note for note in getattr(captured.value, "__notes__", ())
@@ -1260,5 +1260,276 @@ async def test_clean_verification_command_preserves_undo_and_read_anchors(tmp_pa
         await ws.run(shlex.quote(str(mutating_pytest)))
         assert ws._journal._current is not None
         assert ws._journal._current.shell_may_bypass is True
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_edit_cascade_recovers_crlf_trim_indent_and_block_anchor(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        # Stage 2: CRLF/LF normalization preserves CRLF in target file.
+        crlf = tmp_path / "crlf.py"
+        crlf.write_bytes(b"def greet():\r\n    return 'hi'\r\n")
+        await ws.edit("crlf.py", "def greet():\n    return 'hi'", "def greet():\n    return 'hello'")
+        assert crlf.read_bytes() == b"def greet():\r\n    return 'hello'\r\n"
+
+        # Stage 3: Line-trimmed match (trailing whitespace mismatch).
+        trimmed = tmp_path / "trim.py"
+        trimmed.write_text("def alpha():   \n    return 1  \n")
+        await ws.edit("trim.py", "def alpha():\n    return 1", "def alpha():\n    return 2")
+        assert trimmed.read_text() == "def alpha():\n    return 2\n"
+
+        # Stage 4: Indentation-flexible match preserves target file's 8-space base indent.
+        indented = tmp_path / "indent.py"
+        indented.write_text(
+            "class Box:\n"
+            "    def compute(self, x):\n"
+            "        total = x + 1\n"
+            "        return total\n"
+        )
+        await ws.edit(
+            "indent.py",
+            "total = x + 1\nreturn total",
+            "total = x + 2\nif total > 0:\n    return total\nreturn 0",
+        )
+        assert indented.read_text() == (
+            "class Box:\n"
+            "    def compute(self, x):\n"
+            "        total = x + 2\n"
+            "        if total > 0:\n"
+            "            return total\n"
+            "        return 0\n"
+        )
+
+        # Stage 5: Block-anchor match (exact first & last lines + high middle similarity).
+        anchored = tmp_path / "anchor.py"
+        anchored.write_text(
+            "def process(items):\n"
+            "    result = []\n"
+            "    for item in items:\n"
+            "        result.append(item.strip())\n"
+            "    return result\n"
+        )
+        await ws.edit(
+            "anchor.py",
+            "def process(items):\n"
+            "    result = []\n"
+            "    for itm in items:\n"
+            "        result.append(item.strip())\n"
+            "    return result",
+            "def process(items):\n"
+            "    return [item.strip() for item in items]",
+        )
+        assert anchored.read_text() == (
+            "def process(items):\n"
+            "    return [item.strip() for item in items]\n"
+        )
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_edit_ambiguity_guard_never_guesses_and_lists_candidates(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        # Indentation-flexible ambiguity: two identically shaped blocks at different indents.
+        ind = tmp_path / "ambig_indent.py"
+        original_ind = (
+            "def first():\n"
+            "    x = 1\n"
+            "    return x\n\n"
+            "class C:\n"
+            "    def second(self):\n"
+            "        x = 1\n"
+            "        return x\n"
+        )
+        ind.write_text(original_ind)
+        with pytest.raises(ValueError, match=r"L2-3") as exc_info:
+            await ws.edit("ambig_indent.py", "x = 1\nreturn x", "x = 2\nreturn x")
+        assert "L7-8" in str(exc_info.value)
+        assert ind.read_text() == original_ind
+
+        # Block-anchor ambiguity: two similar blocks with same first and last lines.
+        blk = tmp_path / "ambig_block.py"
+        original_blk = (
+            "def handle():\n"
+            "    value = compute_alpha(1)\n"
+            "    return value\n\n"
+            "def handle():\n"
+            "    value = compute_alpha(2)\n"
+            "    return value\n"
+        )
+        blk.write_text(original_blk)
+        with pytest.raises(ValueError, match=r"L1-3") as blk_err:
+            await ws.edit(
+                "ambig_block.py",
+                "def handle():\n    value = compute_alpha(9)\n    return value",
+                "def handle():\n    return 0",
+            )
+        assert "L5-7" in str(blk_err.value)
+        assert blk.read_text() == original_blk
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_supports_atomic_multi_hunk_edits_to_same_file(tmp_path: Path) -> None:
+    target = tmp_path / "multi.py"
+    original = "def a():\n    return 1\n\ndef b():\n    return 2\n"
+    target.write_text(original)
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        report = await ws.apply_patch(
+            [
+                {"path": "multi.py", "old": "return 1", "new": "return 10"},
+                {"path": "multi.py", "old": "return 2", "new": "return 20"},
+            ]
+        )
+        assert "M multi.py" in report
+        assert target.read_text() == "def a():\n    return 10\n\ndef b():\n    return 20\n"
+
+        # Undo reverts the combined multi-hunk edit atomically.
+        ws._journal.end_turn()
+        ws._journal.undo()
+        assert target.read_text() == original
+
+        # Failure in second hunk aborts the entire patch without mutating anything.
+        ws._journal.begin_turn()
+        other = tmp_path / "other.py"
+        other.write_text("ok = True\n")
+        with pytest.raises(ValueError, match="found 0"):
+            await ws.apply_patch(
+                [
+                    {"path": "other.py", "old": "ok = True", "new": "ok = False"},
+                    {"path": "multi.py", "old": "return 1", "new": "return 99"},
+                    {"path": "multi.py", "old": "does_not_exist", "new": "x"},
+                ]
+            )
+        assert target.read_text() == original
+        assert other.read_text() == "ok = True\n"
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_json_and_toml_syntax_validation_blocks_invalid_writes(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        with pytest.raises(ValueError, match=r"JSON syntax validation failed: data\.json:\d+:\d+"):
+            await ws.write_file("data.json", '{"a": 1,}\n')
+        assert not (tmp_path / "data.json").exists()
+
+        await ws.write_file("data.json", '{"a": 1}\n')
+        with pytest.raises(ValueError, match="JSON syntax validation failed"):
+            await ws.edit("data.json", '"a": 1', '"a": ')
+        assert (tmp_path / "data.json").read_text() == '{"a": 1}\n'
+
+        # Known JSONC files like tsconfig.json allow comments.
+        await ws.write_file("tsconfig.json", '// comment\n{"compilerOptions": {}}\n')
+        assert (tmp_path / "tsconfig.json").is_file()
+
+        with pytest.raises(ValueError, match=r"TOML syntax validation failed: cfg\.toml"):
+            await ws.write_file("cfg.toml", "[section\nkey = 1\n")
+        assert not (tmp_path / "cfg.toml").exists()
+
+        await ws.write_file("cfg.toml", "[section]\nkey = 1\n")
+        with pytest.raises(ValueError, match="TOML syntax validation failed"):
+            await ws.apply_patch([{"path": "cfg.toml", "old": "key = 1", "new": "key = [1,"}])
+        assert (tmp_path / "cfg.toml").read_text() == "[section]\nkey = 1\n"
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_post_edit_returns_multiline_lsp_diagnostics(tmp_path: Path) -> None:
+    class _FakeLSP:
+        def __init__(self) -> None:
+            self.synced: list[list[object]] = []
+
+        async def sync_paths(self, paths):
+            self.synced.append(list(paths))
+
+        async def diagnostics_for_paths(self, paths):
+            lines = [f"{paths[0]}:{i}:1 [error] issue {i}" for i in range(1, 11)]
+            return {paths[0]: "\n".join(lines)}
+
+    fake_lsp = _FakeLSP()
+    workspace = Workspace(root=tmp_path.resolve())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, mode="build", auto_approve=True)
+    approvals = ApprovalBroker(engine, handler=_always_once)
+    journal = SnapshotJournal()
+    journal.begin_turn()
+    ws = WorkspaceTools(workspace, ShellTools(cwd=str(workspace.root)), engine, approvals, journal, lsp=fake_lsp)
+    try:
+        written = await ws.write_file("mod.py", "x = 1\n")
+        assert "Diagnostics:" in written.message
+        assert "issue 1" in written.message
+        assert "issue 8" in written.message
+        assert "(+2 more diagnostics)" in written.message
+
+        edited = await ws.edit("mod.py", "x = 1", "x = 2")
+        assert "issue 1" in edited.message and "issue 8" in edited.message
+
+        patched = await ws.apply_patch([{"path": "mod.py", "old": "x = 2", "new": "x = 3"}])
+        assert "issue 1" in patched and "issue 8" in patched
+        assert "(+2 more diagnostics)" in patched
+    finally:
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_search_runs_truly_in_parallel_and_supports_filters_and_python_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a.py").write_text("line1\nNeedle = 1\nline3\n")
+    (tmp_path / "b.md").write_text("needle = 2\n")
+    (tmp_path / ".env").write_text("needle = secret\n")
+    ws = _make_ws(tmp_path, auto=True)
+    try:
+        # 1. Verify filters work under both rg and pure-Python fallback.
+        for use_python_fallback in (False, True):
+            if use_python_fallback:
+                monkeypatch.setattr("noah_code.tools.workspace_tools._find_rg_executable", lambda: None)
+
+            only_py = await ws.search("needle", glob="*.py")
+            assert "a.py" in only_py.stdout
+            assert "b.md" not in only_py.stdout
+            assert ".env" not in only_py.stdout
+
+            cs = await ws.search("needle", case_sensitive=True)
+            assert "b.md" in cs.stdout
+            assert "a.py" not in cs.stdout
+
+            ci = await ws.search("NEEDLE", case_sensitive=False)
+            assert "a.py" in ci.stdout and "b.md" in ci.stdout
+
+            ctx = await ws.search("Needle", glob="*.py", context_lines=1)
+            assert "line1" in ctx.stdout and "line3" in ctx.stdout
+            assert len(ctx) == 1
+            assert ctx[0].lineno == 2
+
+            files_hit = await ws.search("needle", files_only=True)
+            assert "a.py" in files_hit.stdout and "b.md" in files_hit.stdout
+            assert ".env" not in files_hit.stdout
+            assert len(files_hit) == 0
+
+        # 2. Prove two concurrent searches overlap in flight (not serialized behind _file_op_lock).
+        monkeypatch.undo()
+        started = 0
+        both_in_flight = asyncio.Event()
+        real_run_rg = ws._run_rg_search
+
+        async def overlapped_rg(*args, **kwargs):
+            nonlocal started
+            started += 1
+            if started >= 2:
+                both_in_flight.set()
+            await asyncio.wait_for(both_in_flight.wait(), timeout=2.0)
+            return await real_run_rg(*args, **kwargs)
+
+        monkeypatch.setattr(ws, "_run_rg_search", overlapped_rg)
+        r1, r2 = await asyncio.gather(ws.search("Needle"), ws.search("line1"))
+        assert "a.py" in r1.stdout and "a.py" in r2.stdout
     finally:
         await ws.close()
