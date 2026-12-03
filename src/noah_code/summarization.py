@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from nooa import hidden, no_trace, strategy
@@ -53,7 +54,22 @@ EVICT_FLOOR_CHARS = 2000
 #: Unspilled Python outputs above this threshold are spilled to disk during compaction.
 UNSPILLED_EVICT_FLOOR_CHARS = 6000
 
+#: Stale unspilled tool/error outputs above this threshold are soft-pruned before LLM compaction.
+SOFT_PRUNE_FLOOR_CHARS = 1200
+
 _SUPERSEDED_WORKSPACE_STATUS = "[superseded workspace status]"
+_CONTEXT_UPDATE_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("[workspace status]\n", _SUPERSEDED_WORKSPACE_STATUS),
+    ("[context update: active_plan]\n", "[superseded active_plan update]"),
+    ("[context update: project_memory]\n", "[superseded project_memory update]"),
+    ("[context update: active_skills]\n", "[superseded active_skills update]"),
+)
+_PROTECTED_FEEDBACK_PREFIXES: tuple[str, ...] = (
+    "[workspace status]\n",
+    "[context update:",
+    "[Scoped directory instructions",
+    "[superseded ",
+)
 _NOOP_BLOCK_CONTENTS = frozenset(
     {
         "(no repository instruction files found)",
@@ -61,6 +77,15 @@ _NOOP_BLOCK_CONTENTS = frozenset(
         "(no project memory yet)",
     }
 )
+
+
+@dataclass(frozen=True)
+class SoftPruneResult:
+    """Summary of one zero-LLM-cost pre-compaction soft prune pass."""
+
+    chars_saved: int
+    events_pruned: int
+    estimated_tokens_saved: int
 
 
 def _is_noop_system_block(block: ResolvedBlock) -> bool:
@@ -88,6 +113,99 @@ def _candidate_fields(event: object) -> tuple[tuple[str, str], ...]:
     return ()
 
 
+def _compact_superseded_deltas(manager: object, range_tags: list[str]) -> tuple[int, int]:
+    """Collapse older status/context-delta snapshots in ``range_tags``, keeping each latest."""
+    saved = 0
+    pruned = 0
+    for prefix, replacement in _CONTEXT_UPDATE_PREFIXES:
+        matching_tags = [
+            tag
+            for tag in range_tags
+            if (evt := manager.get(tag)) is not None  # type: ignore[attr-defined]
+            and type(evt).__name__ == "Feedback"
+            and isinstance(getattr(evt, "content", None), str)
+            and evt.content.startswith(prefix)
+        ]
+        for tag in matching_tags[:-1]:
+            evt = manager.get(tag)  # type: ignore[attr-defined]
+            content = getattr(evt, "content", "")
+            if len(content) > len(replacement) and manager.update(  # type: ignore[attr-defined]
+                tag, content=replacement
+            ):
+                saved += len(content) - len(replacement)
+                pruned += 1
+    return saved, pruned
+
+
+def _evict_range(
+    manager: object,
+    start_tag: str,
+    end_tag: str,
+    output_store: ToolOutputStore,
+    *,
+    store_unspilled_over_chars: int | None = None,
+    prune_error_over_chars: int | None = None,
+) -> tuple[int, int]:
+    """Evict spilled/verbose fields in ``[start_tag..end_tag]``, returning ``(chars_saved, events_pruned)``."""
+
+    keys = list(manager.keys())  # type: ignore[attr-defined]
+    try:
+        start_index = keys.index(start_tag)
+        end_index = keys.index(end_tag)
+    except ValueError:
+        return 0, 0
+    if end_index < start_index:
+        start_index, end_index = end_index, start_index
+
+    range_tags = keys[start_index : end_index + 1]
+    saved, events_pruned = _compact_superseded_deltas(manager, range_tags)
+
+    for tag in range_tags:
+        event = manager.get(tag)  # type: ignore[attr-defined]
+        if event is None:
+            continue
+        event_type = type(event).__name__
+        is_python_output = event_type == "PythonOutput"
+        is_error = event_type == "Error"
+        event_changed = False
+        for field, source in _candidate_fields(event):
+            text = getattr(event, field, None)
+            if not isinstance(text, str) or text.startswith("[evicted "):
+                continue
+            if event_type == "Feedback" and text.startswith(_PROTECTED_FEEDBACK_PREFIXES):
+                continue
+            has_spill_notice = (
+                len(text) > EVICT_FLOOR_CHARS and _SPILL_NOTICE.search(text) is not None
+            )
+            should_spill_unspilled = (
+                not has_spill_notice
+                and (
+                    (
+                        is_python_output
+                        and store_unspilled_over_chars is not None
+                        and len(text) > store_unspilled_over_chars
+                    )
+                    or (
+                        is_error
+                        and prune_error_over_chars is not None
+                        and len(text) > prune_error_over_chars
+                    )
+                )
+            )
+            if not has_spill_notice and not should_spill_unspilled:
+                continue
+            output_id = output_store.store(text)
+            stub = _stub(source, output_id, len(text))
+            if len(stub) >= len(text):
+                continue
+            if manager.update(tag, **{field: stub}):  # type: ignore[attr-defined]
+                saved += len(text) - len(stub)
+                event_changed = True
+        if event_changed:
+            events_pruned += 1
+    return saved, events_pruned
+
+
 def evict_spilled_outputs(
     manager: object,
     start_tag: str,
@@ -107,60 +225,76 @@ def evict_spilled_outputs(
     window; only the inline copy is dropped.
     """
 
-    keys = list(manager.keys())  # type: ignore[attr-defined]
-    try:
-        start_index = keys.index(start_tag)
-        end_index = keys.index(end_tag)
-    except ValueError:
-        return 0
-    if end_index < start_index:
-        start_index, end_index = end_index, start_index
-
-    saved = 0
-    range_tags = keys[start_index : end_index + 1]
-    status_tags = [
-        tag
-        for tag in range_tags
-        if (evt := manager.get(tag)) is not None  # type: ignore[attr-defined]
-        and type(evt).__name__ == "Feedback"
-        and isinstance(getattr(evt, "content", None), str)
-        and evt.content.startswith("[workspace status]\n")
-    ]
-    for tag in status_tags[:-1]:
-        evt = manager.get(tag)  # type: ignore[attr-defined]
-        content = getattr(evt, "content", "")
-        if len(content) > len(_SUPERSEDED_WORKSPACE_STATUS) and manager.update(  # type: ignore[attr-defined]
-            tag, content=_SUPERSEDED_WORKSPACE_STATUS
-        ):
-            saved += len(content) - len(_SUPERSEDED_WORKSPACE_STATUS)
-
-    for tag in range_tags:
-        event = manager.get(tag)  # type: ignore[attr-defined]
-        if event is None:
-            continue
-        is_python_output = type(event).__name__ == "PythonOutput"
-        for field, source in _candidate_fields(event):
-            text = getattr(event, field, None)
-            if not isinstance(text, str) or text.startswith("[evicted "):
-                continue
-            has_spill_notice = (
-                len(text) > EVICT_FLOOR_CHARS and _SPILL_NOTICE.search(text) is not None
-            )
-            should_spill_unspilled = (
-                not has_spill_notice
-                and is_python_output
-                and store_unspilled_over_chars is not None
-                and len(text) > store_unspilled_over_chars
-            )
-            if not has_spill_notice and not should_spill_unspilled:
-                continue
-            output_id = output_store.store(text)
-            stub = _stub(source, output_id, len(text))
-            if len(stub) >= len(text):
-                continue
-            if manager.update(tag, **{field: stub}):  # type: ignore[attr-defined]
-                saved += len(text) - len(stub)
+    saved, _ = _evict_range(
+        manager,
+        start_tag,
+        end_tag,
+        output_store,
+        store_unspilled_over_chars=store_unspilled_over_chars,
+    )
     return saved
+
+
+def soft_prune_stale_outputs(
+    manager: object,
+    start_tag: str,
+    end_tag: str,
+    output_store: ToolOutputStore,
+    *,
+    min_chars: int = SOFT_PRUNE_FLOOR_CHARS,
+) -> SoftPruneResult:
+    """Zero-LLM-cost pre-compaction pass over stale history ``[start_tag..end_tag]``.
+
+    Compacts superseded workspace/context status deltas and replaces stale verbose
+    tool/error outputs above ``min_chars`` with disk-backed ``self.ws.read_output``
+    stubs so full details stay recallable without paying for an LLM summary call.
+    """
+
+    saved, events_pruned = _evict_range(
+        manager,
+        start_tag,
+        end_tag,
+        output_store,
+        store_unspilled_over_chars=min_chars,
+        prune_error_over_chars=min_chars,
+    )
+    return SoftPruneResult(
+        chars_saved=saved,
+        events_pruned=events_pruned,
+        estimated_tokens_saved=saved // 4,
+    )
+
+
+def _rendered_messages_chars(messages: Any) -> int:
+    """Approximate total character length of rendered provider request messages."""
+    if not isinstance(messages, list | tuple):
+        return 0
+    total = 0
+    for msg in messages:
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        total += len(str(part.get("text") or part.get("content") or ""))
+                    elif isinstance(part, str):
+                        total += len(part)
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            total += len(str(fn.get("arguments") or ""))
+        else:
+            content = getattr(msg, "content", None)
+            if isinstance(content, str):
+                total += len(content)
+            for tc in getattr(msg, "tool_calls", None) or ():
+                total += len(str(getattr(tc, "arguments", "") or ""))
+    return total
 
 
 def _partition_system_blocks(
@@ -263,6 +397,8 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
         super().__init__(agent, *args, **kwargs)
         self._output_store: ToolOutputStore | None = None
         self.evicted_output_chars = 0
+        self.soft_prune_passes = 0
+        self.soft_pruned_tokens = 0
         self._initial_llm: Any = self._llm
         if explicit_llm is not None:
             self.set_llm(explicit_llm)
@@ -383,6 +519,45 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
 
         start_tag = tags[0]
         end_tag = tags[-(preserve + 1)] if preserve else tags[-1]
+
+        # Zero-LLM-cost pre-compaction soft prune pass: evict stale verbose tool
+        # outputs to disk-backed stubs first, skipping the LLM compaction call
+        # entirely when reclaimed volume brings context back under budget.
+        if self._output_store is not None:
+            prune = SoftPruneResult(chars_saved=0, events_pruned=0, estimated_tokens_saved=0)
+            with contextlib.suppress(Exception):  # failed persistence leaves history intact
+                prune = soft_prune_stale_outputs(
+                    self.target_event_manager,
+                    start_tag,
+                    end_tag,
+                    self._output_store,
+                )
+            if prune.chars_saved > 0:
+                self.evicted_output_chars += prune.chars_saved
+                self.soft_prune_passes += 1
+                prompt_chars = _rendered_messages_chars(getattr(ctx, "messages", None))
+                if prompt_chars > 0:
+                    saved_ratio = min(
+                        1.0, prune.chars_saved / max(prompt_chars, prune.chars_saved)
+                    )
+                    tokens_saved = int(input_tokens * saved_ratio)
+                else:
+                    tokens_saved = prune.estimated_tokens_saved
+                self.soft_pruned_tokens += tokens_saved
+                estimated_after = max(0, input_tokens - tokens_saved)
+                if estimated_after <= max_tokens:
+                    logger.info(
+                        "Pre-compaction soft prune reclaimed %d chars (~%d tokens, %d events); "
+                        "skipping LLM compaction (%d -> ~%d <= %d)",
+                        prune.chars_saved,
+                        tokens_saved,
+                        prune.events_pruned,
+                        input_tokens,
+                        estimated_after,
+                        max_tokens,
+                    )
+                    return ctx
+
         self._schedule_summarization(start_tag, end_tag)
         if self._pending_task is not None:
             try:

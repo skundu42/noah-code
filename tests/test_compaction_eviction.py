@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from nooa.context_blocks.events import ResultStatus
-from nooa.events import Feedback, PythonOutput, Task
+from nooa.events import Error, Feedback, PythonOutput, Task
 from nooa.runtime.event_manager import EventManager
 from nooa.storage.snapshot import AgentSnapshot
 from nooa.unifiedllm import FakeLLMClient
@@ -20,9 +20,11 @@ from noah_code.config import load_config
 from noah_code.host import AgentHost
 from noah_code.summarization import (
     EVICT_FLOOR_CHARS,
+    SOFT_PRUNE_FLOOR_CHARS,
     UNSPILLED_EVICT_FLOOR_CHARS,
     CodingSessionSummarizer,
     evict_spilled_outputs,
+    soft_prune_stale_outputs,
 )
 from noah_code.tool_output import ToolOutputStore
 from noah_code.workspace import Workspace
@@ -254,3 +256,35 @@ async def test_compaction_store_and_summarizers_survive_resume(
         assert _recalled(resumed.agent.event_manager.get(tag).stdout, summarizer._output_store) == original
     finally:
         await resumed.close()
+
+
+def test_soft_prune_reclaims_verbose_outputs_errors_and_superseded_deltas(
+    output_store: ToolOutputStore,
+) -> None:
+    manager = EventManager()
+    verbose_stdout = "stdout line\n" * 200  # 2400 chars > SOFT_PRUNE_FLOOR_CHARS
+    verbose_error = "traceback line\n" * 150  # 2250 chars > SOFT_PRUNE_FLOOR_CHARS
+    scoped_note = "[Scoped directory instructions — pkg/AGENTS.md]\n" + "keep me\n" * 250
+    old_plan = "[context update: active_plan]\n" + ("old step\n" * 50)
+    new_plan = "[context update: active_plan]\n- latest plan step"
+
+    assert len(verbose_stdout) > SOFT_PRUNE_FLOOR_CHARS
+    assert len(verbose_error) > SOFT_PRUNE_FLOOR_CHARS
+
+    manager.add(Feedback(content=old_plan))
+    manager.add(_python_output(verbose_stdout))
+    manager.add(Error(content=verbose_error))
+    manager.add(Feedback(content=scoped_note))
+    manager.add(Feedback(content=new_plan))
+
+    result = soft_prune_stale_outputs(manager, "1", "5", output_store)
+
+    assert result.chars_saved > 4000
+    assert result.estimated_tokens_saved == result.chars_saved // 4
+    assert result.events_pruned == 3
+    assert manager.get("1").content == "[superseded active_plan update]"
+    assert _recalled(manager.get("2").stdout, output_store) == verbose_stdout
+    assert _recalled(manager.get("3").content, output_store) == verbose_error
+    # Scoped directory instructions and newest context delta stay intact.
+    assert manager.get("4").content == scoped_note
+    assert manager.get("5").content == new_plan

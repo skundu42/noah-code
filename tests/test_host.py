@@ -947,7 +947,10 @@ async def test_model_switch_updates_implicit_lightweight_model(tmp_path: Path, m
 @pytest.mark.asyncio
 async def test_eager_mcp_installs_at_start(tmp_path: Path, monkeypatch) -> None:
     workspace = Workspace(root=tmp_path.resolve())
-    config = NoahCodeConfig(session_dir=tmp_path / "sessions")
+    config = NoahCodeConfig(
+        session_dir=tmp_path / "sessions",
+        efficiency={"lazy_mcp": False},
+    )
     assert config.efficiency.lazy_mcp is False
     install = AsyncMock(return_value=MCPInstallResult(attached=("filesystem",)))
     monkeypatch.setattr("noah_code.mcp_setup.install_mcp", install)
@@ -964,10 +967,8 @@ async def test_eager_mcp_installs_at_start(tmp_path: Path, monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_lazy_mcp_skips_eager_install(tmp_path: Path, monkeypatch) -> None:
     workspace = Workspace(root=tmp_path.resolve())
-    config = NoahCodeConfig(
-        session_dir=tmp_path / "sessions",
-        efficiency={"lazy_mcp": True},
-    )
+    config = NoahCodeConfig(session_dir=tmp_path / "sessions")
+    assert config.efficiency.lazy_mcp is True
     install = AsyncMock(return_value=MCPInstallResult())
     monkeypatch.setattr("noah_code.mcp_setup.install_mcp", install)
     host = AgentHost(workspace, config, llm=FakeLLMClient())

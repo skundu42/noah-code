@@ -349,10 +349,13 @@ async def test_skills_and_agents_are_cached_in_prefix_and_noop_blocks_omitted(
 
         await host.start()
         agent = host.agent
-        # Python-side context sentinels remain intact for programmatic inspection
+        # Static repo instructions stay in prefix; mutable plan/memory stay out of static prefix.
         assert str(agent.context["repo_instructions"]) == NO_REPO_INSTRUCTIONS
-        assert str(agent.context["active_plan"]) == "(no active plan)"
-        assert str(agent.context["project_memory"]) == "(no project memory yet)"
+        registered = set(agent.context_manager.keys())
+        assert "active_plan" not in registered
+        assert "project_memory" not in registered
+        assert agent._active_plan_value == "(no active plan)"  # noqa: SLF001
+        assert agent._project_memory_value == "(no project memory yet)"  # noqa: SLF001
         assert agent._compact_state() == ""  # noqa: SLF001
         agent.v.custom_counter = 42
         assert "custom_counter" in agent._compact_state()  # noqa: SLF001

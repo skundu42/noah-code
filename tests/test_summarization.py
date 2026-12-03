@@ -316,3 +316,94 @@ def test_cached_markdown_formatter_partitions_blocks_and_usage_tracker_observes_
     assert snap.prefix_calls == 2
     assert snap.prefix_append_only == 1
     assert snap.prefix_reused_chars > 0
+
+
+@pytest.mark.asyncio
+async def test_pre_compaction_soft_prune_skips_llm_summary_when_sufficient(
+    tmp_path: Path,
+) -> None:
+    """Zero-LLM-cost soft prune should avoid invoking the summary LLM when outputs dominate."""
+
+    main_llm = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                parts=(
+                    ToolCall(
+                        id="c1",
+                        name="execute_python",
+                        arguments=json.dumps({"code": "x = 1"}),
+                    ),
+                ),
+                finish_reason="tool_calls",
+                # Breaches max_tokens=2000, but 80%+ of prompt is the giant stale PythonOutput below.
+                usage={"input_tokens": 2500, "output_tokens": 20},
+            ),
+            LLMResponse(
+                parts=(
+                    ToolCall(
+                        id="c2",
+                        name="execute_python",
+                        arguments=json.dumps(
+                            {"code": 'return_result(Done(explanation="done without llm summary"))'}
+                        ),
+                    ),
+                ),
+                finish_reason="tool_calls",
+                usage={"input_tokens": 800, "output_tokens": 20},
+            ),
+        ]
+    )
+    summary_llm = _RecordingSummaryLLM(
+        [AssertionError("LLM compaction should have been skipped after soft pruning!")]
+    )
+    config = NoahCodeConfig.model_validate(
+        {
+            "auto_approve": True,
+            "unsafe_inprocess_code_execution": True,
+            "session_dir": str(tmp_path / "sessions"),
+            "summarization": {
+                "policy": "token_budget",
+                "max_tokens": 2000,
+                "preserve_recent": 2,
+                "target_chars": 600,
+            },
+        }
+    )
+    agent = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        config,
+        llm=main_llm,
+        lightweight_llm=summary_llm,
+    )
+    summarizer = agent._summarizers[0]
+    assert isinstance(summarizer, CodingSessionSummarizer)
+
+    huge_output = "verbose build output line\n" * 1500  # ~39k chars
+    agent.event_manager.add(Task(prompt="old build step"))
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="old-build",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            stdout=huge_output,
+        )
+    )
+    agent.event_manager.add(Task(prompt="recent step"))
+
+    try:
+        result = await agent.handle({"user_messages": ["Continue work"]})
+    finally:
+        await agent.close_tools()
+
+    assert isinstance(result, Done)
+    # Soft pruning reclaimed enough volume to avoid ANY LLM compaction call!
+    assert summary_llm.invocations == 0
+    assert summarizer.soft_prune_passes >= 1
+    assert summarizer.soft_pruned_tokens > 0
+    assert summarizer.evicted_output_chars > 30_000
+    assert not any(isinstance(evt, Summary) for evt in agent.event_manager.values())
+    # Full output remains recallable from disk via the stub's output id.
+    pruned_evt = agent.event_manager.get("2")
+    assert pruned_evt is not None
+    assert pruned_evt.stdout.startswith("[evicted tool output id=")
+    assert "self.ws.read_output(" in pruned_evt.stdout

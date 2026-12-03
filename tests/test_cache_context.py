@@ -11,9 +11,11 @@ from nooa.unifiedllm import FakeLLMClient
 from noah_code import secure_files
 from noah_code.agent import (
     _NOAH_CODEACT_INSTRUCTIONS,
+    _NOAH_CODEACT_INSTRUCTIONS_COMPACT,
     _NOAH_EXECUTION_CONTEXT,
     CodingAgent,
     _AdaptivePermissionCodeActStrategy,
+    _codeact_config,
     _LeanPermissionCodeActStrategy,
     _PermissionCodeActStrategy,
     _summarization_token_limit,
@@ -123,30 +125,169 @@ def test_all_strategy_levels_order_blocks_cache_first(strategy_cls) -> None:
     for stable_key in (
         "repo_instructions",
         "agents",
+        "skills",
         "subagent",
         "workspace",
-        "active_plan",
-        "project_memory",
     ):
         assert stable_key in order
         assert order.count(stable_key) == 1
         assert order.index(stable_key) > base_tail
+    for mutable_key in ("active_plan", "project_memory"):
+        assert mutable_key not in order
 
 
-def test_plan_and_memory_refresh_into_prefix_context(tmp_path: Path) -> None:
+def test_plan_and_memory_emit_append_only_deltas_without_mutating_prefix(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
-    assert "(no active plan)" in str(agent.context["active_plan"])
+    registered = set(agent.context_manager.keys())
+    assert "active_plan" not in registered
+    assert "project_memory" not in registered
+    assert agent._active_plan_value == "(no active plan)"  # noqa: SLF001
+    assert agent._project_memory_value == "(no project memory yet)"  # noqa: SLF001
+
+    prefix_before = {
+        key: str(val)
+        for key, val in agent.context_manager._blocks.items()  # noqa: SLF001
+        if agent.context_manager._static.get(key) and isinstance(val, str)  # noqa: SLF001
+    }
+
     notes = tmp_path / ".noah-code"
     notes.mkdir()
     (notes / "plan.md").write_text("- implement handoff\n")
     (notes / "memory.md").write_text("- Use uv\n")
     agent.refresh_context_sources()
-    assert "implement handoff" in str(agent.context["active_plan"])
-    assert "Use uv" in str(agent.context["project_memory"])
+
+    deltas = [getattr(evt, "content", "") for evt in agent.event_manager.values()]
+    assert any("[context update: active_plan]" in d and "implement handoff" in d for d in deltas)
+    assert any("[context update: project_memory]" in d and "Use uv" in d for d in deltas)
+
+    # Calling refresh_context_sources again with no changes does not emit duplicates.
+    count_after_first = len(agent.event_manager.keys())
+    agent.refresh_context_sources()
+    assert len(agent.event_manager.keys()) == count_after_first
+
+    # Automatic memory absorption emits a new append-only delta without touching static prefix.
     added = agent.absorb_memories("MEMORY: Prefer conventional PR titles")
     assert added == ["Prefer conventional PR titles"]
     agent.refresh_context_sources()
-    assert "conventional PR titles" in str(agent.context["project_memory"])
+    deltas_after = [getattr(evt, "content", "") for evt in agent.event_manager.values()]
+    assert any("conventional PR titles" in d for d in deltas_after)
+
+    prefix_after = {
+        key: str(val)
+        for key, val in agent.context_manager._blocks.items()  # noqa: SLF001
+        if agent.context_manager._static.get(key) and isinstance(val, str)  # noqa: SLF001
+    }
+    assert prefix_after == prefix_before
+
+
+@pytest.mark.asyncio
+async def test_prompt_prefix_stays_byte_stable_across_plan_memory_and_skill_updates(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from nooa.llm_types import LLMResponse, ToolCall
+
+    skill_dir = tmp_path / ".agents" / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo workflow skill\n---\nInstructions\n"
+    )
+
+    class _CaptureLLM(FakeLLMClient):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    LLMResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id=f"done-{i}",
+                                name="return_result",
+                                arguments=json.dumps({"explanation": f"turn {i}"}),
+                            )
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                    for i in range(1, 3)
+                ]
+            )
+            self.system_prompts: list[str] = []
+            self.requests: list[list[dict]] = []
+
+        async def acall(self, messages, tools=None, output_model=None, **kwargs):
+            self.requests.append(messages)
+            self.system_prompts.append(str(messages[0].get("content") or ""))
+            return await super().acall(messages, tools=tools, output_model=output_model, **kwargs)
+
+    llm = _CaptureLLM()
+    workspace = Workspace(root=tmp_path.resolve())
+    config = load_config(
+        workspace.root,
+        cli_overrides={
+            "session_dir": str(tmp_path / "sessions"),
+            "auto_approve": True,
+            "unsafe_inprocess_code_execution": True,
+            "summarization": {"policy": "none"},
+        },
+    )
+    agent = CodingAgent(workspace, config, llm=llm)
+    try:
+        agent.refresh_context_sources()
+        await agent.handle({"user_messages": ["Turn 1"]})
+
+        # Mutate plan, memory, AND dynamically activate a skill between turns.
+        await agent.plan.write("- step 1: wire cache-stable deltas\n")
+        await agent.memory.save("Always run uv run pytest -q")
+        agent.skills.activate("demo-skill")
+        agent.refresh_context_sources()
+
+        await agent.handle({"user_messages": ["Turn 2"]})
+    finally:
+        await agent.close_tools()
+
+    assert len(llm.system_prompts) == 2
+    assert llm.system_prompts[0] == llm.system_prompts[1]
+    # All three mutable updates were delivered via append-only events in turn 2.
+    turn2_blob = "\n".join(
+        str(msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", msg))
+        for msg in llm.requests[1]
+    )
+    assert "[context update: active_plan]" in turn2_blob
+    assert "wire cache-stable deltas" in turn2_blob
+    assert "[context update: project_memory]" in turn2_blob
+    assert "Always run uv run pytest -q" in turn2_blob
+    assert "[context update: active_skills]" in turn2_blob
+    assert "self.demo_skill" in turn2_blob
+
+
+def test_repo_instructions_only_update_static_prefix_when_hash_changes(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("Rule A\n")
+    agent = _agent(tmp_path)
+    original_block = agent.context_manager._blocks["repo_instructions"]  # noqa: SLF001
+
+    agent.refresh_context_sources()
+    assert agent.context_manager._blocks["repo_instructions"] is original_block  # noqa: SLF001
+
+    (tmp_path / "AGENTS.md").write_text("Rule B\n")
+    agent.refresh_context_sources()
+    assert "Rule B" in str(agent.context["repo_instructions"])
+
+
+def test_doc_agent_hides_snapshot_vars_boilerplate_while_preserving_snapshots(tmp_path: Path) -> None:
+    from nooa.agentdoc import doc
+    from nooa.storage.snapshot import AgentSnapshot
+
+    agent = _agent(tmp_path)
+    agent.v.counter = 7
+    rendered = doc(agent)
+    assert "class SnapshotVars:" not in rendered
+    assert "def popitem(" not in rendered
+    assert "def setdefault(" not in rendered
+
+    snap = AgentSnapshot.from_agent(agent)
+    assert "vars" in snap.attributes
+    assert snap.attributes["vars"]["data"]["_data"]["counter"] == 7
 
 
 def test_repo_instruction_context_rejects_external_symlink(tmp_path: Path) -> None:
@@ -208,7 +349,7 @@ def test_volatile_blocks_are_not_registered_in_system_prompt(tmp_path: Path) -> 
 
     agent = _agent(tmp_path)
     registered = set(agent.context_manager.keys())
-    for volatile in ("todos", "git", "background_jobs"):
+    for volatile in ("todos", "git", "background_jobs", "active_plan", "project_memory"):
         assert volatile not in registered
 
 
@@ -273,6 +414,79 @@ def test_context_budget_caps_ratio_derived_limit() -> None:
 
     config.summarization.max_tokens = 150_000
     assert _summarization_token_limit(config, llm) == 150_000
+
+
+def test_adaptive_summarization_token_limit_scales_with_context_window() -> None:
+    default_cfg = NoahCodeConfig()
+    llm_1m = type("LLM", (), {"context_window": 1_000_000})()
+    llm_200k = type("LLM", (), {"context_window": 200_000})()
+    llm_128k = type("LLM", (), {"context_window": 128_000})()
+    llm_32k = type("LLM", (), {"context_window": 32_768})()
+    llm_8k = type("LLM", (), {"context_window": 8_192})()
+    llm_ollama_unknown = type(
+        "LLM", (), {"model": "ollama/qwen2.5-coder:7b", "context_window": None}
+    )()
+    llm_unknown = type("LLM", (), {"context_window": None})()
+
+    # 1M model is NOT prematurely compacted at 64k (6%); capped sensibly at 400k.
+    assert _summarization_token_limit(default_cfg, llm_1m) == 400_000
+    assert _summarization_token_limit(default_cfg, llm_200k) == 144_000
+    assert _summarization_token_limit(default_cfg, llm_128k) == 92_160
+    # 8k-32k local models compact safely at ~70% of their actual window instead of overflowing.
+    assert 20_000 <= _summarization_token_limit(default_cfg, llm_32k) <= 23_600
+    assert 5_000 <= _summarization_token_limit(default_cfg, llm_8k) <= 6_000
+    assert 20_000 <= _summarization_token_limit(default_cfg, llm_ollama_unknown) <= 23_600
+    # Unknown-window cloud model falls back to default context_token_budget.
+    assert _summarization_token_limit(default_cfg, llm_unknown) == 64_000
+
+
+@pytest.mark.asyncio
+async def test_small_and_local_models_get_higher_retries_loop_guard_and_lean_instructions(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    cfg = NoahCodeConfig()
+    std_llm = SimpleNamespace(model="openai/gpt-5.4", context_window=400_000)
+    small_llm = SimpleNamespace(model="openai/small-test", context_window=16_384)
+    local_llm = SimpleNamespace(model="ollama/qwen2.5-coder:7b", context_window=None)
+    cap_small_llm = SimpleNamespace(
+        model="custom/tiny",
+        context_window=64_000,
+        capabilities=SimpleNamespace(model_tier="small"),
+    )
+
+    std_ca = _codeact_config(cfg, llm=std_llm)
+    small_ca = _codeact_config(cfg, llm=small_llm)
+    local_ca = _codeact_config(cfg, llm=local_llm)
+    cap_ca = _codeact_config(cfg, llm=cap_small_llm)
+
+    assert std_ca.loop_guard is not None
+    assert std_ca.translate_tool_calls is True
+    assert std_ca.max_retries == 3
+    assert small_ca.max_retries == 6
+    assert local_ca.max_retries == 6
+    assert cap_ca.max_retries == 6
+    assert small_ca.loop_guard is not None
+    assert small_ca.loop_guard.repeat_threshold < std_ca.loop_guard.repeat_threshold
+
+    strategy = _PermissionCodeActStrategy()
+    std_inst = await strategy.strategy_instructions(
+        SimpleNamespace(agent=SimpleNamespace(_config=cfg, _llm=std_llm))
+    )
+    small_inst = await strategy.strategy_instructions(
+        SimpleNamespace(agent=SimpleNamespace(_config=cfg, _llm=small_llm))
+    )
+    assert std_inst == _NOAH_CODEACT_INSTRUCTIONS
+    assert small_inst == _NOAH_CODEACT_INSTRUCTIONS_COMPACT
+    assert len(_NOAH_CODEACT_INSTRUCTIONS_COMPACT) < len(_NOAH_CODEACT_INSTRUCTIONS) // 2
+
+
+def test_prompt_guides_parallel_batching_with_inspect_and_gather() -> None:
+    assert "asyncio.gather" in _NOAH_CODEACT_INSTRUCTIONS
+    assert "self.ws.inspect" in _NOAH_CODEACT_INSTRUCTIONS
+    assert "asyncio.gather" in _NOAH_CODEACT_INSTRUCTIONS_COMPACT
+    assert "self.ws.inspect" in _NOAH_CODEACT_INSTRUCTIONS_COMPACT
 
 
 def test_wrap_without_budget_still_observes_prefixes() -> None:

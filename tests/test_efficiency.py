@@ -47,11 +47,29 @@ def test_managed_output_is_content_addressed_and_enforces_quota(tmp_path: Path) 
 
 def test_efficiency_profiles_do_not_cap_codeact_iterations() -> None:
     config = NoahCodeConfig(max_iterations=40)
-    assert _codeact_config(config).max_iterations == 40
+    ca = _codeact_config(config)
+    assert ca.max_iterations == 40
+    assert ca.loop_guard is not None
+    assert ca.translate_tool_calls is True
+    assert config.efficiency.lazy_mcp is True
     config.efficiency.profile = "balanced"
     assert _codeact_config(config).max_iterations == 40
     config.efficiency.profile = "deep"
     assert _codeact_config(config).max_iterations == 40
+
+
+def test_small_and_local_codeact_config_adapts_retries_and_loop_guard() -> None:
+    local_cfg = NoahCodeConfig(model="ollama/qwen2.5-coder:7b")
+    local_ca = _codeact_config(local_cfg)
+    assert local_ca.max_retries == 6
+    assert local_ca.loop_guard is not None
+    assert local_ca.loop_guard.repeat_threshold == 4
+
+    small_llm = SimpleNamespace(model="custom/8b", context_window=16_384)
+    small_ca = _codeact_config(NoahCodeConfig(), llm=small_llm)
+    assert small_ca.max_retries == 6
+    assert small_ca.loop_guard is not None
+    assert small_ca.loop_guard.repeat_threshold == 4
 
 
 def test_live_profile_can_reduce_limits_after_deep(tmp_path: Path) -> None:

@@ -26,7 +26,7 @@ def test_defaults_and_cli_override(tmp_path: Path, monkeypatch) -> None:
     cfg = load_config(tmp_path, cli_overrides={"model": "claude-opus-4-8", "auto_approve": True})
     assert cfg.model == "claude-opus-4-8"
     assert cfg.auto_approve is True
-    assert NoahCodeConfig().efficiency.lazy_mcp is False
+    assert NoahCodeConfig().efficiency.lazy_mcp is True
     assert NoahCodeConfig().efficiency.memory_distillation == "heuristic"
     assert NoahCodeConfig().efficiency.context_token_budget == 64_000
 
@@ -66,7 +66,7 @@ def test_project_config_cannot_weaken_security(tmp_path: Path, monkeypatch) -> N
         "unsafe_inprocess_code_execution = true\n"
         "session_dir = '/tmp/repository-controlled-sessions'\n"
         "[efficiency]\n"
-        "lazy_mcp = true\n"
+        "lazy_mcp = false\n"
         "[lsp]\n"
         "enabled = false\n"
         "servers.python = ['repository-command']\n"
@@ -83,7 +83,7 @@ def test_project_config_cannot_weaken_security(tmp_path: Path, monkeypatch) -> N
     assert cfg.checkpoints.enabled is True
     assert cfg.unsafe_inprocess_code_execution is False
     assert str(cfg.session_dir) != "/tmp/repository-controlled-sessions"
-    assert cfg.efficiency.lazy_mcp is False
+    assert cfg.efficiency.lazy_mcp is True
     assert cfg.lsp.enabled is True
     assert cfg.lsp.servers == {}
     assert cfg.processes.max_jobs == 8

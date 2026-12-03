@@ -124,7 +124,8 @@ _DETAILS = {
     ),
     "ws.inspect": _Details(
         "WorkspaceText (str) with .text/.content: bounded combined search/read output.",
-        "Supply files, searches, or symbols=True. Use read() when you need an edit anchor.",
+        "Supply files, searches, or symbols=True to batch independent reads and searches in "
+        "one parallel call instead of sequential turns. Use read() when you need an edit anchor.",
         ('print(await self.ws.inspect(files=["example.py"], searches=["TODO"]))',),
     ),
     "ws.read_output": _Details(

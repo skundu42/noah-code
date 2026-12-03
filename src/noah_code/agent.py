@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import multiprocessing as mp
 import platform
 import site
@@ -17,7 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from nooa import Agent, Context, hidden, strategy
-from nooa.config import CodeActConfig, PredictConfig
+from nooa.config import CodeActConfig, LoopGuardConfig, PredictConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.context_blocks.formatter import MarkdownBlockFormatter
 from nooa.interactive import Done, InteractiveAgent, NeedInput, Waiting
@@ -80,13 +82,106 @@ def _interpreter_read_rules() -> tuple[FileRule, ...]:
     return tuple(rules)
 
 
-def _codeact_config(config: NoahCodeConfig) -> CodeActConfig:
+_LOCAL_MODEL_PREFIXES: tuple[str, ...] = (
+    "ollama/",
+    "ollama_chat/",
+    "lm_studio/",
+    "lmstudio/",
+    "vllm/",
+    "llamacpp/",
+    "llama.cpp/",
+    "local/",
+)
+_SMALL_CONTEXT_THRESHOLD = 32_768
+_LOCAL_FALLBACK_CONTEXT_WINDOW = 32_768
+_ADAPTIVE_COMPACTION_MAX_TOKENS = 400_000
+
+
+def _is_local_model_name(model_name: str | None) -> bool:
+    cleaned = (model_name or "").strip().lower()
+    return any(cleaned.startswith(prefix) for prefix in _LOCAL_MODEL_PREFIXES)
+
+
+def _resolve_model_name(config: NoahCodeConfig, llm: Any) -> str:
+    llm_model = getattr(llm, "model", None)
+    if isinstance(llm_model, str) and llm_model.strip() and llm_model.strip() != "fake-model":
+        return llm_model.strip()
+    return (config.model or "").strip()
+
+
+def _effective_context_window(config: NoahCodeConfig, llm: Any) -> int | None:
+    """Resolve the best available context window, staying compatible with optional capabilities."""
+
+    raw_cw = getattr(llm, "context_window", None)
+    if isinstance(raw_cw, int) and not isinstance(raw_cw, bool) and raw_cw > 0:
+        return raw_cw
+
+    caps = getattr(llm, "capabilities", None)
+    cap_cw = getattr(caps, "context_window", None) if caps is not None else None
+    if isinstance(cap_cw, int) and not isinstance(cap_cw, bool) and cap_cw > 0:
+        return cap_cw
+
+    llm_model = getattr(llm, "model", None)
+    model_name = (
+        llm_model.strip()
+        if isinstance(llm_model, str) and llm_model.strip() and llm_model.strip() != "fake-model"
+        else (config.model.strip() if llm is None else "")
+    )
+    if model_name:
+        with suppress(Exception):
+            from noah_code import model_catalog
+
+            resolver = getattr(model_catalog, "resolve_model_capabilities", None)
+            if callable(resolver):
+                resolved = resolver(model_name)
+                resolved_cw = getattr(resolved, "context_window", None)
+                if isinstance(resolved_cw, int) and resolved_cw > 0:
+                    return resolved_cw
+            known = model_catalog.known_context_window(model_name)
+            if isinstance(known, int) and known > 0:
+                return known
+        if _is_local_model_name(model_name):
+            return _LOCAL_FALLBACK_CONTEXT_WINDOW
+
+    if _is_local_model_name(config.model) and (
+        llm is None or getattr(llm, "model", None) in {None, "", "fake-model"}
+    ):
+        return _LOCAL_FALLBACK_CONTEXT_WINDOW
+    return None
+
+
+def _is_small_or_local_model(config: NoahCodeConfig, llm: Any) -> bool:
+    """Detect small-context (<= 32k) or local models needing leaner prompts and extra retries."""
+
+    caps = getattr(llm, "capabilities", None)
+    tier = getattr(caps, "model_tier", None) if caps is not None else None
+    if isinstance(tier, str) and tier.lower() in {"small", "local"}:
+        return True
+
+    model_name = _resolve_model_name(config, llm)
+    if _is_local_model_name(model_name):
+        return True
+
+    cw = _effective_context_window(config, llm)
+    return cw is not None and cw <= _SMALL_CONTEXT_THRESHOLD
+
+
+def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
     unsafe = config.unsafe_inprocess_code_execution
     restricted_imports = RESTRICTED_MODULES | frozenset({"nooa", "nooa_cli", "noah_code"})
+    small_or_local = _is_small_or_local_model(config, llm)
+    loop_guard = (
+        LoopGuardConfig(repeat_threshold=4, window=12, max_outcome_chars=400)
+        if small_or_local
+        else LoopGuardConfig(repeat_threshold=6, window=15, max_outcome_chars=500)
+    )
     return CodeActConfig(
         # None = no iteration cap; budgets (tokens/cost/time) remain the brakes.
         max_iterations=config.max_iterations,
+        max_retries=6 if small_or_local else 3,
         cell_timeout=config.cell_timeout,
+        translate_tool_calls=True,
+        loop_guard=loop_guard,
         execution_backend="inprocess" if unsafe else "sandbox",
         restrictions=RestrictionsConfig(restricted_imports=restricted_imports),
         sandbox=SandboxConfig(
@@ -315,6 +410,9 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
                         attr = nooa_compat.skill_attribute(skills, str(skill_name))
                         if attr:
                             approved.add(attr)
+                emit_deltas = getattr(self._agent, "_emit_mutable_context_deltas", None)
+                if callable(emit_deltas):
+                    emit_deltas()
             return response
         response = await super()._dispatch_tool_call(msg)
         if kind == "call" and response.get("error_type") in {"TypeError", "ValueError"}:
@@ -514,8 +612,6 @@ def _cache_first_block_order(base: list[str] | None) -> list[str]:
         "skills",
         "subagent",
         "workspace",
-        "active_plan",
-        "project_memory",
     )
     return [
         *(block for block in (base or []) if block not in stable_blocks),
@@ -524,17 +620,32 @@ def _cache_first_block_order(base: list[str] | None) -> list[str]:
 
 
 def _summarization_token_limit(config: NoahCodeConfig, llm: Any) -> int:
-    """Resolve a practical history budget without overriding an explicit limit."""
+    """Resolve an adaptive history budget that scales smoothly with context_window.
+
+    Preserves explicit ``summarization.max_tokens``, ``summarization.trigger_ratio``,
+    and ``efficiency.context_token_budget`` overrides while allowing large-context
+    models (128k-1M+) to utilize their window and protecting small/local models
+    (8k-32k) from overflowing.
+    """
 
     if config.summarization.max_tokens is not None:
         return config.summarization.max_tokens
-    context_window = getattr(llm, "context_window", None)
-    ratio_limit = (
-        int(context_window * config.summarization.trigger_ratio)
-        if context_window
-        else config.efficiency.context_token_budget
-    )
-    return min(ratio_limit, config.efficiency.context_token_budget)
+
+    cw = _effective_context_window(config, llm)
+    if cw is None:
+        return config.efficiency.context_token_budget
+
+    reserve = min(16_000, int(cw * 0.30))
+    safe_ceiling = max(1, cw - reserve)
+    if "trigger_ratio" in config.summarization.model_fields_set:
+        target = min(int(cw * config.summarization.trigger_ratio), safe_ceiling)
+    else:
+        target = min(int(cw * 0.72), safe_ceiling, _ADAPTIVE_COMPACTION_MAX_TOKENS)
+
+    target = max(1, target)
+    if "context_token_budget" in config.efficiency.model_fields_set:
+        return min(target, config.efficiency.context_token_budget)
+    return target
 
 
 _NOAH_CODEACT_INSTRUCTIONS = """## Noah CodeAct
@@ -556,6 +667,8 @@ More specific directory instructions refine broader outer instructions.
 
 - Inspect signatures and examples via `print(self.tools.help("ws"))`;
   `self.tools.list()` lists groups. On argument errors, read help first.
+- Batch independent reads/searches in one cell via `await self.ws.inspect(files=[...], searches=[...])`
+  or `await asyncio.gather(...)` instead of one call per turn.
 - `await self.ws.list(pattern="**/*", path=".")` -> `list[str]`.
   `await self.ws.read(path, lines=None)` -> Match anchor with `.text`
   (`lines=60` reads first 60 lines). `search` returns Matches plus `.stdout`.
@@ -597,6 +710,25 @@ Sandboxed cells forbid host/system imports (`os`, `sys`, `subprocess`, `shutil`,
 End with Done, NeedInput, or Waiting (`Waiting` requires a running job and `on=[...]`).
 Call `return_result(Done(explanation="..."))`; never pass a bare string, which has
 the wrong type.
+"""
+
+_NOAH_CODEACT_INSTRUCTIONS_COMPACT = """## Noah CodeAct
+
+Use `execute_python(code)` for actions and `return_result(Done(explanation="..."))`
+to finish (never pass a bare string). Every `self.ws.*` call is async (`await` it).
+`self.message(text)` is synchronous—never await it.
+
+### Key Tools
+- `print(self.tools.help("ws"))` for exact signatures; `self.tools.list()` for groups.
+- Batch reads/searches: `await self.ws.inspect(files=[...], searches=[...])` or `await asyncio.gather(...)`.
+- Read/search: `anchor = await self.ws.read(path, lines=None)` (`.text`), `await self.ws.search(pattern)`, `await self.ws.list("**/*")`.
+- Edit: `await self.ws.replace(anchor, new_text)`, `await self.ws.edit(path, old, new)` (3 args), `await self.ws.write(path, content)`, or `await self.ws.apply_patch([{"path": ..., "old": ..., "new": ...}])`.
+- Shell: `res = await self.ws.run(cmd)` (`read_only=True` only for read-only commands; rejected for pytest/uv/builds). Check `res.returncode`, `res.stdout`, `res.stderr`.
+
+### Rules
+Follow `# Repo Instructions` and any `[Scoped directory instructions]`. Edit narrowly,
+verify edits before `Done`, never claim unobserved passes, never read secrets, and do not
+commit/push unless asked. Sandboxed cells forbid `os`/`sys`/`subprocess`/`nooa`/`noah_code`.
 """
 
 _NOAH_EXECUTION_CONTEXT = """Inside `execute_python`, parameters and `self` are in scope and state persists
@@ -762,8 +894,57 @@ class _PermissionCodeActStrategy(CodeActStrategy):
     async def strategy_instructions(self, runtime: Any) -> str:
         """Use one stable Noah-specific contract instead of generic duplicate guidance."""
 
-        _ = runtime
+        agent = getattr(runtime, "agent", None)
+        config = getattr(agent, "_config", None)
+        llm = getattr(agent, "_llm", None)
+        if config is not None and _is_small_or_local_model(config, llm):
+            return _NOAH_CODEACT_INSTRUCTIONS_COMPACT
         return _NOAH_CODEACT_INSTRUCTIONS
+
+    def _translate_tool_call_to_code(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        builtins: dict[str, Any],
+        session: Any,
+        runtime: Any,
+    ) -> str | None:
+        """Translate nested Noah skills and common coding-agent tool names into execute_python."""
+
+        from noah_code.llm_replies import translate_tool_call_to_python
+
+        allowed = _PermissionSandboxedExecutor._EXACT_PATHS - _PermissionSandboxedExecutor._VALUE_PATHS
+        translated = translate_tool_call_to_python(
+            tool_name,
+            args,
+            allowed_paths=allowed,
+            agent=getattr(runtime, "agent", None),
+        )
+        if translated is not None:
+            return translated
+
+        # Fall back only to safe session callables/builtins, never arbitrary @hidden agent methods.
+        call_target: str | None = None
+        is_async = False
+        if tool_name in builtins and callable(builtins.get(tool_name)):
+            call_target = tool_name
+            is_async = inspect.iscoroutinefunction(builtins[tool_name])
+        elif tool_name in getattr(session, "session_locals", {}) and callable(
+            session.session_locals.get(tool_name)
+        ):
+            call_target = tool_name
+            is_async = inspect.iscoroutinefunction(session.session_locals[tool_name])
+        if call_target is None:
+            return None
+
+        arg_parts: list[str] = []
+        for k, v in args.items():
+            if not isinstance(k, str) or not k.isidentifier():
+                return None
+            arg_parts.append(f"{k}={v!r}")
+        args_str = ", ".join(arg_parts)
+        call_expr = f"await {call_target}({args_str})" if is_async else f"{call_target}({args_str})"
+        return f"result = {call_expr}\nprint(result)"
 
     async def execution_context(self, runtime: Any) -> str:
         """Expose the supported cell surface, not Noah's implementation imports."""
@@ -854,7 +1035,7 @@ class _AdaptivePermissionCodeActStrategy(_PermissionCodeActStrategy):
             if config.efficiency.strategy == "lean"
             else _PermissionCodeActStrategy
         )
-        delegate = strategy_type(config=_codeact_config(config))
+        delegate = strategy_type(config=_codeact_config(config, llm=runtime.agent._llm))
         return await delegate.execute(runtime, call)
 
 
@@ -868,6 +1049,8 @@ class CodingAgent(InteractiveAgent):
 
     workspace_root: str = "."
     mode: Literal["build", "plan"] = "build"
+    # Hide SnapshotVars dict-method boilerplate from doc(agent) while keeping snapshot persistence.
+    vars: Annotated[Any, hidden]
     _config: Annotated[Any, hidden, nosnapshot]
     _engine: Annotated[Any, hidden, nosnapshot]
     _approvals: Annotated[Any, hidden, nosnapshot]
@@ -883,6 +1066,14 @@ class CodingAgent(InteractiveAgent):
     _observability_unsubs: Annotated[list[Any], hidden, nosnapshot]
     _sandbox_approved_roots: Annotated[set[str], hidden, nosnapshot]
     _aux_predictors: Annotated[dict[str, Any], hidden, nosnapshot]
+    _repo_instructions_hash: Annotated[str, hidden, nosnapshot] = ""
+    _agents_list_hash: Annotated[str, hidden, nosnapshot] = ""
+    _initial_skills_status: Annotated[str, hidden, nosnapshot] = ""
+    _last_plan_emitted: Annotated[str | None, hidden, nosnapshot] = None
+    _last_memory_emitted: Annotated[str | None, hidden, nosnapshot] = None
+    _last_active_skills_emitted: Annotated[str | None, hidden, nosnapshot] = None
+    _active_skills_value: Annotated[str, hidden, nosnapshot] = ""
+    _owner_thread_id: Annotated[int, hidden, nosnapshot] = 0
     _current_run_id: Annotated[str | None, hidden, nosnapshot] = None
     producers: Annotated[Any, hidden, nosnapshot]
     user_messages: Annotated[Any, hidden, nosnapshot]
@@ -913,6 +1104,7 @@ class CodingAgent(InteractiveAgent):
 
         llm = wrap_conversational_replies(llm)
         super().__init__(llm=llm, storage=storage, **kwargs)
+        self._owner_thread_id = threading.get_ident()
         self._system_messages_in = self.queue_manager.queue("system_messages")
         self.context["queues"] = None
         # CodingAgent.__doc__ is already rendered inside `# Self`; avoid sending it twice.
@@ -1061,11 +1253,11 @@ class CodingAgent(InteractiveAgent):
 
         # Bounded live context - not full trees/diffs.
         #
-        # Only cache-stable content lives in the system prompt. Volatile state
-        # (todos, git, background jobs) is injected as append-only events at
-        # each user-turn boundary via inject_status_snapshot(); mutating a
-        # mid-prefix block would invalidate provider prompt-cache for the
-        # entire conversation on every change.
+        # Only cache-stable content lives in the static system prompt prefix.
+        # Mutable state (active plan, project memory, dynamically activated skills,
+        # todos, git, background jobs) is injected as append-only delta events so
+        # edits, memory distillation, or skill activations never invalidate the
+        # provider prompt cache.
         self.context["workspace"] = Context(
             expr="f'workspace={self.workspace_root}\\nmode={self.mode}'"
         )
@@ -1073,9 +1265,16 @@ class CodingAgent(InteractiveAgent):
         if nested_prompt:
             self.context["subagent"] = Context(nested_prompt, prefix=True)
         if not nested:
-            self.context["agents"] = Context(self.task.list(), prefix=True)
+            agents_text = self.task.list()
+            self._agents_list_hash = self._content_hash(agents_text)
+            self.context["agents"] = Context(agents_text, prefix=True)
         if getattr(self, "skills", None) is not None:
-            self.context["skills"] = Context(self.skills.status(), prefix=True)
+            self._initial_skills_status = self.skills.status()
+            self.context["skills"] = Context(self._initial_skills_status, prefix=True)
+            # Freeze the initial skills catalog in the static prefix; dynamic
+            # activations flow through append-only delta events instead.
+            with suppress(Exception):
+                self.skills._sync_context = self._on_skills_context_changed
 
         if config.summarization.policy != "none":
             from nooa.config.summarizer_config import TokenBudgetConfig
@@ -1104,6 +1303,7 @@ class CodingAgent(InteractiveAgent):
         # Discover CLAUDE.md / AGENTS.md instructions without dumping trees.
         seen_inodes: set[tuple[int, int]] = set()
         self._repo_instructions_value = self._repo_instructions(seen_inodes=seen_inodes)
+        self._repo_instructions_hash = self._content_hash(self._repo_instructions_value)
         self.context["repo_instructions"] = Context(
             self._repo_instructions_value,
             prefix=True,
@@ -1112,10 +1312,18 @@ class CodingAgent(InteractiveAgent):
             self._on_scoped_instructions,
             seen_inodes=seen_inodes,
         )
+        # Mutable context stays out of prefix=True and is delivered via append-only deltas.
         self._active_plan_value = self._active_plan()
-        self.context["active_plan"] = Context(self._active_plan_value, prefix=True)
         self._project_memory_value = self._project_memory()
-        self.context["project_memory"] = Context(self._project_memory_value, prefix=True)
+        self._active_skills_value = self._active_skills_summary()
+        self._last_plan_emitted = None
+        self._last_memory_emitted = None
+        # Startup-activated skills are already present in the frozen static # Skills block.
+        self._last_active_skills_emitted = self._active_skills_value or None
+
+    @staticmethod
+    def _content_hash(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
     def message(self, text: str, *, echo: bool = False) -> None:
         """Send self-contained Markdown to the user (`echo=True` also prints to cell output)."""
@@ -1147,27 +1355,141 @@ class CodingAgent(InteractiveAgent):
             self.event_manager.add(Feedback(content=note))
 
     @hidden
+    def _active_skills_summary(self) -> str:
+        """Summarize currently activated skills for append-only delta delivery."""
+        registry = getattr(self, "skills", None)
+        if registry is None:
+            return ""
+        activated = getattr(registry, "activated", None)
+        if not callable(activated):
+            return ""
+        attr_map = getattr(registry, "_attr_map", {}) or {}
+        lines: list[str] = []
+        for name in sorted(activated()):
+            if str(name).startswith("nemo."):
+                continue
+            attr = attr_map.get(name, "")
+            skill = getattr(self, attr, None) if attr else None
+            if skill is None:
+                continue
+            desc = str(getattr(skill, "description", "") or "").strip()
+            if not desc:
+                doc_str = type(skill).__doc__ or ""
+                desc = doc_str.strip().split("\n")[0]
+            label = f"self.{attr} — {desc[:80]}" if desc else f"self.{attr}"
+            lines.append(f"  {label}")
+        if not lines:
+            return ""
+        return "Active Skills (use via self.<attr>):\n" + "\n".join(lines)
+
+    @hidden
+    def _on_skills_context_changed(self) -> None:
+        """Emit dynamically activated skills as append-only deltas without busting prefix cache."""
+        self._active_skills_value = self._active_skills_summary()
+        self._emit_mutable_context_deltas()
+
+    @hidden
+    def _emit_mutable_context_deltas(self, *, force: bool = False) -> bool:
+        """Append changed plan, project memory, and active-skills updates as delta events."""
+        from nooa.events import Feedback
+
+        if nooa_compat.in_summary_fork():
+            return False
+        owner_thread = getattr(self, "_owner_thread_id", 0)
+        if owner_thread and threading.get_ident() != owner_thread:
+            # SQLiteEventBackend is bound to the owner thread; defer delta emission
+            # until the next owner-thread inject_status_snapshot() / turn boundary.
+            return False
+
+        emitted = False
+        entries: tuple[tuple[str, str, str, str], ...] = (
+            ("active_plan", self._active_plan_value, "(no active plan)", "_last_plan_emitted"),
+            (
+                "project_memory",
+                self._project_memory_value,
+                "(no project memory yet)",
+                "_last_memory_emitted",
+            ),
+            ("active_skills", self._active_skills_value, "", "_last_active_skills_emitted"),
+        )
+        for label, value, empty_sentinel, attr_name in entries:
+            last = getattr(self, attr_name, None)
+            is_empty = not value or value == empty_sentinel
+            if is_empty:
+                # Only emit a clear delta if non-empty content was previously emitted.
+                if last is not None and last != empty_sentinel:
+                    setattr(self, attr_name, empty_sentinel)
+                    self.event_manager.add(
+                        Feedback(content=f"[context update: {label}]\n{empty_sentinel or '(none)'}")
+                    )
+                    emitted = True
+                continue
+            if force or value != last:
+                setattr(self, attr_name, value)
+                self.event_manager.add(Feedback(content=f"[context update: {label}]\n{value}"))
+                emitted = True
+        return emitted
+
+    @hidden
     def refresh_context_sources(self) -> None:
-        """Refresh cacheable instructions at a safe user-turn boundary."""
+        """Refresh static instructions only on hash change and emit mutable updates as deltas."""
 
         self.context["system_prompt"] = None
         self.context["state"] = Context(expr="self._compact_state()")
+        # Drop legacy prefix entries if restored from an older session snapshot.
+        existing_keys = set(self.context_manager.keys())
+        if "active_plan" in existing_keys:
+            self.context["active_plan"] = None
+        if "project_memory" in existing_keys:
+            self.context["project_memory"] = None
+
         self._git_summary_value = self._git_summary()
+        static_flags = getattr(self.context_manager, "_static", {}) or {}
         if not self._nested and hasattr(self, "task"):
-            self.context["agents"] = Context(self.task.list(), prefix=True)
-        if getattr(self, "skills", None) is not None:
-            self.context["skills"] = Context(self.skills.status(), prefix=True)
+            agents_text = self.task.list()
+            agents_hash = self._content_hash(agents_text)
+            live_agents_hash = (
+                self._content_hash(str(self.context["agents"]))
+                if "agents" in existing_keys
+                else ""
+            )
+            if (
+                "agents" not in existing_keys
+                or not static_flags.get("agents")
+                or agents_hash != live_agents_hash
+            ):
+                self._agents_list_hash = agents_hash
+                self.context["agents"] = Context(agents_text, prefix=True)
+
+        if getattr(self, "skills", None) is not None and (
+            "skills" not in existing_keys or not static_flags.get("skills")
+        ):
+            frozen_skills = self._initial_skills_status or self.skills.status()
+            self._initial_skills_status = frozen_skills
+            self.context["skills"] = Context(frozen_skills, prefix=True)
+
         seen_inodes: set[tuple[int, int]] = set()
         current = self._repo_instructions(seen_inodes=seen_inodes)
-        self._repo_instructions_value = current
-        self.context["repo_instructions"] = Context(current, prefix=True)
+        current_hash = self._content_hash(current)
+        live_repo_hash = (
+            self._content_hash(str(self.context["repo_instructions"]))
+            if "repo_instructions" in existing_keys
+            else ""
+        )
+        if (
+            "repo_instructions" not in existing_keys
+            or not static_flags.get("repo_instructions")
+            or current_hash != live_repo_hash
+        ):
+            self._repo_instructions_value = current
+            self._repo_instructions_hash = current_hash
+            self.context["repo_instructions"] = Context(current, prefix=True)
         self.ws._surfaced_instruction_inodes.update(seen_inodes)
-        plan = self._active_plan()
-        self._active_plan_value = plan
-        self.context["active_plan"] = Context(plan, prefix=True)
-        memory = self._project_memory()
-        self._project_memory_value = memory
-        self.context["project_memory"] = Context(memory, prefix=True)
+
+        self._active_plan_value = self._active_plan()
+        self._project_memory_value = self._project_memory()
+        self._active_skills_value = self._active_skills_summary()
+        self._emit_mutable_context_deltas()
 
     @hidden
     def inject_status_snapshot(self, *, force: bool = False) -> bool:
@@ -1180,6 +1502,11 @@ class CodingAgent(InteractiveAgent):
         """
 
         from nooa.events import Feedback
+
+        self._active_plan_value = self._active_plan()
+        self._project_memory_value = self._project_memory()
+        self._active_skills_value = self._active_skills_summary()
+        deltas_injected = self._emit_mutable_context_deltas(force=force)
 
         sections: list[str] = []
         git_summary = self._git_summary_value
@@ -1195,9 +1522,9 @@ class CodingAgent(InteractiveAgent):
         if len(snapshot) > 2000:
             snapshot = snapshot[:1990] + "\n…"
         if not snapshot:
-            return False
+            return deltas_injected
         if not force and snapshot == getattr(self, "_last_status_snapshot", None):
-            return False
+            return deltas_injected
         self._last_status_snapshot = snapshot
         self.event_manager.add(Feedback(content=f"[workspace status]\n{snapshot}"))
         return True
