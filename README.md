@@ -46,31 +46,49 @@ configuration or session history.
 
 ## Why Noah
 
-- **Repository-aware exploration.** Search with ripgrep, inspect Git history and diffs, navigate
-  symbols through language servers, and use an mtime-cached repository map.
-- **Controlled edits.** Apply anchored replacements or atomic multi-file patches with exact
-  preimages, concurrent-change detection, immediate diagnostics, and rollback.
-- **Visible execution.** Stream bounded shell output while commands run, keep servers and watchers
-  as managed background jobs, and revisit activity details with `F2`.
-- **Crash-safe work.** Durable file intents roll back interrupted workspace-tool writes, Git
-  checkpoints protect shell-driven changes, and interrupted model runs resume after restart.
-- **Persistent sessions.** Resume repository-scoped conversations, steering, todos, model choices,
-  budgets, background-job logs, and compacted context without losing full tool results.
-- **Token-efficient by construction.** Lean tool-output bounds with disk-backed recall, condensed
-  subagent results, isolated low-token helper calls, cache-stable request prefixes (volatile status
-  arrives as appended events), route-aware cache telemetry, selective memory distillation, and
-  pointer-eviction compaction with a practical context ceiling — measured live with `/tokens`.
+- **Universal model adaptation.** A structured model capability registry automatically selects Chat
+  Completions vs. OpenAI Responses API transport (with incremental streaming on both), clamps
+  unsupported reasoning parameters per model, discovers live models across cloud APIs and local
+  runtimes (Ollama `/api/show`, LM Studio, vLLM, llama.cpp), recovers tool calls and truncated
+  replies from weaker or non-FC models, and handles outages with sticky circuit-breaker failover.
+- **Repository-aware exploration.** Run lock-free parallel ripgrep searches (with pure-Python
+  fallback), inspect Git history and diffs, navigate and refactor through language servers
+  (`definition`, `references`, `call_hierarchy`, `rename_preview`, atomic `rename_apply`), use an
+  mtime-cached repository map, and search the web via DuckDuckGo or optional Tavily/Brave/Exa APIs.
+- **Controlled, resilient edits.** Apply anchored edits backed by a 5-stage fuzzy recovery cascade
+  (exact, line-ending normalized, line-trimmed, indentation-flexible, and block-anchor) with strict
+  uniqueness guards, or apply atomic multi-hunk unified diffs and Codex (`*** Begin Patch`)
+  patches with concurrent-change detection, post-edit LSP diagnostics, inline diff cards, and
+  rollback.
+- **Visible execution & verification.** Stream bounded shell output while commands run, keep
+  servers and watchers as managed background jobs, track revision-fingerprinted test/lint checks,
+  and revisit activity details with `F2`.
+- **Crash-safe work.** Durable file intents roll back interrupted workspace-tool writes, rolling
+  Git checkpoints (`/checkpoints restore`) protect shell-driven changes, and interrupted model runs
+  resume after restart.
+- **Persistent sessions & branching.** Resume repository-scoped conversations, inspect turns in the
+  message-level `/timeline`, `/fork` at any turn, `/export` to Markdown or JSON, rewind files and
+  history with `/undo --conversation`, and save prompt drafts across restarts with `/stash`.
+- **Token-efficient by construction.** Lean tool-output bounds with disk-backed recall, lazy MCP
+  loading by default (`efficiency.lazy_mcp = true`), cache-stable static-first request prefixes,
+  zero-LLM-cost soft pruning of stale outputs and superseded deltas, adaptive context-window
+  compaction, selective memory distillation, and route-aware cache telemetry via `/tokens`.
+- **OpenCode-grade TUI craft.** 13 built-in semantic themes + `auto` terminal detection + custom
+  JSON themes with live preview, zero-freeze async fuzzy `@file`/`@agent`/`@sym:` completion,
+  unified Command Palette (`Ctrl+P` / `Ctrl+K`), 1-step Quick Model Picker (`Ctrl+L`) + 1-key
+  reasoning cycle (`Alt+V` / `Ctrl+X v`), configurable `Ctrl+X` leader chords, inline edit diffs,
+  separated reasoning panels, diff line gutters with hunk staging/reverting, and large-paste chips.
 - **Explicit control.** Switch between implementation-focused **build** mode and read-only
   **plan** mode, with ordered `allow`, `ask`, and `deny` permission rules.
 - **Extensible workflows.** Add slash commands, opt-in skills (including `.claude/skills`,
   `.claude/commands`, and `.claude/agents`), 1-click MCP presets (`noah mcp` / `/mcp`), or markdown
-  subagents; attach `@files` and images when the task needs more context.
+  subagents; attach `@files`, `@sym:` symbols, and images when the task needs more context.
 - **Coordinated agent teams & parallel orchestration.** Launch a build, review, or investigation
   workflow from `F9` or `/team`, or fan out parallel subagents (`task.orchestrate`, including
   isolated Git worktree writers) with live step telemetry in the TUI subagent strip and work ledger.
-- **Long-running by design.** Provider retries and configurable fallback models handle transient
-  failures, while workspace leases, bounded artifacts, durable process ownership, and `/health`
-  keep unattended sessions observable.
+- **Long-running by design.** Exponential retries, sticky circuit-breaker cooldowns, and ordered
+  fallback models handle transient failures and outages, while workspace leases, bounded artifacts,
+  durable process ownership, and `/health` keep unattended sessions observable.
 
 Noah follows repository instructions from `AGENTS.md`, `CLAUDE.md`, and
 `.noah-code/instructions.md`.
@@ -158,12 +176,22 @@ The package also installs `noah-code` alongside `noah` as an equivalent entry po
 
 The interface keeps frequent actions within reach:
 
-- **Readable commands.** Aligned descriptions, muted argument hints, and a subtle selection row
-  make slash commands easier to scan. Use arrows, Enter, Tab, or the mouse.
-- **Compact approvals.** See the command and session scope together; expand the reason and rule
-  with `D`. Long targets scroll, and approval buttons stay visible in small terminals.
-- **Inspectable teams.** Use `F9` to launch a workflow and `F4` to search assignments, filter work
-  needing attention, and read agent results.
+- **Unified palette, quick model picker, and leader chords.** Press `Ctrl+P` (or `Ctrl+K`) for a
+  categorized fuzzy Command Palette across actions, sessions, models, themes, agents, and tools.
+  Press `Ctrl+L` for a 1-step Quick Model Picker with favorites (`Ctrl+F`), recents, and curated
+  coding routes; cycle reasoning levels with `Alt+V` or `Ctrl+X v`; or use macOS/tmux-friendly
+  `Ctrl+X <key>` leader chords.
+- **Zero-freeze mentions, paste chips, and stashes.** Type `@file`, `@agent`, or `@sym:` for async
+  fuzzy completion without blocking the UI. Large pastes (`>= 6` lines or `>= 500` chars) collapse
+  into inline paste chips that expand losslessly on submit, and `/stash` persists prompt drafts per
+  workspace.
+- **Inline diffs, reasoning panels, and hunk review.** File edits render compact inline diff cards
+  in the transcript, reasoning streams into visually separated panels when enabled, and `Ctrl+D` /
+  `/diff` shows aligned line gutters, split/wrap modes (`S`/`W`), and active-hunk staging/reverting
+  (`G`/`H`).
+- **Compact approvals & inspectable teams.** See the command and session scope together; expand
+  the reason and rule with `D`. Use `F9` to launch a team workflow and `F4` to search assignments,
+  filter work needing attention, and read agent results.
 
 Type `/` to search the full command and configuration reference. The most common controls are:
 
@@ -174,23 +202,27 @@ Type `/` to search the full command and configuration reference. The most common
 | `Alt+Enter` | Expand or collapse the composer |
 | `Alt+Z` | Restore a displaced draft |
 | Click / arrows in the prompt | Position the editing cursor |
-| `Ctrl+A` / `Ctrl+X` / `Ctrl+V` | Select all / cut / paste prompt text |
+| `Ctrl+A` / `Ctrl+V` | Select all / paste prompt text (large pastes collapse into paste chips) |
+| `Ctrl+X` | With selection: cut prompt text; with no selection: arm `Ctrl+X <key>` leader chord |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo prompt edits |
 | `Ctrl+Home` / `Ctrl+End` | Jump to the beginning / end of the prompt; Shift selects |
 | Drag, then `Cmd+C` / `Ctrl+Shift+C` | Select and copy TUI text |
 | `Ctrl+Shift+C` with no selection | Copy the latest Noah reply |
+| `Ctrl+P` / `Ctrl+K` | Open the unified categorized Command Palette (`Ctrl+K` when composer is empty or unfocused) |
+| `Ctrl+L` | Open the 1-step Quick Model Picker (`Ctrl+F` toggles favorite) |
+| `Alt+V` / `Ctrl+X v` | Cycle reasoning effort to the next level supported by the active model |
+| `Alt+E` | Open the reasoning-effort picker |
+| `Ctrl+X <key>` | Leader chords (`m` model, `t` theme, `d` diff, `s` sessions, `l` timeline, `f` fork, `u` undo, `e` export, `k` palette, `v` variant, `b` sidebar, `?` help) |
 | `Ctrl+G` | Open the searchable skills picker |
-| `Ctrl+P` | Search and run slash commands |
-| `Ctrl+L` | Open the model picker |
+| `Ctrl+O` | Open the session picker |
 | `Ctrl+R` | Search and recall a prior prompt |
 | `Ctrl+T` | Expand or collapse live tool output |
-| `Alt+E` | Open the reasoning-effort picker |
 | `Alt+Up` | Recall the newest queued prompt for editing |
 | `Ctrl+]` | Return to live transcript output |
-| `Tab` / `Shift+Tab` | Navigate focus; Tab completes suggestions |
+| `Tab` / `Shift+Tab` | Navigate focus; Tab completes suggestions (`/` commands, `@file`, `@agent`, `@sym:`) |
 | `Enter` or click a command | Run the selected slash command or open its picker; required arguments stay editable |
 | `Ctrl+B` | Switch between build and plan mode |
-| `Ctrl+D` | Review changes while working or idle |
+| `Ctrl+D` | Review changes with line gutters, split/wrap toggles, and hunk staging/reverting |
 | `Ctrl+C` | Stop the current run and pause queued follow-ups |
 | `F2` | Open execution activity |
 | `F3` | Open paginated conversation history |
@@ -204,12 +236,17 @@ Type `/` to search the full command and configuration reference. The most common
 | `Alt+C` | Copy the latest fenced code block |
 | `F7` | Inspect active context sources and token budget |
 | `/resume` | Choose from the last 3 chats in this repository |
+| `/timeline` | Open the message-level timeline to jump, fork, restore prompts/checkpoints, or export |
+| `/fork [TURN]` | Fork the session at HEAD or a specific turn |
+| `/export [md\|json] [PATH]` | Export the current session to Markdown or JSON |
+| `/stash [push\|pop\|list\|apply\|drop]` | Save and restore persistent prompt drafts per workspace |
 | `/mcp` | Connect 1-click MCP presets, import Claude/Cursor MCPs, or add a server |
-| `/model` | Configure a provider or quick-pick mainstream coding & OpenRouter models |
-| `/theme` | Choose Atom One Dark, Noah Ocean, Graphite, High Contrast, or Daylight |
-| `/diff` | Review staged and unstaged changes |
-| `/undo` / `/redo` | Traverse the persistent edit journal |
-| `/checkpoints` | List rolling Git worktree checkpoints |
+| `/model` | Open the 1-step Quick Model Picker, or configure a provider/API key |
+| `/reasoning [cycle\|EFFORT]` | Show, cycle, or set reasoning effort |
+| `/theme [NAME]` | Live-preview and pick from 13 built-in themes, `auto`, or custom JSON themes (`Esc` reverts) |
+| `/diff` | Review staged and unstaged changes with line gutters and hunk controls |
+| `/undo [--checkpoint\|--conversation]` / `/redo` | Revert journaled edits, restore a Git checkpoint, or rewind conversation + files |
+| `/checkpoints [restore REF]` | List or restore rolling Git worktree checkpoints |
 | `/health` | Inspect durable run, job, inbox, event, and artifact state |
 | `/tokens` | Inspect tokens, cache usage, prefix stability, model wait, and tool output |
 | `/efficiency` | Switch between `fast`, `balanced`, and `deep` budgets |
@@ -261,8 +298,8 @@ the parent checkout. See [persistent child tasks](docs/persistent-tasks.md).
 ## Models and providers
 
 Noah supports OpenAI, Anthropic, OpenRouter, NVIDIA, and custom OpenAI-compatible providers. It
-also works with vLLM, LM Studio, Ollama, Azure OpenAI, Bedrock, Gemini, Groq, Mistral, xAI,
-DeepSeek, Together AI, and Perplexity.
+also works with Ollama, LM Studio, vLLM, llama.cpp, Azure OpenAI, Bedrock, Gemini, Groq, Mistral,
+xAI, DeepSeek, Together AI, and Perplexity.
 
 You can also connect your **Codex / ChatGPT account** directly in `/model`, without an API key.
 Install the [Codex CLI](https://learn.chatgpt.com/docs/cli) (0.153.4 or newer), then select that
@@ -270,8 +307,10 @@ option or run `noah providers login codex`. On a headless machine, add `--device
 Noah uses the official Codex app server and a separate Codex-managed login store; account usage
 counts toward your Codex limits. See [account setup](docs/configuration.md#codex--chatgpt-account).
 
-The guided `/model` flow is the easiest way to configure a provider. Environment variables and
-the CLI remain available for scripts and headless environments:
+Once configured, `Ctrl+L` or `/model` opens a 1-step Quick Model Picker grouped by Favorites,
+Recent, Popular Coding, and Configured/Local models, with a shortcut back to the full provider
+setup wizard. Environment variables and the CLI remain available for scripts and headless
+environments:
 
 ```bash
 export OPENAI_API_KEY="..."  # or ANTHROPIC_API_KEY / OPENROUTER_API_KEY
@@ -280,25 +319,28 @@ noah providers add openai --model MODEL_NAME
 noah .
 ```
 
-Setup offers a searchable model picker, live model discovery for compatible endpoints, and
-manual model entry. Catalog entries whose account access has not been checked are labeled.
-Supported completion clients show incremental generation in a temporary terminal preview;
-the parsed answer is saved when generation completes. Responses clients retain their existing
-completed-response behavior.
+Setup offers live model discovery across configured cloud APIs, Ollama (`/api/tags` + `/api/show`
+for context window, tools, vision, and thinking), and local OpenAI-compatible runtimes (LM Studio,
+vLLM, llama.cpp), with fallback to the bundled coding catalog and manual model entry. Catalog
+entries whose account access has not been checked are labeled. Both Chat Completions and OpenAI
+Responses API clients stream incremental text and reasoning deltas in a live preview before the
+parsed answer is saved, and Noah's capability registry automatically routes Responses-only models
+(such as `gpt-5.3-codex`, `gpt-5.4-pro`, and `o3-pro`) to the Responses API.
 
 `/model MODEL` changes only the current session and remembers that choice when resumed. Use
 `/model --global MODEL` to set the default for future sessions in every repository.
 
 For compatible reasoning models, choose `default`, `none`, `minimal`, `low`, `medium`, `high`, or
-`xhigh`. `default` omits the provider parameter:
+`xhigh` (or cycle supported levels with `Alt+V`, `Ctrl+X v`, or `/reasoning cycle`). `default`
+omits the provider parameter, and unsupported levels are safely clamped or omitted per model:
 
 ```bash
 noah --model openai/MODEL --reasoning-effort high .
 ```
 
 See the [provider configuration guide](docs/configuration.md#bring-your-own-api-provider) for
-gateway-specific setup. Provider request deadlines, exponential retry, and ordered fallback models
-are configured under `[reliability.retries]`.
+gateway-specific setup. Provider request deadlines, exponential retry, sticky circuit-breaker
+cooldowns, and ordered fallback models are configured under `[reliability.retries]`.
 
 ## Integrations
 

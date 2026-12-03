@@ -135,8 +135,8 @@ Use `--no-set-default` to print a one-launch command without changing Noah's glo
 Inside Noah, `/providers use openrouter PROVIDER/MODEL` switches the current session and saves the
 new global default.
 
-For vLLM, LM Studio, a company gateway, or another OpenAI-compatible API, create a secret-free
-NOOA model alias:
+For vLLM, LM Studio, llama.cpp, a company gateway, or another OpenAI-compatible API, create a
+secret-free NOOA model alias:
 
 ```bash
 export COMPANY_LLM_API_KEY="..."
@@ -151,6 +151,14 @@ The alias is stored in `~/.config/nooa/llm_config.yaml` with mode `0600`. Only t
 variable's name is stored. For an unauthenticated local endpoint, omit `--api-key-env`. You can
 then use the alias anywhere a model is accepted: `noah --model company-llm .` or
 `/model company-llm`.
+
+Live local-runtime model discovery probes Ollama (`/api/tags` + `/api/show`, default
+`http://localhost:11434`, override with `OLLAMA_API_BASE`) and OpenAI-compatible local servers
+using their standard default ports or environment overrides:
+
+- `LM_STUDIO_API_BASE` (default `http://localhost:1234/v1`)
+- `VLLM_API_BASE` (default `http://localhost:8000/v1`)
+- `LLAMACPP_API_BASE` (default `http://localhost:8080/v1`)
 
 Example user configuration:
 
@@ -169,8 +177,8 @@ profile = "fast"          # "fast", "balanced", or "deep"
 strategy = "lean"         # "standard" is the comparison fallback
 deterministic_titles = true
 memory_distillation = "heuristic" # "off", "heuristic", or "always"
-lazy_mcp = false          # true catalogs servers without attaching them at start
-context_token_budget = 64000 # automatic compaction ceiling unless max_tokens is explicit
+lazy_mcp = true           # catalog servers without attaching them at start; false attaches eagerly
+context_token_budget = 64000 # optional compaction ceiling when explicitly set
 max_output_lines = 250
 max_search_results = 100
 max_file_results = 500
@@ -229,10 +237,23 @@ fallback_models = []
 # post_tool = [{ match = "*", command = "./scripts/audit-tool" }]
 
 [ui]
-theme = "atom-one-dark" # atom-one-dark, noah-ocean, graphite, or high-contrast
+theme = "atom-one-dark" # built-in name, "auto", or custom JSON theme slug
+animations = true
 frontend = "tui"       # "tui" or "console"
 markdown = true
 show_reasoning = false
+favorite_models = []   # starred models shown first in the 1-step Ctrl+L picker
+recent_models = []     # up to 12 most recently selected models
+# Optional leader keybind overrides (user config only; see [keybinds] below):
+# [ui.keybinds]
+# leader = "ctrl+x"
+
+# Top-level [keybinds] (user config only; takes precedence over [ui.keybinds]):
+# [keybinds]
+# leader = "ctrl+a"
+# models = "p"
+# diff = "ctrl+a g"
+# queue = "unbind"
 
 [summarization]
 policy = "token_budget" # or "none"
@@ -270,8 +291,11 @@ Supported environment overrides include:
 - `NOAH_CODE_SESSION_DIR`
 - `NOAH_CODE_MODE`
 - `NOAH_CODE_EFFICIENCY`
+- `NOAH_CODE_MAX_ITERATIONS`
 - `NOAH_CODE_UNSAFE_INPROCESS`
 - `NOAH_CODE_AUTO_UPDATE`
+- `NOAH_TERMINAL_THEME` (`dark` or `light` hint when `ui.theme = "auto"`)
+- `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, and `NOAH_SEARCH_PROVIDER` (optional web search API providers)
 
 OpenTelemetry's standard environment variables are also honored. In particular,
 `OTEL_EXPORTER_OTLP_ENDPOINT` enables remote traces, metrics, and logs without storing an endpoint
@@ -280,14 +304,15 @@ supported by the OTLP exporters; keep authentication headers in the environment 
 secret store rather than TOML.
 
 Repository-controlled configuration cannot weaken the host trust boundary. Project config is
-ignored for `auto_approve`, `yolo`, `budget`, `checkpoints`, `efficiency`, `enabled_skills`, `hooks`, `lsp`, `mcp`,
-`permission_rules`, `processes`, `reliability`, `session_dir`, `tracing`, `updates`, and
-`unsafe_inprocess_code_execution`. Put those settings in trusted user config, the environment, or
-an explicit CLI flag. Language-server overrides and hooks are user-only because they launch local
-executables; reliability, budget, and checkpoint settings are user-only so repository content cannot
-weaken host limits or recovery protections. Project config may select `mode = "plan"`, but choosing
-build mode requires trusted configuration or an explicit CLI flag. Newly added settings are user-only
-unless explicitly approved for project configuration.
+ignored for `auto_approve`, `yolo`, `budget`, `checkpoints`, `efficiency`, `enabled_skills`, `hooks`,
+`keybinds`, `ui.keybinds`, `lsp`, `mcp`, `permission_rules`, `processes`, `reliability`,
+`session_dir`, `tracing`, `updates`, and `unsafe_inprocess_code_execution`. Put those settings in
+trusted user config, the environment, or an explicit CLI flag. Language-server overrides and hooks
+are user-only because they launch local executables; keybind overrides are user-only so a
+repository cannot hijack keyboard shortcuts; reliability, budget, and checkpoint settings are
+user-only so repository content cannot weaken host limits or recovery protections. Project config
+may select `mode = "plan"`, but choosing build mode requires trusted configuration or an explicit
+CLI flag. Newly added settings are user-only unless explicitly approved for project configuration.
 
 A user-configured `permission_rules` array replaces the default rule array. Copy forward every
 default you still want before adding overrides. Hard secret, destructive-shell, and plan-mode
@@ -314,14 +339,19 @@ noah config show .
 Model and provider configuration follows NOOA conventions, including its model registry,
 environment variables, and configuration under `~/.config/nooa/`. Provider strings not shown in
 the guided list still pass through to LiteLLM, so additional supported services can be selected
-with `--model PROVIDER/MODEL`.
+with `--model PROVIDER/MODEL`. Noah's capability registry automatically routes Responses-only
+OpenAI/Azure models (such as `gpt-5.3-codex`, `gpt-5.4-pro`, and `o3-pro`) to the OpenAI Responses
+API and enables incremental streaming on both Chat Completions and Responses transports.
 
-Reasoning effort is passed through NOOA to LiteLLM only when it is not `default`. Supported values
-are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`, but each provider/model may support
-only a subset. Change the current session or the cross-repository default with:
+Reasoning effort is passed through NOOA to LiteLLM only when it is not `default` and the active
+model/provider supports it. Supported values are `none`, `minimal`, `low`, `medium`, `high`, and
+`xhigh`; unsupported values are safely clamped or omitted per model, and output-token floors are
+raised automatically when reasoning is active. Change or cycle reasoning effort for the current
+session or the cross-repository default with:
 
 ```text
 /reasoning
+/reasoning cycle
 /reasoning high
 /reasoning --global low
 ```
@@ -329,15 +359,65 @@ only a subset. Change the current session or the cross-repository default with:
 For headless launches use `--reasoning-effort high`, or add
 `--reasoning-effort high` to `noah providers add ...` when saving a global model default.
 
+### Themes, custom palettes, and leader keybinds
+
+Set `ui.theme` to any of the **13 built-in themes** (`atom-one-dark`, `noah-ocean`, `graphite`,
+`high-contrast`, `daylight`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `dracula`,
+`nord`, `gruvbox-dark`, `rose-pine`, `one-light`), to `"auto"`, or to a custom theme slug.
+
+- **`theme = "auto"`** detects whether the host terminal prefers a light or dark background
+  (checking `NOAH_TERMINAL_THEME`, `TERM_BACKGROUND`, `COLORTERM_THEME`, `VSCODE_THEME_KIND`,
+  `COLORFGBG`, and `APPLE_INTERFACE_STYLE`, defaulting safely to dark) and resolves to `daylight`
+  or `atom-one-dark`.
+- **Custom JSON themes** are loaded automatically from `~/.config/noah-code/themes/*.json`. Each
+  file defines a valid slug (`name`, defaulting to the filename stem), optional `label`,
+  `description`, `extends` (any built-in theme name to inherit defaults from), `is_light`,
+  `code_theme` (Pygments style), and the 10 semantic hex colors (`canvas`, `surface`, `raised`,
+  `border`, `text`, `muted`, `accent`, `success`, `warning`, `error`) either at top level or
+  nested under `"colors"`:
+
+```json
+{
+  "name": "midnight-amber",
+  "label": "Midnight Amber",
+  "extends": "graphite",
+  "colors": {
+    "canvas": "#0d0f12",
+    "accent": "#ffb454"
+  }
+}
+```
+
+- **Model picker lists**: `ui.favorite_models` stores models starred with `Ctrl+F` in the 1-step
+  `Ctrl+L` picker, and `ui.recent_models` stores up to 12 most recently selected models.
+- **Leader keybind overrides**: Configure `[keybinds]` (or `[ui.keybinds]`; `[keybinds]` takes
+  precedence) in trusted user config to change the leader key (default `"ctrl+x"`), rebind by
+  action name (`models = "p"` or `diff = "ctrl+x g"`), rebind by key (`g = "diff"`), or unbind an
+  action (`queue = ""`, `"none"`, `"unbind"`, or `"off"`). Project `.noah-code/config.toml` files
+  cannot override keybinds.
+
+### Web search providers
+
+`self.web.search(query)` works out of the box with DuckDuckGo HTML (no API key required). To use
+a structured search API instead, export one of these keys in your environment:
+
+- `TAVILY_API_KEY` — Tavily Search API (`tavily`)
+- `BRAVE_API_KEY` — Brave Web Search API (`brave`)
+- `EXA_API_KEY` — Exa Search API (`exa`)
+
+When multiple keys are set, Noah picks in the order `tavily` → `brave` → `exa`. Set
+`NOAH_SEARCH_PROVIDER` to `tavily`, `brave`, `exa`, or `ddg`/`duckduckgo` to choose explicitly.
+
 ### Efficiency and model routing
 
-`fast` is the default: 16,000 characters and 250 lines per model-facing tool result. Configured MCP
-servers from trusted user configuration attach at start so their tools are in the prompt; set
-`efficiency.lazy_mcp = true` to catalog them instead. The agent runs until it finishes; if a
-provider reports a context overflow, Noah compacts eligible history and retries that step once.
-`balanced` raises the preview to 24,000
-characters/400 lines. `deep` permits legacy-sized 80,000-character previews. `max_iterations` is a
-safety rail (default 40), not an efficiency-profile cap. Switch without restarting:
+`fast` is the default: 16,000 characters and 250 lines per model-facing tool result.
+`efficiency.lazy_mcp` defaults to `true`, cataloging configured MCP servers without eagerly
+attaching their tool schemas to every turn; set `efficiency.lazy_mcp = false` to attach trusted
+user servers automatically at session start. The agent runs until it finishes; if a provider
+reports a context overflow, Noah compacts eligible history and retries that step once.
+`balanced` raises the preview to 24,000 characters/400 lines. `deep` permits legacy-sized
+80,000-character previews. `max_iterations` is a safety rail (default 40), not an
+efficiency-profile cap. Switch without restarting:
 
 ```text
 /efficiency
@@ -353,21 +433,25 @@ preview is never returned as an editable Match anchor. `tool_output_retention_ho
 fallback cache used when workspace tools are embedded without a durable session runtime.
 
 Set `lightweight_model` to route compaction to a faster or cheaper model. If it is omitted, that
-route follows live `/model` switches. Compaction starts at 35% of the active main model's context
-window, capped at `efficiency.context_token_budget` (64k by default), preserves the six newest
-events, and writes a coding checkpoint covering the objective, decisions, files, validation,
-blockers, and next steps. An explicit `summarization.max_tokens` overrides the ceiling.
+route follows live `/model` switches. Before invoking an LLM summary call, zero-cost soft pruning
+compacts superseded context deltas and replaces stale verbose tool/error outputs with recallable
+disk-backed `read_output` stubs. By default, adaptive compaction scales with the active model's
+context window (targeting 72% up to a 400k-token cap while preserving an output safety reserve,
+protecting small/local 8k–32k models from overflow) and preserves the six newest events. Setting
+`summarization.max_tokens`, `summarization.trigger_ratio`, or `efficiency.context_token_budget`
+explicitly overrides the adaptive threshold.
 
 `memory_distillation = "heuristic"` avoids an auxiliary model call on ordinary coding prompts and
 runs only when the user states a likely standing convention (for example “remember”, “we always”,
 or “for this project”). Use `"always"` for the earlier every-turn behavior or `"off"` to disable
 automatic memory extraction; explicit `self.memory.save(...)` remains available to the agent.
 
-Noah keeps provider `prompt_cache_key` affinity stable for a durable session, including after a
-process restart. Cache namespaces, histories, summaries, memory state, and telemetry remain
-independent between sessions. `/tokens` reports provider cache hits plus route-aware prefix
-stability and an estimated common-prefix reuse ratio; provider-reported cached tokens remain the
-authoritative billing measure.
+Noah orders static system blocks ahead of volatile context, emits mutable state changes as
+appended deltas, and keeps provider `prompt_cache_key` affinity stable for a durable session,
+including after a process restart. Cache namespaces, histories, summaries, memory state, and
+telemetry remain independent between sessions. `/tokens` reports provider cache hits plus
+route-aware prefix stability and an estimated common-prefix reuse ratio; provider-reported cached
+tokens remain the authoritative billing measure.
 
 Auxiliary model work (optional title generation, memory extraction, subagent-result condensation,
 and history compaction) uses isolated histories and distinct session-local cache routes. These
@@ -382,12 +466,15 @@ is exceeded, the breach is sticky and later model calls fail before contacting t
 
 Git checkpoints are enabled by default and use rolling retention: once the configured maximum is
 reached, Noah removes the oldest ref and continues capturing instead of silently stopping.
-`capture_before_mutation` protects shell-driven changes; workspace-tool edits additionally use
+`capture_before_mutation` protects shell-driven changes, and `/checkpoints restore REF` restores a
+specific snapshot by ref, sequence number, or commit prefix. Workspace-tool edits additionally use
 durable pre-images and the persistent `/undo` journal.
 
-`[reliability.retries]` controls transient model-call retries and ordered fallback models. Noah does
-not retry authentication, invalid-request, content-policy, or context-window failures through this
-route. `[reliability]` also controls crash-run resumption, interaction timeouts, session and artifact
+`[reliability.retries]` controls transient model-call retries, sticky per-client circuit-breaker
+cooldowns, and ordered `fallback_models` failover (including immediate failover on model-not-found,
+billing/quota, or unsupported-parameter 402/404/410/422 responses when fallbacks are configured).
+Noah does not retry authentication, content-policy, or context-window failures through this route.
+`[reliability]` also controls crash-run resumption, interaction timeouts, session and artifact
 quotas, event retention, and the exclusive checkout lease. See
 [Reliability and long-running sessions](reliability.md) for the recovery sequence and operational
 limits.

@@ -71,3 +71,58 @@ harness also corrected Noah's permission launch so its explicitly allowed
 unittest command could run; product security checks were preserved. Earlier
 failures, the configuration change, and all costs remain documented, so the
 result is evidence for these targeted repairs rather than a general ranking.
+
+## Evolution update: parity leaps closed
+
+Subsequent evolution waves closed the largest remaining day-to-day ergonomic,
+editing, and model-compatibility gaps relative to OpenCode v2 while preserving
+Noah's local durability and security boundaries:
+
+- **Universal model capability routing, streaming, and local runtimes.** Noah
+  now resolves structured model capabilities (`ModelCapabilities`) across cloud
+  and local endpoints, automatically choosing Chat Completions vs. OpenAI
+  Responses API transport, clamping unsupported `reasoning_effort` parameters,
+  and enforcing safe output-token floors. Both Chat Completions and OpenAI
+  Responses transports stream incrementally (including reasoning deltas),
+  closing the earlier buffered-Responses gap. Discovery now probes cloud
+  model-list APIs plus Ollama (`/api/tags` + `/api/show` for context length,
+  tools, vision, and thinking) and local OpenAI-compatible servers (LM Studio,
+  vLLM, and llama.cpp). Weak-model execution recovery translates non-FC JSON,
+  XML, or fenced tool calls and recovers truncated replies, while `ResilientLLM`
+  adds sticky circuit-breaker cooldowns and immediate failover on model/quota
+  errors when fallback models are configured.
+- **Fuzzy editing, multi-format patches, and tool upgrades.** Single-file edits
+  use a 5-stage fuzzy recovery cascade (exact, line-ending normalized,
+  line-trimmed, indentation-flexible, and block-anchor) that enforces strict
+  uniqueness and reports ambiguity locations rather than guessing. Patch
+  application supports both multi-hunk unified diffs and OpenAI/Codex
+  (`*** Begin Patch`) formats atomically. Workspace search runs lock-free
+  parallel ripgrep (with a pure-Python fallback), LSP adds atomic `rename_apply`
+  and `call_hierarchy`, web search supports optional Tavily/Brave/Exa API
+  providers alongside DuckDuckGo, and verification uses fast Git fingerprinting
+  across common test/lint runners.
+- **Cache stability, soft pruning, and adaptive compaction.** System blocks are
+  ordered static-prefix-first with mutable workspace state emitted as delta
+  events to preserve provider prompt-cache hit rates. Before running an LLM
+  summary call, zero-cost soft pruning replaces stale verbose tool/error outputs
+  with disk-backed `read_output` stubs and compacts superseded status deltas.
+  Compaction thresholds adapt smoothly to the active model's context window
+  (scaling up for 128k–1M+ models while protecting 8k–32k local models), and
+  `efficiency.lazy_mcp` defaults to `true`.
+- **OpenCode-grade TUI craft and session navigation.** The TUI now ships 13
+  built-in themes plus `auto` terminal-polarity detection and custom JSON themes
+  (`~/.config/noah-code/themes/*.json`) with live preview and `Esc` revert; a
+  unified categorized Command Palette (`Ctrl+P` / `Ctrl+K`); a 1-step Quick
+  Model Picker (`Ctrl+L`) with persisted favorites and recents; 1-key reasoning
+  effort cycling (`Alt+V` / `Ctrl+X v`); configurable `Ctrl+X <key>` leader
+  chords; zero-freeze async fuzzy `@file`, `@agent`, and `@sym:` completion;
+  inline edit diff cards and separated reasoning panels in the transcript;
+  aligned diff line gutters with active-hunk staging/reverting (`G`/`H`) and
+  split/wrap views; collapsible large-paste chips and persistent per-workspace
+  `/stash`; and message-level `/timeline`, `/fork [TURN]`, `/export [md|json]`,
+  `/checkpoints restore REF`, and `/undo --conversation`.
+
+**Remaining architectural differences.** OpenCode's auto-discovered background
+daemon with multi-client web/desktop frontends, non-Codex provider OAuth flows
+(such as Copilot device auth), broader ACP surface, and a versioned loadable
+plugin SDK/marketplace remain outside Noah's current local-first scope.
