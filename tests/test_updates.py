@@ -635,7 +635,7 @@ def test_upgrade_gives_install_method_hints_and_restarts_daemon(
     assert restarted == ["idle-restart"]
 
     # Fallback: without daemon_client, invoke `noah daemon restart --if-running` if daemon.json exists.
-    monkeypatch.delitem(sys.modules, "noah_code.daemon_client", raising=False)
+    monkeypatch.setitem(sys.modules, "noah_code.daemon_client", None)
     daemon_dir = tmp_path / "daemon"
     daemon_dir.mkdir()
     (daemon_dir / "daemon.json").write_text(json.dumps({"pid": 12345}))

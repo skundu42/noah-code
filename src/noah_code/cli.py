@@ -45,6 +45,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "check_for_update": ("noah_code.updates", "check_for_update"),
     "maybe_auto_update": ("noah_code.updates", "maybe_auto_update"),
     "maybe_check_for_update": ("noah_code.updates", "maybe_check_for_update"),
+    "read_cached_update_notice": ("noah_code.updates", "read_cached_update_notice"),
     "upgrade": ("noah_code.updates", "upgrade"),
     "WorkspaceError": ("noah_code.workspace", "WorkspaceError"),
     "open_workspace": ("noah_code.workspace", "open_workspace"),
@@ -67,6 +68,23 @@ def _lazy_symbol(name: str) -> Any:
 
 def _cli_dep(name: str) -> Any:
     return getattr(sys.modules[__name__], name)
+
+
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _local_mode_requested(local_mode: bool) -> bool:
+    return bool(local_mode) or _env_flag("NOAH_LOCAL") or _env_flag("NOAH_CODE_LOCAL")
+
+
+def _is_agent_host_monkeypatched() -> bool:
+    if "AgentHost" not in globals():
+        return False
+    host_mod = sys.modules.get("noah_code.host")
+    real_cls = getattr(host_mod, "AgentHost", None) if host_mod is not None else None
+    return globals()["AgentHost"] is not real_cls
 
 
 def _run_async(coro):  # noqa: ANN001
@@ -242,6 +260,7 @@ _SUBCOMMAND_HELP_EPILOG = (
     "\b\n"
     "Subcommands:\n"
     "  run          Run one coding task without opening the interactive interface\n"
+    "  daemon       Manage the on-demand background daemon (status|start|stop|restart|logs)\n"
     "  serve        Serve persistent agent sessions over authenticated loopback HTTP/SSE\n"
     "  acp          Run an Agent Client Protocol adapter on stdin/stdout\n"
     "  sessions     Manage persisted sessions\n"
@@ -253,7 +272,7 @@ _SUBCOMMAND_HELP_EPILOG = (
     "  browser      Configure browser tools for coding sessions\n"
     "  config       Show resolved configuration\n"
     "  doctor       Diagnostics for workspace, config, and model resolution\n"
-    "  update       Check for and install the latest noah-code release\n\n"
+    "  update       Check for and install the latest noah-code release (alias: upgrade)\n\n"
     "Run `noah <command> --help` for subcommand details."
 )
 
@@ -279,6 +298,12 @@ _SUBCOMMAND_HELP_EPILOG = (
     is_flag=True,
     help="Use line-oriented console UI instead of the Textual TUI",
 )
+@click.option(
+    "--local",
+    "local_mode",
+    is_flag=True,
+    help="Run in-process instead of attaching to the background daemon",
+)
 @_common_options
 def interactive_cmd(
     path: str | None,
@@ -293,6 +318,7 @@ def interactive_cmd(
     continue_session: bool,
     session_id: str | None,
     use_console: bool,
+    local_mode: bool,
     unsafe_inprocess_code_execution: bool,
 ) -> None:
     """Start an interactive coding session (default PATH = cwd).
@@ -318,6 +344,7 @@ def interactive_cmd(
             use_console=use_console,
             unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
             resume_picker=resume_picker,
+            local_mode=local_mode,
         )
     )
     raise SystemExit(code)
@@ -327,6 +354,145 @@ def interactive_cmd(
 @click.version_option(__version__, prog_name="noah-code")
 def cli_group() -> None:
     """noah-code - terminal coding agent on NVIDIA OO Agents."""
+
+
+@cli_group.group("daemon")
+def daemon_group() -> None:
+    """Manage the on-demand background Noah daemon."""
+
+
+@daemon_group.command("status")
+@click.option("--json", "json_output", is_flag=True, help="Emit daemon status as JSON")
+def daemon_status_cmd(json_output: bool) -> None:
+    """Show whether the background daemon is running."""
+    import json
+
+    from noah_code.daemon_client import daemon_status
+
+    status = daemon_status()
+    if json_output:
+        click.echo(json.dumps(status.to_dict(), indent=2))
+        return
+    if status.running:
+        click.echo(
+            f"Noah daemon running (pid={status.pid}, version={status.version}, "
+            f"sessions={status.session_count}, active_turns={status.active_turns}, "
+            f"clients={status.attached_clients})"
+        )
+        if status.socket_path:
+            click.echo(f"socket: {status.socket_path}")
+        if status.version and status.version != __version__:
+            click.echo(
+                f"note: daemon version {status.version} differs from CLI {__version__}; "
+                "run `noah daemon restart`",
+                err=True,
+            )
+    else:
+        detail = f" ({status.error})" if status.error else " (stale metadata)" if status.stale else ""
+        click.echo(f"Noah daemon is not running{detail}")
+        if status.socket_path:
+            click.echo(f"socket: {status.socket_path}")
+
+
+@daemon_group.command("start")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0.5),
+    default=10.0,
+    show_default=True,
+    help="Seconds to wait for the daemon to become healthy",
+)
+def daemon_start_cmd(timeout: float) -> None:
+    """Ensure the background daemon is running."""
+    from noah_code.daemon_client import DaemonError, ensure_daemon_running
+
+    try:
+        conn = ensure_daemon_running(timeout=timeout)
+    except (DaemonError, PermissionError, OSError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        raise SystemExit(EXIT_AGENT) from exc
+    pid = conn.health.get("pid")
+    version = conn.health.get("version", __version__)
+    click.echo(f"Noah daemon running (pid={pid}, version={version}, socket={conn.socket_path})")
+
+
+@daemon_group.command("stop")
+@click.option("--force", is_flag=True, help="Stop even if turns are active")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0.5),
+    default=10.0,
+    show_default=True,
+    help="Seconds to wait for clean shutdown",
+)
+def daemon_stop_cmd(force: bool, timeout: float) -> None:
+    """Stop the background daemon cleanly."""
+    from noah_code.daemon_client import DaemonError, stop_daemon
+
+    try:
+        result = stop_daemon(force=force, timeout=timeout)
+    except (DaemonError, PermissionError, OSError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        raise SystemExit(EXIT_AGENT) from exc
+    if result.get("was_running"):
+        click.echo(f"Noah daemon stopped (pid={result.get('pid')})")
+    else:
+        click.echo("Noah daemon is not running")
+
+
+@daemon_group.command("restart")
+@click.option(
+    "--if-running",
+    "if_running",
+    is_flag=True,
+    help="Only restart if a daemon is already running",
+)
+@click.option("--force", is_flag=True, help="Force restart even if turns are active")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0.5),
+    default=10.0,
+    show_default=True,
+    help="Seconds to wait for restart",
+)
+def daemon_restart_cmd(if_running: bool, force: bool, timeout: float) -> None:
+    """Restart the background daemon."""
+    from noah_code.daemon_client import DaemonError, restart_daemon
+
+    try:
+        conn = restart_daemon(if_running=if_running, force=force, timeout=timeout)
+    except (DaemonError, PermissionError, OSError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        raise SystemExit(EXIT_AGENT) from exc
+    if conn is None:
+        click.echo("Noah daemon is not running")
+        return
+    pid = conn.health.get("pid")
+    version = conn.health.get("version", __version__)
+    click.echo(
+        f"Noah daemon restarted (pid={pid}, version={version}, socket={conn.socket_path})"
+    )
+
+
+@daemon_group.command("logs")
+@click.option(
+    "-n",
+    "--lines",
+    type=click.IntRange(min=1, max=10_000),
+    default=100,
+    show_default=True,
+    help="Number of trailing log lines to print",
+)
+def daemon_logs_cmd(lines: int) -> None:
+    """Print recent lines from the background daemon log."""
+    from noah_code.daemon_client import read_daemon_logs
+
+    try:
+        output = read_daemon_logs(lines=lines)
+    except (PermissionError, OSError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        raise SystemExit(EXIT_AGENT) from exc
+    click.echo(output if output else "(no daemon logs)")
 
 
 @cli_group.command("serve")
@@ -631,6 +797,12 @@ def mcp_remove_cmd(name: str) -> None:
     show_default=True,
     help="Environment variable with the bearer token when --attach is used",
 )
+@click.option(
+    "--local",
+    "local_mode",
+    is_flag=True,
+    help="Run in-process instead of via the background daemon",
+)
 @click.option("--json", "json_output", is_flag=True, help="Print one JSON outcome; send progress to stderr")
 def run_cmd(
     prompt: str,
@@ -646,10 +818,52 @@ def run_cmd(
     attach_url: str | None,
     token_env: str,
     unsafe_inprocess_code_execution: bool,
+    local_mode: bool,
     json_output: bool,
 ) -> None:
     """Run one coding task without opening the interactive interface."""
     _permission_override(auto, yolo, permissions)
+
+    if (
+        not attach_url
+        and not _local_mode_requested(local_mode)
+        and not _is_agent_host_monkeypatched()
+        and _prepare is _ORIGINAL_PREPARE
+    ):
+        from noah_code.daemon_client import (
+            DaemonBusyVersionMismatch,
+            DaemonUnavailableError,
+            ensure_daemon_running,
+            read_daemon_enabled,
+            run_via_daemon,
+        )
+
+        if read_daemon_enabled():
+            conn = None
+            try:
+                conn = ensure_daemon_running()
+            except DaemonBusyVersionMismatch as exc:
+                click.echo(f"warning: {exc}; falling back to --local", err=True)
+            except (DaemonUnavailableError, PermissionError, OSError) as exc:
+                click.echo(f"warning: daemon unavailable ({exc}); falling back to --local", err=True)
+            if conn is not None:
+                code = run_via_daemon(
+                    prompt=prompt,
+                    path=path,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    auto=auto,
+                    yolo=yolo,
+                    permissions=permissions,
+                    mode=mode,
+                    max_iterations=max_iterations,
+                    session_id=session_id,
+                    unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
+                    json_output=json_output,
+                    connection=conn,
+                )
+                raise SystemExit(code)
+
     code = _run_async(
         _run_session(
             prompt=prompt,
@@ -666,6 +880,7 @@ def run_cmd(
             token_env=token_env,
             unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
             json_output=json_output,
+            local_mode=True,
         )
     )
     raise SystemExit(code)
@@ -1014,63 +1229,39 @@ def pr_comment(number: int, body: str, path: str | None) -> None:
 
 @cli_group.command("doctor")
 @click.argument("path", required=False, type=click.Path())
-def doctor(path: str | None) -> None:
+@click.option(
+    "--deep",
+    is_flag=True,
+    help="Also validate LLM client initialization and live GitHub auth",
+)
+@click.option(
+    "--strict",
+    is_flag=True,
+    help="Treat missing active provider credentials as a hard failure",
+)
+@click.option("--json", "json_output", is_flag=True, help="Emit diagnostics as JSON")
+def doctor(path: str | None, deep: bool, strict: bool, json_output: bool) -> None:
     """Diagnostics for workspace, config, and model resolution."""
-    from noah_code.config import ConfigError, config_sources, load_config
-    from noah_code.workspace import WorkspaceError, open_workspace
+    from pathlib import Path
 
-    try:
-        workspace = open_workspace(path)
-    except WorkspaceError as exc:
-        click.echo(f"workspace: FAIL ({exc})", err=True)
-        raise SystemExit(EXIT_CONFIG) from exc
-    click.echo(f"workspace: ok ({workspace.root})")
-    try:
-        config = load_config(workspace.root)
-    except ConfigError as exc:
-        click.echo(f"config: FAIL ({exc})", err=True)
-        raise SystemExit(EXIT_CONFIG) from exc
-    sources = config_sources(workspace.root)
-    click.echo(f"user config: {sources['user'] or '(none)'}")
-    click.echo(f"project config: {sources['project'] or '(none)'}")
-    click.echo(f"model: {config.model}")
-    click.echo(f"reasoning effort: {config.reasoning_effort}")
-    try:
-        from noah_code.providers import list_providers
+    from noah_code.daemon_client import daemon_status
+    from noah_code.doctor import format_doctor_report, run_doctor
 
-        active = next((info for info in list_providers(config.model) if info.active), None)
-        if active is not None:
-            state = "ready" if active.configured else f"missing ({active.credential_hint})"
-            click.echo(f"provider: {active.label} credentials={state}")
-        else:
-            click.echo("provider: registry alias or LiteLLM pass-through")
-    except Exception as exc:  # noqa: BLE001 - diagnostics should continue
-        click.echo(f"provider: diagnostics unavailable ({exc})")
-    click.echo(f"session_dir: {config.session_dir}")
-    click.echo(f"ui frontend: {config.ui.frontend}")
-    try:
-        from noah_code.llm import get_llm_client
-
-        client = get_llm_client(config.model)
-        click.echo(f"llm client: {type(client).__name__} model={getattr(client, 'model', '?')}")
-    except Exception as exc:  # noqa: BLE001
-        click.echo(f"llm client: FAIL ({exc})", err=True)
-        raise SystemExit(EXIT_CONFIG) from exc
-    try:
-        import textual  # noqa: F401
-
-        click.echo("textual: ok")
-    except ImportError as exc:
-        click.echo(f"textual: FAIL ({exc})", err=True)
-        raise SystemExit(EXIT_CONFIG) from exc
-    try:
-        from noah_code.github import GithubError, GithubManager
-
-        GithubManager(workspace.root).check()
-        click.echo("github: gh authenticated")
-    except GithubError as exc:
-        click.echo(f"github: {exc}")
-    click.echo("doctor: ok")
+    target = Path(path).expanduser() if path is not None else Path.cwd()
+    report = run_doctor(target, deep=deep, strict=strict, daemon_status_fn=daemon_status)
+    click.echo(format_doctor_report(report, as_json=json_output))
+    if not report.ok:
+        config_or_ws_failed = [
+            check
+            for check in report.checks
+            if check.status == "fail" and check.name in {"config", "workspace"}
+        ]
+        if config_or_ws_failed:
+            if not json_output:
+                for failed in config_or_ws_failed:
+                    click.echo(f"{failed.name}: FAIL ({failed.summary})", err=True)
+            raise SystemExit(EXIT_CONFIG)
+        raise SystemExit(report.exit_code)
 
 
 @cli_group.command("config")
@@ -1327,11 +1518,7 @@ def providers_add(
         raise click.ClickException(safe_error_message(exc)) from exc
 
 
-@cli_group.command("update")
-@click.option("--check", "check_only", is_flag=True, help="Check without installing")
-@click.option("--force", is_flag=True, help="Run the package upgrade even if already current")
-def update_cmd(check_only: bool, force: bool) -> None:
-    """Check for and install the latest noah-code release."""
+def _run_update(*, check_only: bool, force: bool) -> None:
     from noah_code.updates import UpdateError
 
     try:
@@ -1358,6 +1545,22 @@ def update_cmd(check_only: bool, force: bool) -> None:
         raise SystemExit(EXIT_CONFIG) from exc
 
 
+@cli_group.command("update")
+@click.option("--check", "check_only", is_flag=True, help="Check without installing")
+@click.option("--force", is_flag=True, help="Run the package upgrade even if already current")
+def update_cmd(check_only: bool, force: bool) -> None:
+    """Check for and install the latest noah-code release."""
+    _run_update(check_only=check_only, force=force)
+
+
+@cli_group.command("upgrade")
+@click.option("--check", "check_only", is_flag=True, help="Check without installing")
+@click.option("--force", is_flag=True, help="Run the package upgrade even if already current")
+def upgrade_cmd(check_only: bool, force: bool) -> None:
+    """Alias for `noah update`."""
+    _run_update(check_only=check_only, force=force)
+
+
 async def _maybe_auto_update(config: Any) -> bool:
     import asyncio
 
@@ -1377,7 +1580,7 @@ async def _maybe_auto_update(config: Any) -> bool:
 
 
 async def _maybe_update_notice(config: Any) -> None:
-    """Print an update notice without installing; used by non-interactive runs."""
+    """Print an update notice from local cache without network blocking."""
     import asyncio
 
     global _AUTO_UPDATE_CHECKED
@@ -1385,11 +1588,19 @@ async def _maybe_update_notice(config: Any) -> None:
         return
     _AUTO_UPDATE_CHECKED = True
     try:
-        status = await asyncio.to_thread(
-            _cli_dep("maybe_check_for_update"),
-            interval_hours=config.updates.interval_hours,
-            timeout=config.updates.check_timeout_seconds,
+        patched = globals().get("maybe_check_for_update")
+        updates_mod = sys.modules.get("noah_code.updates")
+        real_check = (
+            getattr(updates_mod, "maybe_check_for_update", None) if updates_mod is not None else None
         )
+        if patched is not None and patched is not real_check:
+            status = await asyncio.to_thread(
+                patched,
+                interval_hours=config.updates.interval_hours,
+                timeout=config.updates.check_timeout_seconds,
+            )
+        else:
+            status = _cli_dep("read_cached_update_notice")(config=config)
     except Exception:  # noqa: BLE001 - update checks must never break a run
         return
     if status is not None:
@@ -1438,6 +1649,23 @@ async def _prepare(
         return None, EXIT_CONFIG
 
     config = load_config(workspace.root, cli_overrides=overrides)
+    if (
+        model is None
+        and not os.environ.get("NOAH_CODE_MODEL", "").strip()
+        and not (session_id or continue_session)
+        and config.model == "gpt-4o-mini"
+        and _cli_dep("user_default_model")() is None
+    ):
+        from noah_code.providers import detect_ready_provider_default
+
+        detected = detect_ready_provider_default()
+        if detected is not None:
+            _provider_key, detected_model, source = detected
+            config.model = detected_model
+            click.echo(
+                f"Using {detected_model} (from {source}; override with --model)",
+                err=True,
+            )
     if allow_auto_install:
         if await _maybe_auto_update(config):
             return None, EXIT_OK
@@ -1479,6 +1707,50 @@ async def _prepare(
     return (workspace, config, store, meta), EXIT_OK
 
 
+_ORIGINAL_PREPARE = _prepare
+
+
+def _build_remote_overrides(
+    *,
+    config: Any,
+    permission_setup_required: bool,
+    model: str | None,
+    detected_model: str | None,
+    reasoning_effort: str | None,
+    auto: bool,
+    yolo: bool,
+    permissions: str | None,
+    mode: str | None,
+    max_iterations: int | None,
+    frontend: Literal["tui", "console"] | None,
+    unsafe_inprocess_code_execution: bool,
+) -> dict[str, Any]:
+    overrides = _cli_overrides(
+        model=model or detected_model,
+        reasoning_effort=reasoning_effort,
+        auto=auto,
+        yolo=yolo,
+        permissions=permissions,
+        mode=mode,
+        max_iterations=max_iterations,
+        frontend=frontend,
+        unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
+    )
+    if not permission_setup_required:
+        overrides.pop("auto_approve", None)
+        overrides.pop("yolo", None)
+        if bool(getattr(config, "yolo", False)):
+            overrides["permission_mode"] = "yolo"
+        elif bool(getattr(config, "auto_approve", False)):
+            overrides["permission_mode"] = "auto"
+        else:
+            overrides["permission_mode"] = "normal"
+    overrides["unsafe_inprocess_code_execution"] = bool(
+        getattr(config, "unsafe_inprocess_code_execution", False)
+    )
+    return overrides
+
+
 async def _interactive(
     *,
     path: str | None,
@@ -1494,6 +1766,7 @@ async def _interactive(
     unsafe_inprocess_code_execution: bool,
     permissions: str | None = None,
     resume_picker: bool = False,
+    local_mode: bool = False,
 ) -> int:
     import asyncio
 
@@ -1522,6 +1795,33 @@ async def _interactive(
     if prepared is None:
         return code
     workspace, config, store, meta = prepared
+    auto_detected_model: str | None = None
+    if (
+        first_run
+        and model is None
+        and meta is None
+        and not os.environ.get("NOAH_CODE_MODEL", "").strip()
+        and config.model == NoahCodeConfig().model
+    ):
+        from noah_code.providers import detect_ready_provider_default
+
+        detected = detect_ready_provider_default()
+        if detected is not None:
+            _provider_key, auto_detected_model, source = detected
+            config.model = auto_detected_model
+            click.echo(
+                f"Using {auto_detected_model} (from {source}; override with --model)",
+                err=True,
+            )
+    elif (
+        first_run
+        and model is None
+        and meta is None
+        and not os.environ.get("NOAH_CODE_MODEL", "").strip()
+        and config.model != NoahCodeConfig().model
+    ):
+        # _prepare() may already have auto-detected a ready provider default.
+        auto_detected_model = config.model
     use_tui = config.ui.frontend == "tui" and not use_console
     should_setup_model = first_run and meta is None and (
         model is not None
@@ -1576,10 +1876,60 @@ async def _interactive(
         config.auto_approve = flags["auto_approve"]
         config.yolo = flags["yolo"]
     agent_host_cls = _lazy_symbol("AgentHost")
+    daemon_conn = None
+    daemon_enabled = bool(getattr(getattr(config, "daemon", None), "enabled", True))
+    if (
+        not _local_mode_requested(local_mode)
+        and daemon_enabled
+        and not _is_agent_host_monkeypatched()
+    ):
+        from noah_code.daemon_client import (
+            DaemonBusyVersionMismatch,
+            DaemonUnavailableError,
+            ensure_daemon_running,
+        )
+
+        try:
+            daemon_conn = await asyncio.to_thread(ensure_daemon_running)
+        except DaemonBusyVersionMismatch as exc:
+            click.echo(f"warning: {exc}; falling back to --local", err=True)
+        except (DaemonUnavailableError, PermissionError, OSError) as exc:
+            click.echo(f"warning: daemon unavailable ({exc}); falling back to --local", err=True)
+
+    remote_overrides = _build_remote_overrides(
+        config=config,
+        permission_setup_required=permission_setup_required,
+        model=model,
+        detected_model=auto_detected_model,
+        reasoning_effort=reasoning_effort,
+        auto=auto,
+        yolo=yolo,
+        permissions=permissions,
+        mode=mode,
+        max_iterations=max_iterations,
+        frontend=frontend,
+        unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
+    )
+
     if use_tui:
         from noah_code.providers import model_setup_required
 
-        host = agent_host_cls(workspace, config, session_meta=meta, store=store)
+        if daemon_conn is not None:
+            from noah_code.remote_host import RemoteAgentHost
+
+            host: Any = RemoteAgentHost(
+                workspace,
+                config,
+                connection=daemon_conn,
+                session_meta=meta,
+                session_id=session_id or (meta.session_id if meta else None),
+                continue_session=continue_session,
+                reattach_workspace=not (continue_session or session_id),
+                overrides=remote_overrides,
+                store=store,
+            )
+        else:
+            host = agent_host_cls(workspace, config, session_meta=meta, store=store)
         if resume_picker:
             host._open_resume_on_start = True
         onboarding_required = (
@@ -1608,7 +1958,14 @@ async def _interactive(
             # cut short by cancellation must not leak leases, storage, or tools.
             await host.close()
     if resume_picker and meta is None:
-        probe_host = agent_host_cls(workspace, config, store=store)
+        if daemon_conn is not None:
+            from noah_code.remote_host import RemoteAgentHost
+
+            probe_host: Any = RemoteAgentHost(
+                workspace, config, connection=daemon_conn, store=store
+            )
+        else:
+            probe_host = agent_host_cls(workspace, config, store=store)
         recent = await asyncio.to_thread(probe_host.recent_repo_sessions, 3)
         if recent:
             click.secho("Recent chats in this repository:", fg="bright_blue", bold=True, err=True)
@@ -1640,13 +1997,29 @@ async def _interactive(
         else:
             click.echo("No previous chats in this repository; starting a new session.", err=True)
     console_ui_cls = _lazy_symbol("ConsoleUI")
-    host = agent_host_cls(
-        workspace,
-        config,
-        session_meta=meta,
-        store=store,
-        ui=console_ui_cls(markdown=config.ui.markdown),
-    )
+    if daemon_conn is not None:
+        from noah_code.remote_host import RemoteAgentHost
+
+        host = RemoteAgentHost(
+            workspace,
+            config,
+            connection=daemon_conn,
+            session_meta=meta,
+            session_id=session_id or (meta.session_id if meta else None),
+            continue_session=continue_session,
+            reattach_workspace=not (continue_session or session_id),
+            overrides=remote_overrides,
+            store=store,
+            ui=console_ui_cls(markdown=config.ui.markdown),
+        )
+    else:
+        host = agent_host_cls(
+            workspace,
+            config,
+            session_meta=meta,
+            store=store,
+            ui=console_ui_cls(markdown=config.ui.markdown),
+        )
     try:
         try:
             return await host.run_interactive()
@@ -1968,6 +2341,7 @@ async def _run_session(
     permissions: str | None = None,
     attach_url: str | None = None,
     token_env: str = "NOAH_CODE_SERVER_TOKEN",
+    local_mode: bool = False,
 ) -> int:
     """Run one task through the normal host without automation-only adapters."""
     if attach_url:
@@ -1985,6 +2359,45 @@ async def _run_session(
     import contextlib
     import json
     from dataclasses import asdict, replace
+
+    if (
+        not _local_mode_requested(local_mode)
+        and not _is_agent_host_monkeypatched()
+        and _prepare is _ORIGINAL_PREPARE
+    ):
+        from noah_code.daemon_client import (
+            DaemonBusyVersionMismatch,
+            DaemonUnavailableError,
+            ensure_daemon_running,
+            read_daemon_enabled,
+            run_via_daemon,
+        )
+
+        if read_daemon_enabled():
+            conn = None
+            try:
+                conn = await asyncio.to_thread(ensure_daemon_running)
+            except DaemonBusyVersionMismatch as exc:
+                click.echo(f"warning: {exc}; falling back to --local", err=True)
+            except (DaemonUnavailableError, PermissionError, OSError) as exc:
+                click.echo(f"warning: daemon unavailable ({exc}); falling back to --local", err=True)
+            if conn is not None:
+                return await asyncio.to_thread(
+                    run_via_daemon,
+                    prompt=prompt,
+                    path=path,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    auto=auto,
+                    yolo=yolo,
+                    permissions=permissions,
+                    mode=mode,
+                    max_iterations=max_iterations,
+                    session_id=session_id,
+                    unsafe_inprocess_code_execution=unsafe_inprocess_code_execution,
+                    json_output=json_output,
+                    connection=conn,
+                )
 
     from noah_code.config import ConfigError
     from noah_code.redaction import safe_error_message

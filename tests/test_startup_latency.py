@@ -44,6 +44,11 @@ _CLI_FORBIDDEN_MODULES = (
     "noah_code.config",
     "noah_code.sessions",
     "noah_code.updates",
+    "noah_code.doctor",
+    "noah_code.daemon",
+    "noah_code.daemon_paths",
+    "noah_code.daemon_client",
+    "noah_code.remote_host",
 )
 
 
@@ -215,3 +220,118 @@ def test_lazy_llm_and_streaming_classes_preserve_inheritance_and_identity() -> N
     assert issubclass(obs_a, litellm.CustomStreamWrapper)
     assert obs_a.__module__ == "noah_code.model_streaming"
     assert obs_a.__qualname__ == "_ObservedStream"
+
+
+def test_daemon_client_is_strictly_stdlib_only() -> None:
+    forbidden = (
+        *_HEAVY_EXTERNAL_MODULES,
+        "pydantic",
+        "tomlkit",
+        "yaml",
+        "rich",
+        "click",
+        "asyncio",
+        "noah_code.host",
+        "noah_code.agent",
+        "noah_code.service",
+        "noah_code.config",
+        "noah_code.sessions",
+        "noah_code.providers",
+        "noah_code.updates",
+        "noah_code.doctor",
+        "noah_code.daemon",
+        "noah_code.remote_host",
+    )
+    required_exports = (
+        "DaemonClient",
+        "DaemonConnection",
+        "DaemonError",
+        "ensure_daemon_running",
+        "daemon_status",
+        "stop_daemon",
+        "restart_daemon",
+        "restart_daemon_if_idle",
+        "read_daemon_logs",
+        "run_via_daemon",
+    )
+    script = (
+        "import json, sys, noah_code.daemon_client as dc; "
+        f"forbidden = {forbidden!r}; "
+        f"exports = {required_exports!r}; "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "missing = [e for e in exports if not hasattr(dc, e)]; "
+        "print(json.dumps({'loaded': loaded, 'missing': missing}))"
+    )
+    proc = _run_python(script)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["missing"] == [], f"daemon_client missing exports: {payload['missing']}"
+    assert payload["loaded"] == [], f"daemon_client eagerly imported non-stdlib: {payload['loaded']}"
+
+
+def test_daemon_status_and_doctor_cli_skip_heavy_sdks(tmp_path) -> None:
+    daemon_dir = tmp_path / "daemon-run"
+    daemon_dir.mkdir(mode=0o700)
+    env = {
+        **os.environ,
+        "NOAH_DAEMON_DIR": str(daemon_dir),
+        "NOAH_CODE_CONFIG": str(tmp_path / "missing-config.toml"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "GH_TOKEN": "stub-token-for-fast-doctor",
+    }
+
+    # `noah daemon status --json` must not load pydantic/rich/textual/nooa/litellm/asyncio.
+    status_forbidden = (
+        *_HEAVY_EXTERNAL_MODULES,
+        "pydantic",
+        "tomlkit",
+        "yaml",
+        "rich",
+        "asyncio",
+        "noah_code.host",
+        "noah_code.service",
+        "noah_code.config",
+        "noah_code.sessions",
+        "noah_code.remote_host",
+    )
+    status_script = (
+        "import io, json, sys, contextlib, noah_code.cli; "
+        "buf = io.StringIO(); code = 0\n"
+        "with contextlib.redirect_stdout(buf):\n"
+        "    try:\n"
+        "        noah_code.cli.main(['daemon', 'status', '--json'])\n"
+        "    except SystemExit as exc:\n"
+        "        code = exc.code or 0\n"
+        f"forbidden = {status_forbidden!r}\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "print(json.dumps({'code': code, 'out': buf.getvalue(), 'loaded': loaded}))\n"
+    )
+    proc = _run_python(status_script, env=env)
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert res["code"] == 0
+    assert res["loaded"] == [], f"`noah daemon status` loaded heavy modules: {res['loaded']}"
+    parsed_status = json.loads(res["out"])
+    assert parsed_status["running"] is False
+
+    # `noah doctor --json` must not load heavy LLM/TUI SDKs.
+    doctor_forbidden = (*_HEAVY_EXTERNAL_MODULES, "rich")
+    doctor_script = (
+        "import io, json, sys, contextlib, noah_code.cli; "
+        "buf = io.StringIO(); code = 0\n"
+        "with contextlib.redirect_stdout(buf):\n"
+        "    try:\n"
+        f"        noah_code.cli.main(['doctor', '--json', {str(tmp_path)!r}])\n"
+        "    except SystemExit as exc:\n"
+        "        code = exc.code or 0\n"
+        f"forbidden = {doctor_forbidden!r}\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "print(json.dumps({'code': code, 'out': buf.getvalue(), 'loaded': loaded}))\n"
+    )
+    doc_proc = _run_python(doctor_script, env=env)
+    assert doc_proc.returncode == 0, doc_proc.stderr
+    doc_res = json.loads(doc_proc.stdout)
+    assert doc_res["loaded"] == [], f"`noah doctor` loaded heavy modules: {doc_res['loaded']}"
+    doc_payload = json.loads(doc_res["out"])
+    assert any(c["name"] == "daemon" for c in doc_payload["checks"])

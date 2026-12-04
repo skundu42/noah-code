@@ -120,6 +120,10 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
         "Save, list, apply, pop, or drop prompt drafts",
         "stash [push|pop|list|apply|drop]",
     ),
+    CommandSpec(
+        "detach",
+        "Detach from the background daemon session without cancelling active work",
+    ),
     CommandSpec("exit", "Exit Noah Code"),
 ]
 
@@ -167,6 +171,7 @@ _COMMAND_CATEGORIES = {
     "fork": "Session",
     "export": "Session",
     "stash": "Project",
+    "detach": "Session",
     "exit": "General",
 }
 

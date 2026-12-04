@@ -17,9 +17,16 @@ def isolate_user_environment(
     env_root = tmp_path_factory.mktemp("user-env")
     user_home = env_root / "home"
     user_home.mkdir(parents=True, exist_ok=True)
+    runtime_dir = env_root / "run"
+    runtime_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     monkeypatch.setenv("NOAH_CODE_CONFIG", str(env_root / "config" / "config.toml"))
     monkeypatch.setenv("XDG_DATA_HOME", str(env_root / "data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(env_root / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.setenv("NOAH_LOCAL", "1")
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.delenv("NOAH_DAEMON_DIR", raising=False)
+    monkeypatch.delenv("NOAH_CODE_DAEMON_DIR", raising=False)
     monkeypatch.setattr("noah_code.skills_setup._default_user_home", lambda: user_home)
 
 

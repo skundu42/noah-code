@@ -2168,14 +2168,16 @@ class AgentHost(HostCommandsMixin):
             credential_hint = api_key_env or "no API key"
             provider_label = "Custom OpenAI-compatible"
         else:
-            from noah_code.providers import list_providers
+            from noah_code.providers import provider_info_for_model
 
             preset = provider_preset(provider)
             selected_model = resolve_provider_model(provider, model)
-            provider_infos = await asyncio.to_thread(list_providers, selected_model)
-            provider_info = next(info for info in provider_infos if info.key == provider)
-            credential_hint = provider_info.credential_hint
-            credential_hint += " [ready]" if provider_info.configured else " [missing]"
+            provider_info = await asyncio.to_thread(provider_info_for_model, selected_model)
+            if provider_info is not None:
+                credential_hint = provider_info.credential_hint
+                credential_hint += " [ready]" if provider_info.configured else " [missing]"
+            else:
+                credential_hint = preset.label
             provider_label = preset.label
             config_path = None
 
