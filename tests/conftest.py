@@ -5,10 +5,23 @@ from __future__ import annotations
 import pytest
 
 from noah_code.mcp_setup import MCPInstallResult
+from noah_code.providers import PROVIDER_PRESETS
+
+_PROVIDER_CREDENTIAL_ENV_VARS: tuple[str, ...] = tuple(
+    sorted(
+        {
+            env_var
+            for preset in PROVIDER_PRESETS
+            for group in preset.credential_groups
+            for env_var in group
+        }
+    )
+)
 
 
 @pytest.fixture(autouse=True)
 def isolate_user_environment(
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
@@ -27,6 +40,9 @@ def isolate_user_environment(
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.delenv("NOAH_DAEMON_DIR", raising=False)
     monkeypatch.delenv("NOAH_CODE_DAEMON_DIR", raising=False)
+    if request.node.get_closest_marker("integration") is None:
+        for env_var in _PROVIDER_CREDENTIAL_ENV_VARS:
+            monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setattr("noah_code.skills_setup._default_user_home", lambda: user_home)
 
 

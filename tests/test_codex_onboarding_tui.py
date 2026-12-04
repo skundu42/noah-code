@@ -7,14 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from textual.widgets import Button, Link, Static
+from textual.widgets import Button, Input, Link, Static
 
 from noah_code.provider_discovery import ModelDiscoveryResult, ModelInfo
+from noah_code.ui.model_picker import QuickModelPickerModal
 from noah_code.ui.textual_app import (
     CodexLoginScreen,
     FilteredPicker,
     NoahCodeApp,
-    OnboardingScreen,
     TextualUI,
 )
 from test_textual_tui import _disable_live_update_checks as _disable_live_update_checks
@@ -85,9 +85,14 @@ def _account_host(tmp_path, login):
 
 
 async def _open_account_setup(pilot, app, action):
-    await _wait_for(pilot, lambda: isinstance(app.screen, OnboardingScreen))
+    await _wait_for(pilot, lambda: isinstance(app.screen, QuickModelPickerModal))
     await pilot.press("escape")
     getattr(app, action)()
+    if action == "action_model_setup":
+        await _wait_for(pilot, lambda: isinstance(app.screen, QuickModelPickerModal))
+        app.screen.query_one("#model-picker-filter", Input).value = "Configure provider"
+        await pilot.pause()
+        await pilot.press("enter")
     await _wait_for(pilot, lambda: isinstance(app.screen, FilteredPicker))
     await pilot.press("enter")
 

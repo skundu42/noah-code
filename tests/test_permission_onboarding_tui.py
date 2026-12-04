@@ -8,11 +8,11 @@ import pytest
 from textual.widgets import OptionList
 
 from noah_code.permission_modes import PERMISSION_MODES, permission_mode_flags
+from noah_code.ui.model_picker import QuickModelPickerModal
 from noah_code.ui.textual_app import (
     AgentDisplayState,
     FilteredPicker,
     NoahCodeApp,
-    OnboardingScreen,
     TextualUI,
 )
 from test_textual_tui import _disable_live_update_checks as _disable_live_update_checks
@@ -89,7 +89,7 @@ async def test_permission_choice_precedes_provider_onboarding(tmp_path):
     async with app.run_test(size=(100, 24)) as pilot:
         await _wait_for(pilot, lambda: isinstance(app.screen, FilteredPicker))
         await pilot.press("enter")
-        await _wait_for(pilot, lambda: isinstance(app.screen, OnboardingScreen))
+        await _wait_for(pilot, lambda: isinstance(app.screen, QuickModelPickerModal))
         host.configure_permission_mode.assert_awaited_once_with("normal")
         host.start.assert_not_awaited()
 
@@ -156,7 +156,16 @@ async def test_both_provider_setup_routes_require_permission_choice(tmp_path, ac
         host.list_provider_infos.assert_not_called()
         await pilot.press("enter")
         await _wait_for(pilot, lambda: host.list_provider_infos.call_count == 1)
-        assert "PERMISSION MODE" not in app.screen.picker_title.upper()
+        if action == "action_model_setup":
+            await _wait_for(pilot, lambda: isinstance(app.screen, QuickModelPickerModal))
+        else:
+            await _wait_for(
+                pilot,
+                lambda: (
+                    isinstance(app.screen, FilteredPicker)
+                    and "PERMISSION MODE" not in app.screen.picker_title.upper()
+                ),
+            )
         host.configure_permission_mode.assert_awaited_once_with("normal")
         host.start.assert_not_awaited()
 

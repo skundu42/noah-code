@@ -3262,7 +3262,7 @@ class NoahCodeApp(App[None]):
             self._set_agent_state(AgentDisplayState.THINKING)
         elif (
             not self.ui.busy
-            and self._agent_state in _ANIMATED_STATES
+            and self._agent_state in (_ANIMATED_STATES | {AgentDisplayState.CANCELLING})
             and self._turn_task is None
             and not self._host_is_busy()
         ):
@@ -8089,7 +8089,10 @@ class NoahCodeApp(App[None]):
                     ),
                     result=outcome,
                 )
-                if is_agent_turn:
+                detaching_remote = self._is_remote_host() and bool(
+                    getattr(self.host, "_detached", False)
+                )
+                if is_agent_turn and not detaching_remote:
                     self.ui.set_busy(True)
                     self.host._active_turn = self._turn_task
                     if self._agent_state == AgentDisplayState.ERROR:

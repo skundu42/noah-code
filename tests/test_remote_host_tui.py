@@ -28,8 +28,14 @@ from noah_code.service import AgentService, serve_unix
 from noah_code.sessions import SessionEventRecord, SessionMeta, SessionStore
 from noah_code.steer import SteerQueue
 from noah_code.tools.git_tools import DiffFile, DiffReview
-from noah_code.ui.modals import ApprovalModal
-from noah_code.ui.textual_app import NoahCodeApp, TextualUI
+from noah_code.ui.modals import ActionStatic, ApprovalModal
+from noah_code.ui.textual_app import (
+    AgentDisplayState,
+    ComposerTextArea,
+    NoahCodeApp,
+    TextualUI,
+)
+from noah_code.ui.transcript import NoahMarkdown
 from noah_code.usage import UsageSnapshot
 from noah_code.verification import CheckLedger
 from noah_code.workspace import Workspace
@@ -103,6 +109,7 @@ class _DeterministicServiceHost:
         turn_gate: asyncio.Event | None = None,
         turn_started: asyncio.Event | None = None,
         require_approval: bool = False,
+        stream_preview_text: str | None = None,
         **_kwargs: Any,
     ) -> None:
         self.workspace = workspace
@@ -123,6 +130,7 @@ class _DeterministicServiceHost:
         self._turn_gate = turn_gate
         self._turn_started = turn_started
         self._require_approval = require_approval
+        self._stream_preview_text = stream_preview_text
         self._usage = UsageSnapshot(
             calls=1,
             failed_calls=0,
@@ -406,6 +414,14 @@ class _DeterministicServiceHost:
                     meta={"activity_id": "act-1", "tool": "execute_python"},
                 )
             )
+            if self._stream_preview_text:
+                self.ui.render(
+                    HostEvent(
+                        HostEventKind.MODEL_STREAM,
+                        self._stream_preview_text,
+                        meta={"call_id": "c1", "phase": "text"},
+                    )
+                )
             if self._turn_started is not None:
                 self._turn_started.set()
 
@@ -970,4 +986,131 @@ async def test_remote_host_normal_evicts_idle_yolo_without_inheriting_yolo(
         finally:
             await yolo_host.detach()
             await normal_host.detach()
+            await endpoint.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detach_method", ["slash_detach", "ctrl_q"])
+async def test_textual_app_detach_and_reattach_ctrl_c_cancel_over_remote_host(
+    tmp_path: Path,
+    detach_method: str,
+) -> None:
+    """End-to-end TUI + RemoteAgentHost: /detach & Ctrl+Q preserve turns; Ctrl+C cancels on reattach."""
+    ws = Workspace(root=tmp_path.resolve())
+    cfg = NoahCodeConfig(session_dir=tmp_path / "sessions", model="openai/gpt-5.3-codex")
+    turn_gate = asyncio.Event()
+    turn_started = asyncio.Event()
+
+    def _factory(*args: Any, **kwargs: Any) -> _DeterministicServiceHost:
+        return _DeterministicServiceHost(
+            *args,
+            turn_gate=turn_gate,
+            turn_started=turn_started,
+            stream_preview_text="## Streaming\n\nChecking `remote_host.py`…",
+            **kwargs,
+        )
+
+    service = AgentService(ws, cfg, host_factory=_factory)
+
+    with _short_unix_socket() as sock_path:
+        endpoint = await serve_unix(service, sock_path, auth_token=TOKEN)
+        ui1 = TextualUI()
+        remote1 = RemoteAgentHost(
+            ws,
+            cfg,
+            client=DaemonClient(sock_path, TOKEN),
+            ui=ui1,
+            client_id="tui-detach-1",
+        )
+        app1 = NoahCodeApp(
+            cast(Any, remote1),
+            ui1,
+            onboarding_required=False,
+            permission_setup_required=False,
+        )
+        ui2 = TextualUI()
+        remote2 = RemoteAgentHost(
+            ws,
+            cfg,
+            client=DaemonClient(sock_path, TOKEN),
+            ui=ui2,
+            reattach_workspace=True,
+            client_id="tui-reattach-2",
+        )
+        app2 = NoahCodeApp(
+            cast(Any, remote2),
+            ui2,
+            onboarding_required=False,
+            permission_setup_required=False,
+        )
+        try:
+            async with app1.run_test(size=(120, 36)) as pilot1:
+                await _wait_until(lambda: app1._agent_ready is True, timeout=5.0)
+                assert remote1.meta is not None
+                sid = remote1.meta.session_id
+
+                # Verify zero-underline ActionStatic chrome pills are mounted.
+                assert isinstance(app1.query_one("#welcome"), ActionStatic)
+                assert isinstance(app1.query_one("#context-hint"), ActionStatic)
+                assert isinstance(app1.query_one("#model-stream-preview"), ActionStatic)
+
+                # Submit a prompt through the real composer and wait for live NoahMarkdown streaming.
+                composer = app1.query_one("#composer", ComposerTextArea)
+                composer.text = "Investigate daemon lifecycle"
+                await pilot1.press("enter")
+                await asyncio.wait_for(turn_started.wait(), timeout=5.0)
+                await _wait_until(
+                    lambda: (
+                        app1.query_one("#model-stream-preview", ActionStatic).display
+                        and "Streaming" in app1._model_preview
+                    ),
+                    timeout=5.0,
+                )
+                preview_renderable = app1.query_one("#model-stream-preview", ActionStatic).content
+                renderables = getattr(preview_renderable, "renderables", ())
+                assert any(
+                    isinstance(getattr(item, "renderable", item), NoahMarkdown)
+                    for item in renderables
+                )
+
+                # Detach mid-turn via /detach or Ctrl+Q — MUST exit TUI WITHOUT cancelling daemon turn!
+                if detach_method == "slash_detach":
+                    composer.text = "/detach"
+                    await pilot1.pause()
+                    app1.close_suggestions()
+                    await pilot1.press("enter")
+                else:
+                    await pilot1.press("ctrl+q")
+
+                await _wait_until(lambda: not app1.is_running, timeout=5.0)
+
+            session = service.sessions[sid]
+            assert session.active is True
+            assert session.closed is False
+            assert cast(_DeterministicServiceHost, session.host).cancelled_count == 0
+            await _wait_until(lambda: len(session.attached_clients) == 0, timeout=5.0)
+
+            # Reattach a second real NoahCodeApp to the still-busy daemon session.
+            async with app2.run_test(size=(120, 36)) as pilot2:
+                await _wait_until(lambda: app2._agent_ready is True, timeout=5.0)
+                assert remote2.meta is not None
+                assert remote2.meta.session_id == sid
+                assert remote2.is_busy is True
+                assert app2.ui.busy is True
+                assert app2._agent_state == AgentDisplayState.RUNNING
+                assert app2._turn_task is None
+
+                # Press Ctrl+C on the reattached busy TUI -> cancels daemon turn & returns to READY!
+                await pilot2.press("ctrl+c")
+                await _wait_until(lambda: session.active is False, timeout=5.0)
+                await _wait_until(lambda: remote2.is_busy is False, timeout=5.0)
+                await _wait_until(
+                    lambda: app2._agent_state == AgentDisplayState.READY,
+                    timeout=5.0,
+                )
+                assert cast(_DeterministicServiceHost, session.host).cancelled_count >= 1
+        finally:
+            turn_gate.set()
+            await remote1.detach()
+            await remote2.detach()
             await endpoint.close()
