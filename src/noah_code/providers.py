@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -162,6 +163,34 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
 )
 
 
+AUTO_DETECT_PROVIDER_PRIORITY: tuple[str, ...] = (
+    "anthropic",
+    "openai",
+    "openrouter",
+    "gemini",
+    "deepseek",
+    "xai",
+    "mistral",
+    "groq",
+    "together",
+    "perplexity",
+)
+
+DEFAULT_PROVIDER_MODELS: dict[str, str] = {
+    "anthropic": "anthropic/claude-sonnet-5-5",
+    "openai": "openai/gpt-5.3-codex",
+    "openrouter": "openrouter/openrouter/auto-code",
+    "gemini": "gemini/gemini-4-hydrogen",
+    "deepseek": "deepseek/deepseek-v4.1-flash",
+    "xai": "xai/grok-build-0.1",
+    "mistral": "mistral/devstral-2512",
+    "groq": "groq/moonshotai/kimi-k2-instruct-0905",
+    "together": "together_ai/Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8",
+    "perplexity": "perplexity/sonar-pro",
+    "ollama": "ollama/qwen3-coder",
+}
+
+
 def provider_preset(key: str) -> ProviderPreset:
     normalized = key.strip().lower()
     for preset in PROVIDER_PRESETS:
@@ -187,17 +216,50 @@ def resolve_provider_model(provider: str, model: str) -> str:
     return selected if selected.startswith(prefix) else f"{prefix}{selected}"
 
 
-def _credentials_ready(preset: ProviderPreset) -> bool:
+def _preset_for_model(model: str) -> ProviderPreset | None:
+    selected = model.strip().lower()
+    if not selected:
+        return None
+    for preset in PROVIDER_PRESETS:
+        if selected.startswith(f"{preset.prefix}/"):
+            return preset
+    if selected.startswith("ollama_chat/"):
+        return provider_preset("ollama")
+    if selected.startswith(("gpt-", "chatgpt-", "o1-", "o3-", "o4-")):
+        return provider_preset("openai")
+    if selected.startswith("claude-"):
+        return provider_preset("anthropic")
+    return None
+
+
+def _ready_env_source(preset: ProviderPreset) -> str | None:
+    for group in preset.credential_groups:
+        if all(os.environ.get(name, "").strip() for name in group):
+            return " + ".join(group)
+    return None
+
+
+def _credentials_ready(
+    preset: ProviderPreset,
+    *,
+    stored_providers: set[str] | frozenset[str] | None = None,
+) -> bool:
     if preset.key == "codex":
         from noah_code.codex_account import codex_account_ready
 
         return codex_account_ready()
+    if preset.key == "ollama":
+        return shutil.which("ollama") is not None or bool(
+            os.environ.get("OLLAMA_API_BASE", "").strip()
+        )
     if not preset.credential_groups:
         return True
-    if any(all(os.environ.get(name) for name in group) for group in preset.credential_groups):
+    if _ready_env_source(preset) is not None:
         return True
     if preset.api_key_env is None:
         return False
+    if stored_providers is not None:
+        return preset.key in stored_providers
     from noah_code.credentials import has_provider_auth
 
     return has_provider_auth(preset.key)
@@ -212,25 +274,49 @@ def _credential_hint(preset: ProviderPreset) -> str:
     return " or ".join(alternatives)
 
 
+def _provider_info(
+    preset: ProviderPreset,
+    *,
+    active: bool,
+    stored_providers: set[str] | frozenset[str] | None = None,
+) -> ProviderInfo:
+    return ProviderInfo(
+        key=preset.key,
+        label=preset.label,
+        description=preset.description,
+        model_hint=preset.model_hint,
+        configured=_credentials_ready(preset, stored_providers=stored_providers),
+        credential_hint=_credential_hint(preset),
+        active=active,
+    )
+
+
+def provider_info_for_model(
+    model: str,
+    *,
+    stored_providers: set[str] | frozenset[str] | None = None,
+) -> ProviderInfo | None:
+    """Return provider readiness for only the preset matching ``model``."""
+
+    preset = _preset_for_model(model)
+    if preset is None:
+        return None
+    return _provider_info(preset, active=True, stored_providers=stored_providers)
+
+
 def list_providers(active_model: str = "") -> list[ProviderInfo]:
     """Return provider readiness without reading or exposing secret values."""
 
+    from noah_code.credentials import read_stored_providers
+
+    stored_providers = read_stored_providers()
+    active_preset = _preset_for_model(active_model)
+    active_key = active_preset.key if active_preset is not None else None
     return [
-        ProviderInfo(
-            key=preset.key,
-            label=preset.label,
-            description=preset.description,
-            model_hint=preset.model_hint,
-            configured=_credentials_ready(preset),
-            credential_hint=_credential_hint(preset),
-            active=(
-                active_model.startswith(f"{preset.prefix}/")
-                or (
-                    preset.key == "openai"
-                    and active_model.startswith(("gpt-", "chatgpt-", "o1-", "o3-", "o4-"))
-                )
-                or (preset.key == "anthropic" and active_model.startswith("claude-"))
-            ),
+        _provider_info(
+            preset,
+            active=(preset.key == active_key),
+            stored_providers=stored_providers,
         )
         for preset in PROVIDER_PRESETS
     ]
@@ -239,8 +325,64 @@ def list_providers(active_model: str = "") -> list[ProviderInfo]:
 def model_setup_required(model: str) -> bool:
     """Return whether a recognized model route is missing its credentials."""
 
-    active = [info for info in list_providers(model) if info.active]
-    return bool(active and not active[0].configured)
+    preset = _preset_for_model(model)
+    if preset is None or preset.key == "ollama":
+        return False
+    return not _credentials_ready(preset)
+
+
+def ready_providers_from_env_and_auth(
+    *,
+    stored_providers: set[str] | frozenset[str] | None = None,
+) -> list[tuple[str, str]]:
+    """List ready providers purely from env vars and one auth.json read (0 subprocesses)."""
+
+    if stored_providers is None:
+        from noah_code.credentials import read_stored_providers
+
+        stored: set[str] | frozenset[str] = read_stored_providers()
+    else:
+        stored = stored_providers
+
+    ordered_keys = (*AUTO_DETECT_PROVIDER_PRIORITY, "azure", "bedrock")
+    ready: list[tuple[str, str]] = []
+    for key in ordered_keys:
+        preset = provider_preset(key)
+        env_source = _ready_env_source(preset)
+        if env_source is not None:
+            ready.append((preset.key, env_source))
+        elif preset.api_key_env is not None and preset.key in stored:
+            ready.append((preset.key, "auth.json"))
+    if os.environ.get("OLLAMA_API_BASE", "").strip():
+        ready.append(("ollama", "OLLAMA_API_BASE"))
+    return ready
+
+
+def detect_ready_provider_default(
+    *,
+    stored_providers: set[str] | frozenset[str] | None = None,
+) -> tuple[str, str, str] | None:
+    """Return ``(provider_key, default_model_route, source_label)`` from env + auth.json.
+
+    Makes zero subprocess calls and zero network requests, and reads ``auth.json``
+    at most once. Omits ``ollama`` unless ``OLLAMA_API_BASE`` is explicitly set.
+    """
+
+    cached_stored: set[str] | frozenset[str] | None = stored_providers
+    for key in AUTO_DETECT_PROVIDER_PRIORITY:
+        preset = provider_preset(key)
+        env_source = _ready_env_source(preset)
+        if env_source is not None:
+            return (preset.key, DEFAULT_PROVIDER_MODELS[preset.key], env_source)
+        if cached_stored is None:
+            from noah_code.credentials import read_stored_providers
+
+            cached_stored = read_stored_providers()
+        if preset.api_key_env is not None and preset.key in cached_stored:
+            return (preset.key, DEFAULT_PROVIDER_MODELS[preset.key], "auth.json")
+    if os.environ.get("OLLAMA_API_BASE", "").strip():
+        return ("ollama", DEFAULT_PROVIDER_MODELS["ollama"], "OLLAMA_API_BASE")
+    return None
 
 
 def format_providers(active_model: str = "") -> str:
@@ -250,7 +392,12 @@ def format_providers(active_model: str = "") -> str:
         "are never saved in Noah config or session files.",
     ]
     for info in list_providers(active_model):
-        missing = "sign-in needed" if info.key == "codex" else "key missing"
+        if info.key == "codex":
+            missing = "sign-in needed"
+        elif info.key == "ollama":
+            missing = "not detected"
+        else:
+            missing = "key missing"
         state = "active" if info.active else "ready" if info.configured else missing
         lines.extend(
             [

@@ -16,6 +16,27 @@ import pytest
 from noah_code import updates
 
 
+@pytest.fixture(autouse=True)
+def _isolate_update_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep update tests deterministic under CI and developer shells."""
+
+    for name in (
+        "CI",
+        "NOAH_CODE_NO_UPDATE_CHECK",
+        "NOAH_CODE_UV",
+        "UV_TOOL_DIR",
+        "UV_INSTALL_DIR",
+        "XDG_BIN_HOME",
+        "PIPX_HOME",
+        "PIPX_LOCAL_VENVS",
+        "NOAH_DAEMON_DIR",
+        "NOAH_CODE_DAEMON_DIR",
+        "XDG_RUNTIME_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(updates, "_SYSTEM_UV_CANDIDATES", ())
+
+
 class _Response:
     def __init__(self, payload: dict | bytes) -> None:
         self._raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -428,3 +449,213 @@ def test_notice_check_does_not_suppress_auto_update_and_finds_cargo_uv(
     installed = updates.maybe_auto_update(interval_hours=24, timeout=1)
     assert installed and "updated to 0.2.0" in installed
     assert upgrades == [cargo_uv.resolve()]
+
+
+def test_find_uv_checks_uv_install_dir_xdg_bin_and_system_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(updates.shutil, "which", lambda _name: None)
+
+    homebrew_uv = tmp_path / "homebrew" / "bin" / "uv"
+    homebrew_uv.parent.mkdir(parents=True)
+    homebrew_uv.write_text("#!/bin/sh\n")
+    homebrew_uv.chmod(0o700)
+    monkeypatch.setattr(updates, "_SYSTEM_UV_CANDIDATES", (homebrew_uv,))
+    assert updates.find_uv() == homebrew_uv.resolve()
+
+    xdg_bin = tmp_path / "xdg-bin"
+    xdg_bin.mkdir()
+    xdg_uv = xdg_bin / "uv"
+    xdg_uv.write_text("#!/bin/sh\n")
+    xdg_uv.chmod(0o700)
+    monkeypatch.setenv("XDG_BIN_HOME", str(xdg_bin))
+    assert updates.find_uv() == xdg_uv.resolve()
+
+    install_dir = tmp_path / "uv-install"
+    install_dir.mkdir()
+    install_uv = install_dir / "uv"
+    install_uv.write_text("#!/bin/sh\n")
+    install_uv.chmod(0o700)
+    monkeypatch.setenv("UV_INSTALL_DIR", str(install_dir))
+    assert updates.find_uv() == install_uv.resolve()
+
+
+def test_is_uv_tool_install_fast_paths_uv_tool_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        updates.subprocess,
+        "run",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not spawn uv tool dir")),
+    )
+    monkeypatch.setenv("UV_TOOL_DIR", str(Path(sys.prefix).parent))
+    assert updates.is_uv_tool_install() is True
+
+    monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "unrelated"))
+    assert updates.is_uv_tool_install() is False
+
+
+def test_maybe_auto_update_checks_timestamp_before_spawning_uv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    state_file = tmp_path / "state" / "noah-code" / "update.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps({"auto_checked_at": time.time()}))
+
+    monkeypatch.setattr(
+        updates,
+        "find_uv",
+        lambda: (_ for _ in ()).throw(AssertionError("find_uv must not run before cache check")),
+    )
+    monkeypatch.setattr(
+        updates,
+        "is_uv_tool_install",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("is_uv_tool_install must not run before cache check")
+        ),
+    )
+
+    assert updates.maybe_auto_update(interval_hours=24, timeout=1) is None
+
+
+def test_update_checks_respect_opt_outs_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(updates, "__version__", "0.1.0")
+    state_file = tmp_path / "state" / "noah-code" / "update.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps({"latest": "9.9.9"}))
+
+    monkeypatch.setattr(
+        updates,
+        "check_for_update",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("network check must be skipped")),
+    )
+
+    disabled_cfg = SimpleNamespace(updates=SimpleNamespace(check_enabled=False))
+    assert updates.update_checks_disabled(config=disabled_cfg) is True
+    assert updates.read_cached_update_notice(config=disabled_cfg) is None
+    assert updates.maybe_check_for_update(interval_hours=24, timeout=1, config=disabled_cfg) is None
+    assert updates.maybe_auto_update(interval_hours=24, timeout=1, config=disabled_cfg) is None
+    assert updates.check_update_in_background(lambda _s: None, config=disabled_cfg) is None
+
+    # Config object without check_enabled attribute defaults safely to enabled.
+    legacy_cfg = SimpleNamespace(updates=SimpleNamespace(auto_install=False))
+    assert updates.update_checks_disabled(config=legacy_cfg) is False
+    cached = updates.read_cached_update_notice(config=legacy_cfg)
+    assert cached == updates.UpdateStatus(current="0.1.0", latest="9.9.9")
+
+    monkeypatch.setenv("NOAH_CODE_NO_UPDATE_CHECK", "1")
+    assert updates.update_checks_disabled() is True
+    assert updates.read_cached_update_notice() is None
+    assert updates.check_update_in_background(lambda _s: None) is None
+    monkeypatch.delenv("NOAH_CODE_NO_UPDATE_CHECK")
+
+    monkeypatch.setenv("CI", "true")
+    assert updates.update_checks_disabled() is True
+    assert updates.maybe_check_for_update(interval_hours=24, timeout=1) is None
+    assert updates.check_update_in_background(lambda _s: None) is None
+
+
+def test_read_cached_update_notice_is_pure_local_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(updates, "__version__", "1.0.0")
+    monkeypatch.setattr(
+        updates.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no network allowed")),
+    )
+    assert updates.read_cached_update_notice() is None
+
+    state_file = tmp_path / "state" / "noah-code" / "update.json"
+    state_file.parent.mkdir(parents=True)
+    # Even an expired checked_at is served locally without any network call.
+    state_file.write_text(json.dumps({"checked_at": 1, "latest": "1.2.0"}))
+    assert updates.read_cached_update_notice() == updates.UpdateStatus(
+        current="1.0.0", latest="1.2.0"
+    )
+
+    state_file.write_text(json.dumps({"checked_at": 1, "latest": "1.0.0"}))
+    assert updates.read_cached_update_notice() is None
+
+
+def test_check_update_in_background_runs_on_daemon_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = updates.UpdateStatus(current="0.1.0", latest="0.2.0")
+    monkeypatch.setattr(updates, "maybe_check_for_update", lambda **_kwargs: expected)
+    received: list[updates.UpdateStatus] = []
+
+    thread = updates.check_update_in_background(received.append, interval_hours=24, timeout=1.0)
+    assert thread is not None
+    assert thread.daemon is True
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert received == [expected]
+
+
+def test_upgrade_gives_install_method_hints_and_restarts_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\n")
+    uv.chmod(0o700)
+    monkeypatch.setattr(updates, "is_uv_tool_install", lambda _uv: False)
+
+    monkeypatch.setattr(updates, "_is_pipx_install", lambda: True)
+    with pytest.raises(updates.UpdateError, match="pipx upgrade noah-code"):
+        updates.upgrade(uv=uv)
+
+    monkeypatch.setattr(updates, "_is_pipx_install", lambda: False)
+    monkeypatch.setattr(updates, "_is_editable_install", lambda: True)
+    with pytest.raises(updates.UpdateError, match=r"git pull && uv sync"):
+        updates.upgrade(uv=uv)
+
+    monkeypatch.setattr(updates, "_is_editable_install", lambda: False)
+    with pytest.raises(updates.UpdateError, match="pip install -U noah-code"):
+        updates.upgrade(uv=uv)
+
+    # On uv tool upgrade success, invoke daemon_client.restart_daemon_if_idle when present.
+    monkeypatch.setattr(updates, "is_uv_tool_install", lambda _uv: True)
+    monkeypatch.setattr(
+        updates.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="upgraded", stderr=""),
+    )
+    restarted: list[str] = []
+    fake_client = SimpleNamespace(restart_daemon_if_idle=lambda: restarted.append("idle-restart"))
+    monkeypatch.setitem(sys.modules, "noah_code.daemon_client", fake_client)
+
+    assert updates.upgrade(uv=uv) == "upgraded"
+    assert restarted == ["idle-restart"]
+
+    # Fallback: without daemon_client, invoke `noah daemon restart --if-running` if daemon.json exists.
+    monkeypatch.delitem(sys.modules, "noah_code.daemon_client", raising=False)
+    daemon_dir = tmp_path / "daemon"
+    daemon_dir.mkdir()
+    (daemon_dir / "daemon.json").write_text(json.dumps({"pid": 12345}))
+    monkeypatch.setenv("NOAH_DAEMON_DIR", str(daemon_dir))
+    fake_noah = tmp_path / "noah"
+    fake_noah.write_text("#!/bin/sh\n")
+    fake_noah.chmod(0o700)
+    monkeypatch.setattr(updates, "_find_noah_binary", lambda: fake_noah)
+
+    seen_cmds: list[list[str]] = []
+
+    def record_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        if "daemon" in cmd:
+            return SimpleNamespace(returncode=2, stdout="", stderr="no such command")
+        return SimpleNamespace(returncode=0, stdout="upgraded", stderr="")
+
+    monkeypatch.setattr(updates.subprocess, "run", record_run)
+    assert updates.upgrade(uv=uv) == "upgraded"
+    assert seen_cmds == [
+        [str(uv), "tool", "upgrade", "--no-build", "noah-code"],
+        [str(fake_noah), "daemon", "restart", "--if-running"],
+    ]

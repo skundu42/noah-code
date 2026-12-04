@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import importlib
+import importlib.metadata
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import typing
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 from packaging.version import InvalidVersion, Version
 
@@ -23,6 +28,19 @@ from noah_code import __version__
 PACKAGE_NAME = "noah-code"
 PYPI_METADATA_URL = "https://pypi.org/pypi/noah-code/json"
 AUTO_UPDATE_LOCK_STALE_SECONDS = 3600.0
+InstallMethod = Literal["uv tool", "pipx", "editable", "pip"]
+
+_SYSTEM_UV_CANDIDATES: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin/uv"),
+    Path("/usr/local/bin/uv"),
+)
+
+_UPGRADE_HINTS: dict[InstallMethod, str] = {
+    "uv tool": f"uv tool upgrade --no-build {PACKAGE_NAME}",
+    "pipx": f"pipx upgrade {PACKAGE_NAME}",
+    "editable": "git pull && uv sync",
+    "pip": f"pip install -U {PACKAGE_NAME}",
+}
 
 
 class UpdateError(RuntimeError):
@@ -130,13 +148,42 @@ def _release_auto_update_lock(handle: typing.IO[str] | None) -> None:
         lock_path.unlink()
 
 
+def _env_truthy(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def update_checks_disabled(
+    *,
+    config: object | None = None,
+    check_enabled: bool | None = None,
+) -> bool:
+    """Return True when update checks are opted out via config, env, or CI."""
+
+    if check_enabled is False:
+        return True
+    if config is not None:
+        updates_cfg = getattr(config, "updates", config)
+        if getattr(updates_cfg, "check_enabled", True) is False:
+            return True
+    if _env_truthy("NOAH_CODE_NO_UPDATE_CHECK"):
+        return True
+    return _env_truthy("CI")
+
+
 def find_uv() -> Path | None:
-    configured = os.environ.get("NOAH_CODE_UV")
-    candidates = [
+    configured = os.environ.get("NOAH_CODE_UV", "").strip()
+    uv_install_dir = os.environ.get("UV_INSTALL_DIR", "").strip()
+    xdg_bin_home = os.environ.get("XDG_BIN_HOME", "").strip()
+    found = shutil.which("uv")
+    candidates: list[Path | None] = [
         Path(configured).expanduser() if configured else None,
-        Path(found) if (found := shutil.which("uv")) else None,
+        Path(found) if found else None,
+        Path(uv_install_dir).expanduser() / "uv" if uv_install_dir else None,
+        Path(xdg_bin_home).expanduser() / "uv" if xdg_bin_home else None,
         Path.home() / ".local" / "bin" / "uv",
         Path.home() / ".cargo" / "bin" / "uv",
+        *_SYSTEM_UV_CANDIDATES,
     ]
     for candidate in candidates:
         if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
@@ -144,7 +191,18 @@ def find_uv() -> Path | None:
     return None
 
 
+def _prefix_inside(directory: Path) -> bool:
+    try:
+        Path(sys.prefix).resolve().relative_to(directory.expanduser().resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def is_uv_tool_install(uv: Path | None = None) -> bool:
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
+    if uv_tool_dir:
+        return _prefix_inside(Path(uv_tool_dir))
     executable = uv or find_uv()
     if executable is None:
         return False
@@ -156,11 +214,142 @@ def is_uv_tool_install(uv: Path | None = None) -> bool:
             text=True,
             timeout=10,
         )
-        tools_dir = Path(result.stdout.strip()).expanduser().resolve()
+        raw_dir = result.stdout.strip()
+        if not raw_dir:
+            return False
+        tools_dir = Path(raw_dir).expanduser().resolve()
         Path(sys.prefix).resolve().relative_to(tools_dir)
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
     return True
+
+
+def _is_pipx_install() -> bool:
+    for env_name in ("PIPX_LOCAL_VENVS", "PIPX_HOME"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw and _prefix_inside(Path(raw)):
+            return True
+    try:
+        prefix_posix = Path(sys.prefix).resolve().as_posix().lower()
+    except OSError:
+        prefix_posix = Path(sys.prefix).as_posix().lower()
+    return "/pipx/venvs/" in prefix_posix
+
+
+def _is_editable_install() -> bool:
+    try:
+        here = Path(__file__).resolve()
+        if (
+            here.parent.name == "noah_code"
+            and here.parent.parent.name == "src"
+            and (here.parent.parent.parent / "pyproject.toml").is_file()
+        ):
+            return True
+    except OSError:
+        pass
+    try:
+        direct_url = importlib.metadata.distribution(PACKAGE_NAME).read_text("direct_url.json")
+        if direct_url:
+            parsed = json.loads(direct_url)
+            if isinstance(parsed, dict):
+                dir_info = parsed.get("dir_info")
+                if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                    return True
+    except (importlib.metadata.PackageNotFoundError, OSError, json.JSONDecodeError):
+        pass
+    return False
+
+
+def detect_install_method(
+    uv: Path | None = None,
+    *,
+    allow_uv_tool: bool = True,
+) -> InstallMethod:
+    """Best-effort detection of how noah-code was installed."""
+
+    if _is_pipx_install():
+        return "pipx"
+    if allow_uv_tool:
+        uv_tool_dir = os.environ.get("UV_TOOL_DIR", "").strip()
+        if uv_tool_dir and _prefix_inside(Path(uv_tool_dir)):
+            return "uv tool"
+    if _is_editable_install():
+        return "editable"
+    if allow_uv_tool and is_uv_tool_install(uv):
+        return "uv tool"
+    return "pip"
+
+
+def upgrade_command_hint(method: InstallMethod) -> str:
+    """Return the exact upgrade command for an installation method."""
+
+    return _UPGRADE_HINTS[method]
+
+
+def _daemon_meta_exists() -> bool:
+    try:
+        daemon_paths: Any = importlib.import_module("noah_code.daemon_paths")
+        meta_path = daemon_paths.resolve_daemon_paths().meta_path
+        if isinstance(meta_path, Path) and meta_path.is_file():
+            return True
+    except Exception:  # noqa: BLE001 - optional module
+        pass
+
+    candidates: list[Path] = []
+    for env_name in ("NOAH_DAEMON_DIR", "NOAH_CODE_DAEMON_DIR"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser() / "daemon.json")
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        candidates.append(Path(xdg_runtime).expanduser() / "noah-code" / "daemon.json")
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    candidates.append(state_root / "noah-code" / "run" / "daemon.json")
+    return any(path.is_file() for path in candidates)
+
+
+def _find_noah_binary() -> Path | None:
+    prefix_bin = Path(sys.prefix) / "bin" / "noah"
+    if prefix_bin.is_file() and os.access(prefix_bin, os.X_OK):
+        return prefix_bin
+    found = shutil.which("noah")
+    return Path(found) if found else None
+
+
+def _restart_daemon_after_upgrade() -> bool:
+    """Best-effort daemon restart hook after a successful self-upgrade."""
+
+    try:
+        daemon_client: Any = importlib.import_module("noah_code.daemon_client")
+    except ImportError:
+        daemon_client = None
+
+    restart_fn = getattr(daemon_client, "restart_daemon_if_idle", None)
+    if callable(restart_fn):
+        try:
+            restart_fn()
+            return True
+        except Exception:  # noqa: BLE001 - restart failure must never fail upgrade
+            return False
+
+    if not _daemon_meta_exists():
+        return False
+
+    noah_bin = _find_noah_binary()
+    if noah_bin is None:
+        return False
+    try:
+        result = subprocess.run(
+            [str(noah_bin), "daemon", "restart", "--if-running"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def check_for_update(*, timeout: float = 5.0) -> UpdateStatus:
@@ -190,11 +379,17 @@ def check_for_update(*, timeout: float = 5.0) -> UpdateStatus:
 def upgrade(*, uv: Path | None = None, timeout: float = 300.0) -> str:
     executable = uv or find_uv()
     if executable is None:
-        raise UpdateError("uv was not found; reinstall noah-code with the documented installer")
-    if not is_uv_tool_install(executable):
+        method = detect_install_method(None, allow_uv_tool=False)
+        hint = upgrade_command_hint(method)
         raise UpdateError(
-            "this copy is not a uv tool install; update it with the package manager used "
-            "to install it"
+            f"uv was not found; this appears to be a {method} install — update it with: "
+            f"{hint} (or reinstall noah-code with the documented installer)"
+        )
+    if not is_uv_tool_install(executable):
+        method = detect_install_method(executable, allow_uv_tool=False)
+        hint = upgrade_command_hint(method)
+        raise UpdateError(
+            f"this copy is not a uv tool install ({method} install); update it with: {hint}"
         )
     try:
         result = subprocess.run(
@@ -209,18 +404,28 @@ def upgrade(*, uv: Path | None = None, timeout: float = 300.0) -> str:
     output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
     if result.returncode != 0:
         raise UpdateError(output or f"uv exited with status {result.returncode}")
+    _restart_daemon_after_upgrade()
     return output or "uv completed the update"
 
 
-def maybe_auto_update(*, interval_hours: int, timeout: float) -> str | None:
+def maybe_auto_update(
+    *,
+    interval_hours: int,
+    timeout: float,
+    config: object | None = None,
+    check_enabled: bool | None = None,
+) -> str | None:
     """Install a newer release at most once per interval for uv tool installs."""
-    uv = find_uv()
-    if uv is None or not is_uv_tool_install(uv):
+
+    if update_checks_disabled(config=config, check_enabled=check_enabled):
         return None
     state = _read_state()
     now = time.time()
     auto_checked_at = state.get("auto_checked_at", 0)
     if isinstance(auto_checked_at, int | float) and now - auto_checked_at < interval_hours * 3600:
+        return None
+    uv = find_uv()
+    if uv is None or not is_uv_tool_install(uv):
         return None
 
     lock = _acquire_auto_update_lock()
@@ -253,21 +458,45 @@ def maybe_auto_update(*, interval_hours: int, timeout: float) -> str | None:
         _release_auto_update_lock(lock)
 
 
-def maybe_check_for_update(*, interval_hours: int, timeout: float) -> UpdateStatus | None:
+def _cached_status_from_state(state: dict[str, object]) -> UpdateStatus | None:
+    latest = state.get("latest")
+    if not isinstance(latest, str):
+        return None
+    try:
+        cached = UpdateStatus(current=__version__, latest=latest)
+        return cached if cached.available else None
+    except UpdateError:
+        return None
+
+
+def read_cached_update_notice(
+    *,
+    config: object | None = None,
+    check_enabled: bool | None = None,
+) -> UpdateStatus | None:
+    """Read any cached update availability purely from local update.json (0 network)."""
+
+    if update_checks_disabled(config=config, check_enabled=check_enabled):
+        return None
+    return _cached_status_from_state(_read_state())
+
+
+def maybe_check_for_update(
+    *,
+    interval_hours: int,
+    timeout: float,
+    config: object | None = None,
+    check_enabled: bool | None = None,
+) -> UpdateStatus | None:
     """Return an available update at most once per interval, reusing cached availability."""
 
+    if update_checks_disabled(config=config, check_enabled=check_enabled):
+        return None
     state = _read_state()
     now = time.time()
     checked_at = state.get("checked_at", 0)
     if isinstance(checked_at, int | float) and now - checked_at < interval_hours * 3600:
-        latest = state.get("latest")
-        if isinstance(latest, str):
-            try:
-                cached = UpdateStatus(current=__version__, latest=latest)
-                return cached if cached.available else None
-            except UpdateError:
-                return None
-        return None
+        return _cached_status_from_state(state)
 
     next_state: dict[str, object] = {"checked_at": now, "current": __version__}
     if "auto_checked_at" in state:
@@ -281,3 +510,34 @@ def maybe_check_for_update(*, interval_hours: int, timeout: float) -> UpdateStat
         next_state["error"] = str(exc)
         _write_state(next_state)
         return None
+
+
+def check_update_in_background(
+    callback: Callable[[UpdateStatus], object],
+    *,
+    interval_hours: int = 24,
+    timeout: float = 3.0,
+    config: object | None = None,
+    check_enabled: bool | None = None,
+) -> threading.Thread | None:
+    """Check for updates on a daemon thread so offline DNS stalls never block exit."""
+
+    if update_checks_disabled(config=config, check_enabled=check_enabled):
+        return None
+
+    def _worker() -> None:
+        try:
+            status = maybe_check_for_update(
+                interval_hours=interval_hours,
+                timeout=timeout,
+                config=config,
+                check_enabled=check_enabled,
+            )
+            if status is not None:
+                callback(status)
+        except Exception:  # noqa: BLE001 - background checks must never crash the host
+            return
+
+    thread = threading.Thread(target=_worker, name="noah-update-check", daemon=True)
+    thread.start()
+    return thread

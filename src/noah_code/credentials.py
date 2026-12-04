@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
@@ -68,7 +69,8 @@ def _read_auth_file(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise CredentialStoreError(f"credential file must contain a JSON object: {path}")
     with suppress(OSError):
-        path.chmod(AUTH_FILE_MODE)
+        if stat.S_IMODE(path.stat().st_mode) != AUTH_FILE_MODE:
+            path.chmod(AUTH_FILE_MODE)
         # Reading can still succeed on filesystems that do not implement POSIX modes.
     return raw
 
@@ -103,13 +105,35 @@ def _write_auth_file(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _has_valid_api_record(record: object) -> bool:
+    if not isinstance(record, dict) or record.get("type") != "api":
+        return False
+    key = record.get("key")
+    return isinstance(key, str) and bool(key)
+
+
 def _stored_api_key(provider: str, *, path: Path | None = None) -> str | None:
     data = _read_auth_file(path or auth_file_path())
     record = data.get(provider)
-    if not isinstance(record, dict) or record.get("type") != "api":
+    if not _has_valid_api_record(record):
         return None
+    assert isinstance(record, dict)
     key = record.get("key")
     return key if isinstance(key, str) and key else None
+
+
+def read_stored_providers(*, path: Path | None = None) -> set[str]:
+    """Return provider keys with a valid stored API credential in one file read."""
+
+    try:
+        data = _read_auth_file(path or auth_file_path())
+    except (CredentialStoreError, OSError):
+        return set()
+    return {
+        provider
+        for provider, record in data.items()
+        if isinstance(provider, str) and _has_valid_api_record(record)
+    }
 
 
 def has_provider_auth(provider: str) -> bool:

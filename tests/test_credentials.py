@@ -11,6 +11,7 @@ from noah_code.credentials import (
     hydrate_provider_credentials_for_model,
     load_provider_api_key,
     provider_key_for_model,
+    read_stored_providers,
     scrubbed_subprocess_env,
     store_provider_api_key,
 )
@@ -209,3 +210,72 @@ def test_macos_workspace_command_profile_allows_workspace_and_denies_secrets(
     assert f'(subpath "{(home / ".aws").absolute()}")' in deny_read_section
     assert f'(subpath "{(home / ".gnupg").absolute()}")' in deny_read_section
     assert f'(literal "{auth_path.absolute()}")' in deny_read_section
+
+
+def test_read_stored_providers_single_read_and_filters_invalid_records(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = _isolate_auth(monkeypatch, tmp_path)
+    assert read_stored_providers() == set()
+
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "openai": {"type": "api", "key": "secret-openai"},
+                "openrouter": {"type": "api", "key": "secret-router"},
+                "anthropic": {"type": "oauth", "access": "tok"},
+                "gemini": {"type": "api", "key": ""},
+                "broken": "not-a-dict",
+            }
+        )
+    )
+    path.chmod(0o600)
+
+    from noah_code import credentials
+
+    reads = 0
+    real_read = credentials._read_auth_file
+
+    def counted_read(target: Path):
+        nonlocal reads
+        reads += 1
+        return real_read(target)
+
+    monkeypatch.setattr(credentials, "_read_auth_file", counted_read)
+
+    providers = read_stored_providers()
+    assert providers == {"openai", "openrouter"}
+    assert reads == 1
+    assert "secret-openai" not in repr(providers)
+
+    path.write_text("{damaged")
+    assert read_stored_providers() == set()
+
+
+def test_read_auth_file_only_chmods_when_mode_differs_from_0600(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = _isolate_auth(monkeypatch, tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"openai": {"type": "api", "key": "secret"}}))
+    path.chmod(0o600)
+
+    chmod_calls: list[int] = []
+    real_chmod = Path.chmod
+
+    def tracked_chmod(self: Path, mode: int, *args, **kwargs) -> None:
+        if self == path:
+            chmod_calls.append(mode)
+        real_chmod(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", tracked_chmod)
+
+    assert read_stored_providers() == {"openai"}
+    assert has_provider_auth("openai") is True
+    assert chmod_calls == []
+
+    real_chmod(path, 0o644)
+    assert read_stored_providers() == {"openai"}
+    assert chmod_calls == [0o600]
+    assert path.stat().st_mode & 0o777 == 0o600
