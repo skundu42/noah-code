@@ -882,3 +882,152 @@ async def test_real_sandbox_worker_cancellation_cleans_up_and_recovers() -> None
         assert recovered.returned_value == 2
     finally:
         await executor.aclose()
+
+
+def test_patched_worker_main_injects_fallback_return_result_for_linux_cold_start() -> None:
+    """Linux cold-start worker.worker_main must inject fallback return_result without mutating caller init."""
+    import multiprocessing as mp
+    import threading
+
+    from nooa.runtime.sandbox import worker
+    from nooa.runtime.sandbox.config import ResolvedSpec
+
+    nooa_compat.install_sandbox_boundary_compat()
+    real_call = CurrentCall.from_method(
+        CodingAgent.handle,
+        kwargs={"notification": {"user_messages": ["test"]}},
+    )
+    codec = wire.Codec({wire.type_key(Done): Done})
+    caller_builtins: dict[str, Any] = {
+        "Done": Done,
+        "NeedInput": NeedInput,
+        "Waiting": Waiting,
+        "_call": real_call,
+    }
+    init: dict[str, Any] = {
+        "agent": SimpleNamespace(),
+        "framework_builtins": caller_builtins,
+        "restrictions": None,
+        "spec": ResolvedSpec(
+            filesystem=False,
+            landlock_rules=(),
+            block_network=False,
+            env_allowlist=None,
+            max_memory_mb=0,
+            max_cpu_seconds=0,
+        ),
+        "max_error": None,
+        "error_tail": None,
+        "max_media": 100,
+        "allowed_type_keys": frozenset(codec.types.keys()),
+    }
+
+    parent_conn, child_conn = mp.Pipe(duplex=True)
+    prev_allowed = nooa_compat._worker_allowed_type_keys
+    thread = threading.Thread(
+        target=worker.worker_main,
+        args=(child_conn, init),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        for req_id, code in (
+            (1, "return_result(Done(explanation='cold-pos'))"),
+            (2, "return_result(value=Done(explanation='cold-kw'))"),
+            (3, "return_result(object())"),
+        ):
+            parent_conn.send({"op": "run", "id": req_id, "code": code, "execution_count": req_id})
+            assert parent_conn.poll(5.0), f"timed out waiting for req {req_id}"
+            msg = codec.loads(parent_conn.recv_bytes())
+            assert msg["type"] == "response" and msg["id"] == req_id and msg["ok"] is True
+            res = serialization.dto_to_result(
+                serialization.dto_from_wire(msg["result"]),
+                signal_factory=_ReturnResultSignal,
+                codec=codec,
+            )
+            if req_id == 1:
+                assert res.error is None, res.error
+                assert res.signal is not None
+                assert res.signal.result == {"result": Done(explanation="cold-pos")}
+            elif req_id == 2:
+                assert res.error is None, res.error
+                assert res.signal is not None
+                assert res.signal.result == {"result": Done(explanation="cold-kw")}
+            else:
+                assert isinstance(res.error, CellSerializationError)
+
+        # Caller's init dict and framework_builtins remain unmodified (spawn-safe).
+        assert "return_result" not in caller_builtins
+        assert init["framework_builtins"] is caller_builtins
+
+        parent_conn.send({"op": "shutdown"})
+    finally:
+        thread.join(timeout=5.0)
+        parent_conn.close()
+        child_conn.close()
+        nooa_compat._worker_allowed_type_keys = prev_allowed
+    assert not thread.is_alive()
+
+
+def test_patched_worker_main_preserves_explicit_return_result() -> None:
+    """When framework_builtins already provides return_result, worker.worker_main must keep it."""
+    import multiprocessing as mp
+    import threading
+
+    from nooa.runtime.sandbox import worker
+    from nooa.runtime.sandbox.config import ResolvedSpec
+
+    nooa_compat.install_sandbox_boundary_compat()
+    codec = wire.Codec({wire.type_key(Done): Done})
+
+    def custom_return_result(label: str) -> None:
+        raise _ReturnResultSignal(result={"custom": label})
+
+    init: dict[str, Any] = {
+        "agent": SimpleNamespace(),
+        "framework_builtins": {"return_result": custom_return_result},
+        "restrictions": None,
+        "spec": ResolvedSpec(
+            filesystem=False,
+            landlock_rules=(),
+            block_network=False,
+            env_allowlist=None,
+            max_memory_mb=0,
+            max_cpu_seconds=0,
+        ),
+        "max_error": None,
+        "error_tail": None,
+        "max_media": 100,
+        "allowed_type_keys": frozenset(codec.types.keys()),
+    }
+
+    parent_conn, child_conn = mp.Pipe(duplex=True)
+    prev_allowed = nooa_compat._worker_allowed_type_keys
+    thread = threading.Thread(
+        target=worker.worker_main,
+        args=(child_conn, init),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        parent_conn.send(
+            {"op": "run", "id": 1, "code": "return_result('kept')", "execution_count": 1}
+        )
+        assert parent_conn.poll(5.0)
+        msg = codec.loads(parent_conn.recv_bytes())
+        assert msg["type"] == "response" and msg["ok"] is True
+        res = serialization.dto_to_result(
+            serialization.dto_from_wire(msg["result"]),
+            signal_factory=_ReturnResultSignal,
+            codec=codec,
+        )
+        assert res.error is None, res.error
+        assert res.signal is not None
+        assert res.signal.result == {"custom": "kept"}
+        parent_conn.send({"op": "shutdown"})
+    finally:
+        thread.join(timeout=5.0)
+        parent_conn.close()
+        child_conn.close()
+        nooa_compat._worker_allowed_type_keys = prev_allowed
+    assert not thread.is_alive()

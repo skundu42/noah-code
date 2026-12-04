@@ -516,8 +516,22 @@ def install_sandbox_boundary_compat() -> None:
 
         @wraps(orig_worker_main)
         def _patched_worker_main(conn: Any, init: dict[str, Any]) -> None:
-            allowed = init.get("allowed_type_keys") if isinstance(init, dict) else None
-            set_sandbox_allowed_type_keys(allowed)
+            if isinstance(init, dict):
+                set_sandbox_allowed_type_keys(init.get("allowed_type_keys"))
+                existing_builtins = init.get("framework_builtins")
+                if existing_builtins is None or (
+                    isinstance(existing_builtins, dict)
+                    and not callable(existing_builtins.get("return_result"))
+                ):
+                    from noah_code.macos_sandbox import _ensure_return_result
+
+                    init = dict(init)
+                    init["framework_builtins"] = (
+                        dict(existing_builtins) if isinstance(existing_builtins, dict) else {}
+                    )
+                    _ensure_return_result(init)
+            else:
+                set_sandbox_allowed_type_keys(None)
             orig_worker_main(conn, init)
 
         @wraps(orig_module_fix_hint)
