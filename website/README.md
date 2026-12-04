@@ -1,6 +1,6 @@
 # Noah Code — Official Landing Page (`website/`)
 
-Zero-dependency, static developer landing page and interactive TUI cockpit simulator for **Noah Code v2.3** (`noah-code`).
+Zero-dependency, static developer landing page and interactive TUI cockpit simulator for **Noah Code v3.0** (`noah-code`).
 
 ## Files
 
