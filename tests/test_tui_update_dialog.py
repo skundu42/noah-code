@@ -729,3 +729,96 @@ async def test_update_state_file_json_written_atomically_on_skip(
     assert persisted["dismissed_version"] == "3.1.0"
     assert persisted["checked_at"] == 12345.0
     assert persisted["latest"] == "3.1.0"
+
+
+@pytest.mark.asyncio
+async def test_default_auto_startup_update_modal_restart_now_relaunches_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end cross-track check: default auto mode -> startup UpdateAvailableModal -> Restart now -> cli._relaunch_current_process()."""
+    from noah_code.cli import _interactive
+
+    status = UpdateStatus(current="3.0.0", latest="3.1.0")
+    uv_plan = UpgradePlan(
+        method="uv tool",
+        can_self_upgrade=True,
+        command="uv tool upgrade --no-build noah-code",
+    )
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+
+    class _InteractiveTuiHost:
+        def __init__(self, workspace: Any, config: NoahCodeConfig, **_kwargs: Any) -> None:
+            self._delegate = _fake_host(workspace.root)
+            self._delegate.config = config
+            captured["config"] = config
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._delegate, name)
+
+        async def run_tui(
+            self,
+            *,
+            onboarding_required: bool = False,
+            permission_setup_required: bool = False,
+        ) -> int:
+            captured["onboarding_required"] = onboarding_required
+            captured["permission_setup_required"] = permission_setup_required
+            events.append("run_tui")
+            app = NoahCodeApp(
+                self,  # type: ignore[arg-type]
+                TextualUI(),
+                onboarding_required=onboarding_required,
+                permission_setup_required=permission_setup_required,
+            )
+            async with app.run_test(size=(120, 36)) as pilot:
+                modal = await _wait_for_screen(app, pilot, UpdateAvailableModal)
+                await pilot.press("u")
+                for _ in range(40):
+                    if modal._state == "upgraded":
+                        break
+                    await pilot.pause()
+                assert modal._state == "upgraded"
+                await pilot.press("r")
+                await pilot.pause()
+            captured["restart_requested"] = app.restart_requested
+            return int(app.return_code or 0)
+
+        async def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setenv("NOAH_LOCAL", "1")
+    monkeypatch.setenv("NOAH_CODE_SESSION_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-cross-track")
+    monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: tmp_path / "missing.toml")
+    monkeypatch.setattr("noah_code.cli.user_default_model", lambda: "openai/gpt")
+    monkeypatch.setattr("noah_code.cli.AgentHost", _InteractiveTuiHost)
+    monkeypatch.setattr("noah_code.cli._relaunch_current_process", lambda: events.append("relaunch"))
+    monkeypatch.setattr(tui, "maybe_check_for_update", lambda **_kwargs: status)
+    monkeypatch.setattr(updates, "describe_upgrade_plan", lambda: uv_plan)
+    monkeypatch.setattr(updates, "upgrade", lambda: "upgraded to 3.1.0")
+
+    exit_code = await _interactive(
+        path=str(tmp_path),
+        model=None,
+        reasoning_effort=None,
+        auto=False,
+        yolo=False,
+        mode=None,
+        max_iterations=None,
+        continue_session=False,
+        session_id=None,
+        unsafe_inprocess_code_execution=False,
+        use_console=False,
+    )
+
+    assert exit_code == 0
+    assert captured["config"].auto_approve is True
+    assert captured["config"].yolo is False
+    assert captured["permission_setup_required"] is False
+    assert captured["onboarding_required"] is False
+    assert captured["restart_requested"] is True
+    assert events == ["run_tui", "close", "relaunch"]
+

@@ -10,31 +10,27 @@ Configuration is merged in this order, with later layers taking precedence:
 4. `NOAH_CODE_*` environment variables.
 5. CLI flags.
 
-### First-run permissions and model setup
+### Default permissions and model setup
 
-The first interactive launch asks for a permission mode before starting the agent. Each choice
-has a one-line explanation, and **Normal** is initially selected:
+Noah runs in **Auto** permission mode by default (`auto_approve = true`, `yolo = false`) with no
+blocking first-run prompt. Routine actions are approved automatically without prompting on every
+step while protective denies and risky-action approvals remain enabled:
 
 | Choice | Behavior |
 | --- | --- |
-| Normal (recommended) | Ask before commands that need approval; keep protective blocks enabled. |
-| Auto | Approve routine actions automatically; block interpreters and keep risky-action approvals. |
+| Auto (default) | Approve routine actions automatically; block interpreters and keep protective denies and risky-action approvals. |
+| Normal | Ask before commands that need approval; keep protective blocks enabled. |
 | YOLO | Skip permission checks and approval prompts; use only in isolated, trusted workspaces. |
 
-The choice atomically saves both `auto_approve` and `yolo` in the trusted user config. Existing
-explicit settings are respected. Users without a saved permission preference are asked once,
-even if their model is already configured. Cancelling leaves setup pending; it does not select
-YOLO or start the agent. The console offers the same choices with Normal as its default.
-
-Override the saved preference for one launch with `--permissions normal|auto|yolo`. Existing
-`--auto` and `--yolo` flags select those modes and clear the other flag for that launch; conflicting
-choices are rejected. Explicit CLI choices, `NOAH_CODE_AUTO`, resumed sessions, and noninteractive
-`run`/`serve`/`acp` launches do not trigger the new setup question. Model configuration and build/plan
-mode remain separate, and the execution sandbox is unchanged. `NOAH_CODE_AUTO=true` selects Auto,
-and `NOAH_CODE_AUTO=false` selects Normal; both clear a saved YOLO setting for that launch. Explicit
-CLI choices take precedence over the environment. To change the saved preference,
-set both top-level booleans in your user config (`false`/`false` for Normal, `true`/`false` for Auto,
-`false`/`true` for YOLO).
+Existing explicit user config settings are respected. Override the permission mode for one launch
+with `--permissions normal|auto|yolo`, or `--auto` / `--yolo` (conflicting choices are rejected).
+`NOAH_CODE_AUTO=1` / `NOAH_CODE_AUTO=true` selects Auto, and `NOAH_CODE_AUTO=0` /
+`NOAH_CODE_AUTO=false` selects Normal; both clear a saved YOLO setting for that launch. Explicit
+CLI choices take precedence over the environment. To persist a different default in
+`~/.config/noah-code/config.toml`, set both top-level booleans (`auto_approve = false` and
+`yolo = false` for Normal, `auto_approve = true` and `yolo = false` for Auto, `auto_approve = false`
+and `yolo = true` for YOLO). Model configuration and build/plan mode remain separate, and the
+execution sandbox is unchanged.
 
 If no default model is saved yet, Noah first checks whether a supported provider API key is already
 exported in the environment (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
@@ -172,6 +168,8 @@ model = "gpt-4o-mini"
 reasoning_effort = "default" # default, none, minimal, low, medium, high, or xhigh
 lightweight_model = "gpt-4o-mini"
 mode = "build"
+auto_approve = true   # Auto mode by default; set false for Normal mode
+yolo = false
 max_iterations = 40
 cell_timeout = 120
 command_timeout = 60
@@ -302,7 +300,7 @@ Supported environment overrides include:
 - `NOAH_CODE_MODEL`
 - `NOAH_CODE_LIGHTWEIGHT_MODEL`
 - `NOAH_CODE_REASONING_EFFORT`
-- `NOAH_CODE_AUTO`
+- `NOAH_CODE_AUTO` — set to `0`/`false` for Normal mode or `1`/`true` for Auto mode (default is Auto)
 - `NOAH_CODE_SESSION_DIR`
 - `NOAH_CODE_MODE`
 - `NOAH_CODE_EFFICIENCY`
@@ -535,14 +533,15 @@ Permission rules are evaluated in order, and the last matching rule wins. The de
   arguments are checked for write-capable options. Test collection and interpreter execution,
   including arbitrary awk programs, are not treated as read-only because they can execute code.
 
-`--auto` changes routine ask decisions to allow but never overrides an explicit deny.
-Elevated-risk commands such as file removal, downloads, and package installation still require
-explicit approval: interactively they ask, and in non-interactive `noah run --auto` they are
-rejected outright instead of being silently approved. Compound shell commands and mutating or
-unrecognized Git commands cannot be silently auto-approved. Interpreters, eval/source commands, and
-indirect execution wrappers, plus arguments hidden behind variable, command, ANSI-C, or brace
-expansion, are denied under `--auto`; run without `--auto` when one of these commands needs
-explicit approval.
+Auto mode (`auto_approve = true` by default, or `--auto` / `--permissions auto`) changes routine ask
+decisions to allow but never overrides an explicit deny. Elevated-risk commands such as file
+removal, downloads, and package installation still require explicit approval: interactively they
+ask, and in non-interactive `noah run` they are rejected outright instead of being silently
+approved. Compound shell commands and mutating or unrecognized Git commands cannot be silently
+auto-approved. Interpreters, eval/source commands, and indirect execution wrappers, plus arguments
+hidden behind variable, command, ANSI-C, or brace expansion, are denied under Auto mode; switch to
+Normal mode (`--permissions normal`, `NOAH_CODE_AUTO=0`, or `auto_approve = false`) when one of
+these commands needs explicit approval.
 
 ## Installation and updates
 
@@ -561,12 +560,21 @@ which lacks a prebuilt `cryptography` wheel on Intel macOS; set `NOAH_CODE_EXTRA
 override). `--uninstall` stops any running Noah daemon before removing the tool.
 
 Installs check PyPI in a non-blocking background thread at most once every 24 hours. Disable
-background checks with `NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`. If a
-release is available, a new TUI session shows a temporary banner with `F6` opening its details. Run
-`noah update` (or its alias `noah upgrade`) when ready; after upgrading, Noah restarts an idle
-background daemon automatically. When an unattended update is installed, Noah exits before starting
-the task so it cannot mix old and new runtime modules. Rerun the command to continue on the new
-version.
+background checks with `NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`. When a
+newer release is available on startup, the TUI opens an **Update Available** dialog alongside the
+notice banner (`F6` opens notice details, and `/update` or `/upgrade` opens the dialog on demand):
+
+- For `uv tool` installs, **Upgrade now** upgrades in place in the background and then offers
+  **Restart now** (cleanly relaunching Noah Code) or **Keep working**.
+- For other install methods (`pip`, `pipx`, editable, etc.), **Copy command** copies the detected
+  upgrade command to your clipboard.
+- **Later** dismisses the dialog for the current launch, while **Skip vX.Y.Z** remembers the
+  skipped version in `update.json` until a newer release is published.
+
+Run `noah update` (or its alias `noah upgrade`) from the CLI when ready; after upgrading, Noah
+restarts an idle background daemon automatically. When an unattended update is installed, Noah exits
+before starting the task so it cannot mix old and new runtime modules. Rerun the command to continue
+on the new version.
 
 ```bash
 # Check without changing the installation

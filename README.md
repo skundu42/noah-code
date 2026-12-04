@@ -49,14 +49,17 @@ curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh 
 curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh -s -- --uninstall
 ```
 
-On the first launch, choose Normal, Auto, or YOLO permissions. If a supported provider API key is
-already exported in your environment (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or saved in Noah's private auth file, Noah auto-detects a
-coding model immediately without interrupting you (override anytime with `--model`, `/model`, or
-`Ctrl+L`). Otherwise, Noah opens the 1-step Quick Model Picker directly with **Codex / ChatGPT
-account**, local **Ollama**, popular coding models, and the on-demand provider wizard. Keys are
-stored in Noah's private auth file with owner-only permissions (`0600`); they are never written to
-project configuration or session history.
+Noah starts in **Auto** permission mode by default (`auto_approve = true`), approving routine
+actions automatically without prompting on every step while keeping protective denies and
+risky-action approvals enabled (switch to Normal or YOLO anytime with `--permissions normal|yolo`,
+`NOAH_CODE_AUTO=0`, or `auto_approve = false` in `~/.config/noah-code/config.toml`). If a supported
+provider API key is already exported in your environment (for example `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or saved in Noah's private auth file,
+Noah auto-detects a coding model immediately without interrupting you (override anytime with
+`--model`, `/model`, or `Ctrl+L`). Otherwise, Noah opens the 1-step Quick Model Picker directly with
+**Codex / ChatGPT account**, local **Ollama**, popular coding models, and the on-demand provider
+wizard. Keys are stored in Noah's private auth file with owner-only permissions (`0600`); they are
+never written to project configuration or session history.
 
 ## Why Noah
 
@@ -134,15 +137,17 @@ use `F4` to inspect live team progress. In the console, `/team` lists the workfl
 
 Useful launch modes:
 
-First-time interactive setup asks you to choose a permission mode, with **Normal** selected
-by default. Your choice is saved for future launches:
+Noah runs in **Auto** permission mode by default (`auto_approve = true`) without a blocking
+first-run prompt:
 
-- **Normal (recommended):** Ask before commands that need approval; keep protective blocks enabled.
-- **Auto:** Approve routine actions automatically; block interpreters and keep risky-action approvals.
+- **Auto (default):** Approve routine actions automatically without prompting on every step; block
+  interpreters and keep protective denies and risky-action approvals.
+- **Normal:** Ask before commands that need approval; keep protective blocks enabled.
 - **YOLO:** Skip permission checks and approval prompts; use only in isolated, trusted workspaces.
 
-This choice is separate from the AI model and build/plan mode. Use `--permissions normal`,
-`--permissions auto`, or `--permissions yolo` to override it for one launch.
+This choice is separate from the AI model and build/plan mode. Switch anytime with
+`--permissions normal`, `--permissions auto`, or `--permissions yolo` (`--yolo`), `NOAH_CODE_AUTO=0`
+for Normal, or `auto_approve = false` in `~/.config/noah-code/config.toml`.
 
 ```bash
 # Open another workspace
@@ -157,10 +162,10 @@ noah run "Explain how authentication is wired" .
 # Emit one structured result on stdout (progress goes to stderr)
 noah run --json "Fix the failing unit test" .
 
-# Use Normal permissions even if you previously saved YOLO
+# Ask before commands that need approval (Normal mode)
 noah --permissions normal .
 
-# Auto-approve routine actions; interpreter commands remain blocked
+# Explicitly select Auto mode (also the default)
 noah --auto .
 
 # Resume previous work (picker for last 3 repo chats, latest chat, or exact ID)
@@ -289,6 +294,7 @@ Type `/` to search the full command and configuration reference. The most common
 | `/efficiency` | Switch between `fast`, `balanced`, and `deep` budgets |
 | `/team WORKFLOW OBJECTIVE` | Run a coordinated team, or queue it while another turn is active |
 | `/detach` | Detach the TUI from the background daemon while leaving active turns running |
+| `/update` (`/upgrade`) | Check for updates and open the Update Available dialog |
 
 On wide terminals, the side rail prioritizes the active operation, delegated agents, named
 terminals, Git branch and change counts, session, model usage, update state, and plan. Git status is refreshed in the background at turn
@@ -395,9 +401,12 @@ See [browser tools](docs/browser.md). Trusted user configuration can also run
 ## Updates
 
 Noah checks PyPI in a non-blocking background thread at most once every 24 hours (disable with
-`NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`). New TUI sessions show a
-temporary banner when an update is available, with `F6` opening its details. Installation remains
-explicit by default, and upgrading automatically restarts an idle background daemon:
+`NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`). When a newer version is
+available on startup, the TUI shows an **Update Available** dialog (and `/update` or `/upgrade`
+opens it on demand): `uv tool` installs offer **Upgrade now** followed by **Restart now** / **Keep
+working**, other installs offer **Copy command**, and both include **Later** and **Skip vX.Y.Z**.
+Installation remains explicit by default, and upgrading automatically restarts an idle background
+daemon:
 
 ```bash
 noah update --check

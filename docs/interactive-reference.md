@@ -115,9 +115,14 @@ and live shortcut hints (`Ctrl+N`/`Ctrl+J` next, `Ctrl+P`/`Ctrl+K` previous).
 Press `Ctrl+L` (or `Ctrl+X m`, or bare `/model`) to open the **1-step Quick Model Picker**, grouped
 into **Favorites**, **Recent**, **Popular Coding**, and **Configured/Local** sections (including
 **Codex / ChatGPT account**, local **Ollama**, and **+ Configure provider / API key wizard…**) with
-context-window and reasoning badges. On first launch, if a supported provider API key is already
-exported in the environment or saved in `auth.json`, Noah auto-selects a ready default without
-opening a setup splash; otherwise it opens the Quick Model Picker directly. Press `Ctrl+F` inside
+context-window and reasoning badges. On first launch, Noah runs in **Auto** permission mode by default (`auto_approve = true`, no
+blocking first-run prompt; switch to Normal or YOLO anytime with `--permissions normal|yolo`,
+`NOAH_CODE_AUTO=0`, or user config). If a supported provider API key is already exported in the
+environment or saved in `auth.json`, Noah auto-selects a ready default without opening a setup
+splash; otherwise it opens the Quick Model Picker directly. When a newer release is available on
+startup, the TUI presents an **Update Available** dialog (also reachable via `/update`, `/upgrade`,
+or the Command Palette) offering **Upgrade now** → **Restart now** / **Keep working** for `uv tool`
+installs, **Copy command** for other installs, **Later**, and **Skip vX.Y.Z**. Press `Ctrl+F` inside
 the picker to star/unstar a model (saved to `ui.favorite_models`), or select **+ Configure provider
 / API key wizard…** to add credentials, connect Codex, or configure Ollama/custom endpoints. Press
 `Alt+V` (or `Ctrl+X v`, or `/reasoning cycle`) to cycle reasoning effort directly across the
@@ -340,6 +345,7 @@ output, while `/timeline` (`Ctrl+X l`) navigates conversation turns.
 | `/mcp [presets\|preset NAME\|import\|connect\|add\|remove]` | Browse 1-click MCP presets, import Claude/Cursor MCPs, inspect per-server `tool_errors` vs. `transport_errors` health, and connect, add, or remove servers |
 | `/trace` | Show the active tracing destination, resolved OTLP endpoint (noting HTTPS upgrade if applicable), and NOOA `0.0.13` harness telemetry counters |
 | `/detach` | Detach the TUI from the background daemon without cancelling active turns (daemon mode only) |
+| `/update` (`/upgrade`) | Check for updates and open the **Update Available** dialog (`Upgrade now` + `Restart now` / `Keep working` for `uv tool` installs, `Copy command` for other installs, `Later`, and `Skip vX.Y.Z`) |
 | `/exit` | Detach in daemon mode, or stop the active turn and end the session in `--local` mode |
 
 Examples:
