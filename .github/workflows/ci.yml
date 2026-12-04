@@ -45,6 +45,12 @@ jobs:
           uv run ruff check src tests scripts
           uv run mypy src/noah_code
 
+      - name: Check POSIX installer script
+        run: |
+          sh -n install.sh
+          sh install.sh --help
+          sh install.sh --version
+
       - name: Test with coverage
         run: |
           uv run pytest tests --cov=noah_code --cov-report=term-missing \

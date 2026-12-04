@@ -8,7 +8,7 @@ Zero-dependency, static developer landing page and interactive TUI cockpit simul
 - `styles.css` — Custom-property design system faithfully mapped from `src/noah_code/themes.py` (**Atom One Dark**, **Noah Ocean**, and WCAG AAA **Daylight**), fluid 12-column Bento layout, intraline diff styling, and `@media (prefers-reduced-motion: reduce)` support.
 - `app.js` — Vanilla JavaScript controller (zero build step, zero runtime dependencies) powering:
   - Live bidirectional palette switching (`Atom One Dark`, `Noah Ocean`, `Daylight`) persisted in `localStorage`
-  - 1-click install command switcher (`install.sh`, `uv tool install noah-code`, `pipx install noah-code`) with clipboard verification feedback
+  - 1-click install command switcher (`install.sh`, `uv tool install --python 3.12 --no-build 'noah-code[mcp,tracing]'`, `pipx install noah-code`) with clipboard verification feedback
   - 4-scenario interactive TUI Cockpit (`1`–`4` hotkeys or click):
     1. **Multi-Agent Swarm (`task.orchestrate`)** with live inspectable subagent pills and context rail
     2. **Intraline Diff Review (`Ctrl+D`)** with Split/Unified toggle (`S`), Stage Hunk (`G`), and Revert Hunk (`H`)

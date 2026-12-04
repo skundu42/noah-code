@@ -191,7 +191,7 @@
                 class="install-tab is-active"
                 aria-selected="true"
                 aria-controls="install-command-panel"
-                data-install-cmd="curl -fsSL https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | bash"
+                data-install-cmd="curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh"
                 data-install-note="Managed standalone runtime · macOS (arm64/x64) &amp; Linux (arm64/x64)"
               >
                 install.sh
@@ -203,8 +203,8 @@
                 class="install-tab"
                 aria-selected="false"
                 aria-controls="install-command-panel"
-                data-install-cmd="uv tool install noah-code"
-                data-install-note="Isolated uv tool environment · Python 3.12–3.14 binary wheels"
+                data-install-cmd="uv tool install --python 3.12 --no-build 'noah-code[mcp,tracing]'"
+                data-install-note="Isolated uv tool environment · Python 3.12–3.13 binary wheels"
               >
                 uv tool
               </button>
@@ -225,7 +225,7 @@
             <div class="install-command-row" id="install-command-panel" role="tabpanel" aria-labelledby="install-tab-curl">
               <div class="install-code-scroll">
                 <span class="install-prompt" aria-hidden="true">$</span>
-                <code id="install-cmd-text">curl -fsSL https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | bash</code>
+                <code id="install-cmd-text">curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh</code>
               </div>
               <button
                 type="button"
@@ -1311,12 +1311,12 @@
             <p>Install Noah Code, pick <code>normal</code>, <code>auto</code>, or <code>yolo</code> permissions, and start shipping.</p>
           </div>
           <div class="cta-banner-cmd">
-            <code>curl -fsSL https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | bash</code>
+            <code>curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh</code>
             <button
               type="button"
               class="copy-btn"
               id="footer-copy-btn"
-              data-copy-text="curl -fsSL https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | bash"
+              data-copy-text="curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh"
               aria-label="Copy quickstart install command"
             >
               <svg class="icon-copy" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1360,7 +1360,7 @@
       <div class="footer-links-col">
         <h4>Quickstart</h4>
         <ul class="footer-cmd-list">
-          <li><code>uv tool install noah-code</code></li>
+          <li><code>uv tool install --python 3.12 --no-build 'noah-code[mcp,tracing]'</code></li>
           <li><code>pipx install noah-code</code></li>
           <li><code>cd your-project &amp;&amp; noah .</code></li>
           <li><code>noah doctor .</code></li>

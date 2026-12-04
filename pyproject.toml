@@ -8,7 +8,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "noah-code contributors" }]
 keywords = ["agents", "coding", "nooa", "terminal"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: MacOS",
@@ -20,7 +20,6 @@ classifiers = [
 
 dependencies = [
     "nooa==0.0.13",
-    "nooa-cli==0.0.13",
     # LiteLLM 1.92.0-1.95.x intermittently shipped without macOS wheels,
     # forcing a Rust source build. Wheels are back for every release since
     # 1.96.0 (abi3 since 1.96.2), so the installer stays binary-only.
@@ -61,6 +60,10 @@ tracing = [
     "nooa[tracing]==0.0.13",
     "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2.0.0",
 ]
+all = [
+    "nooa[mcp,tracing]==0.0.13",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2.0.0",
+]
 
 [project.scripts]
 noah-code = "noah_code.cli:main"
@@ -75,6 +78,18 @@ packages = ["src/noah_code"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/noah_code/ui/textual.css" = "noah_code/ui/textual.css"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "build-dist*",
+    "dist",
+    "website",
+    "docs/assets",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+]
+
 [tool.uv]
 package = true
 
@@ -113,6 +128,6 @@ disable_error_code = ["prop-decorator", "empty-body"]
 [[tool.mypy.overrides]]
 # nooa resolves attributes lazily (PEP 562) and litellm ships no stubs;
 # treat every public surface as Any instead of half-analyzing sources.
-module = ["nooa", "nooa.*", "nooa_cli", "nooa_cli.*", "litellm", "litellm.*"]
+module = ["nooa", "nooa.*", "litellm", "litellm.*"]
 follow_imports = "skip"
 ignore_missing_imports = true
