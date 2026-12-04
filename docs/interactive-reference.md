@@ -96,10 +96,12 @@ renders inside visually **separated reasoning panels** distinct from the final a
 Markdown code blocks include per-block headers (`lang · N lines · Copy #i`), and `Ctrl+F`
 highlights search matches inline across the transcript.
 
-Live tool output stays in a compact two-line drawer so long commands do not push the conversation
-away. Press `Ctrl+T` to expand the drawer in place; `F2` retains bounded captured output after the tool
-finishes, explicitly marking omitted middle output when the capture limit is reached. The drawer replaces the animated working banner while a visible tool is active, avoiding
-duplicate status lines; the banner returns between tools.
+While a turn is active, a single unified live turn bar shows the animated indicator, the current
+concrete action (such as `Read src/auth.ts`, `LSP references src/auth.ts`, or `Run pytest -q`),
+elapsed time, and the active todo item (`▸ …`) without leaking internal `execute_python` plumbing.
+Streamed shell output opens in a compact two-line drawer only when chunks arrive; press `Ctrl+T`
+to expand it in place, and `F2` retains bounded captured output after the command finishes
+(explicitly marking omitted middle output when the capture limit is reached).
 
 Type `/` in the composer to open the inline command list; the list remains visible and filters
 continuously. Use `Up`/`Down` to highlight a command, then press `Enter` or click once to run it
@@ -234,18 +236,17 @@ queued follow-ups preserved), and `/detach` reports that daemon mode is required
 wait until the turn finishes, including `/undo`, `/redo`, `/mode`, `/model`, `/new`, `/sessions`,
 `/worktree`, `/pr`, `/plan`, `/memory`, `/fork`, `/checkpoints restore`, and `/compact`.
 
-Tool and shell output is batched into a live execution panel instead of forcing one full-screen
-redraw for every chunk. While a turn is running, a traveling four-waypoint Noah path names the
-current action (`Read src/parser.py`, `Bash pytest -q`, `Git status`) and shows elapsed time. When
-the tool finishes, the panel collapses to one transcript line such as `✓ Read src/parser.py`.
-Consecutive reads or writes merge into a single line (`✓ Read a.py, b.py +1`) so the chat stays
-compact. Under NOOA `0.0.13`, activity cards and `F2` also preserve cancelled partial cell output
-(`⊘ … · cancelled (partial output)`), distinguish application-level `MCP tool error (pool alive)`
-from `MCP transport error`, format structured `structuredContent` dict previews, and display
-captured-media badges (`[media: 1 image (png)]`) when sandboxed skills capture images via
-`show(Image(...))`. Live notice banners (`F6` for details) surface loop-guard nudges,
-rejected-media / image-limit recovery, and cell-deadline background command handovers (with a
-quick `/work` hint). `F2` retains the latest 100 activity records, bounded by the configured
+Tool and shell output is batched into the unified live turn bar and on-demand shell drawer instead
+of forcing one full-screen redraw for every chunk. Completed read-only exploration steps coalesce
+into one scannable row (`✓ Explored · Read 2, Search 1, LSP 1`), file edits render as deduplicated
+inline diff cards (`✓ Edit src/auth/session.ts  +2 -1`), and turns finish with a compact
+single-line receipt. Under NOOA `0.0.13`, activity cards and `F2` also preserve cancelled partial
+cell output (`⊘ … · cancelled (partial output)`), distinguish application-level
+`MCP tool error (pool alive)` from `MCP transport error`, format structured `structuredContent`
+dict previews, and display captured-media badges (`[media: 1 image (png)]`) when sandboxed skills
+capture images via `show(Image(...))`. Live notice banners (`F6` for details) surface loop-guard
+nudges, rejected-media / image-limit recovery, and cell-deadline background command handovers (with
+a quick `/work` hint). `F2` retains the latest 100 activity records, bounded by the configured
 `max_output_chars` per activity.
 
 
@@ -440,14 +441,28 @@ revert the active hunk, `R` and type `REVERT` to discard the selected file view,
 latest reversible checkpoint, or `Esc`/`Q` to close. Staged reverts also modify the Git index and
 are marked as not fully reversible.
 
-### Semantic navigation and background jobs
+### Semantic navigation, pre-write guards, and background jobs
 
-The agent can use `self.lsp.definition`, `implementation`, `references`, `document_symbols`,
-`workspace_symbols`, `hover`, `diagnostics`, `rename_preview`, `rename_apply`, `call_hierarchy`,
-`changed_symbols`, and `repository_map`. A language server starts only when a semantic operation
-needs it; the local declaration map remains available when no server is installed. `rename_apply`
-routes edits atomically through `apply_patch` so workspace boundaries, secret-path guards,
-journaling, and rollback all apply.
+Noah includes built-in LSP support for **35+ languages** (including TypeScript/JavaScript/Deno,
+Vue/Svelte/Astro, Python, Go, Rust, C/C++, Java, Kotlin, Swift, C#, Zig, Ruby, PHP, Elixir, Lua,
+Bash, YAML, JSON/JSONC, Dockerfile, Terraform, Prisma, CSS/SCSS/LESS, HTML, OCaml, Gleam, Nix,
+Haskell, Dart, Scala, and TOML) with monorepo per-package root detection and project-local
+(`node_modules/.bin`, `.venv/bin`) + toolchain binary discovery. The agent can use
+`self.lsp.definition`, `type_definition`, `implementation`, `references`, `document_symbols`,
+`workspace_symbols`, `hover`, `diagnostics`, `code_actions`, `rename_preview`, `rename_apply`,
+`call_hierarchy`, `incoming_calls`, `outgoing_calls`, `changed_symbols`, `repository_map`, and
+`status`. Run `noah doctor .` to inspect detected workspace languages, resolved server binaries,
+and install hints. A language server starts lazily per `(project_root, server)` only when needed;
+the local declaration map remains available when no server is installed. `rename_apply` routes
+edits atomically through `apply_patch` so workspace boundaries, secret-path guards, journaling,
+and rollback all apply.
+
+Before writing or patching files, Noah runs 3-tier zero-false-positive pre-write syntax validation
+(in-process parsers for Python, JSON, JSONC, TOML, YAML, and XML/SVG; pure-parse stdin checks for
+Shell, Go, Ruby, and PHP; and lexical delimiter/string/comment checks for TS/JS, Rust, C/C++,
+Java, Kotlin, Swift, C#, Zig, and CSS/SCSS/LESS), followed by fast, timeout-bounded post-edit LSP
+diagnostics prioritizing newly introduced errors (`[new error]`) without stalling edits or adding
+noise on non-LSP files.
 
 Long-running commands use `self.processes.start`, `logs`, `status`, `input`, and `stop`. Jobs are
 owned by the current session, run in separate process groups, have bounded runtime and durable

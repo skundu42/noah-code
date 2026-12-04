@@ -69,17 +69,22 @@ never written to project configuration or session history.
   runtimes (Ollama `/api/show`, LM Studio, vLLM, llama.cpp), recovers tool calls and truncated
   replies from weaker or non-FC models, and handles outages with sticky circuit-breaker failover.
 - **Repository-aware exploration.** Run lock-free parallel ripgrep searches (with pure-Python
-  fallback), inspect Git history and diffs, navigate and refactor through language servers
-  (`definition`, `references`, `call_hierarchy`, `rename_preview`, atomic `rename_apply`), use an
-  mtime-cached repository map, and search the web via DuckDuckGo or optional Tavily/Brave/Exa APIs.
+  fallback), inspect Git history and diffs, navigate and refactor across 35+ languages through
+  monorepo-aware language servers (`definition`, `type_definition`, `references`, `call_hierarchy`,
+  `incoming_calls`, `outgoing_calls`, `code_actions`, `rename_preview`, atomic `rename_apply`,
+  `status`) with project-local and toolchain binary discovery, use an mtime-cached repository map,
+  and search the web via DuckDuckGo or optional Tavily/Brave/Exa APIs.
 - **Controlled, resilient edits.** Apply anchored edits backed by a 5-stage fuzzy recovery cascade
   (exact, line-ending normalized, line-trimmed, indentation-flexible, and block-anchor) with strict
   uniqueness guards, or apply atomic multi-hunk unified diffs and Codex (`*** Begin Patch`)
-  patches with concurrent-change detection, post-edit LSP diagnostics, inline diff cards, and
+  patches with 3-tier multi-language pre-write syntax validation, concurrent-change detection,
+  fast bounded post-edit LSP diagnostics (prioritizing `[new error]`), inline diff cards, and
   rollback.
-- **Visible execution & verification.** Stream bounded shell output while commands run, keep
-  servers and watchers as managed background jobs, track revision-fingerprinted test/lint checks,
-  and revisit activity details with `F2`.
+- **Visible execution & verification.** Stream bounded shell output while commands run, run
+  allowlisted polyglot test/lint/typecheck runners (`pytest`, `uv run`, `bun`, `deno`,
+  `node --test`, `cargo`, `go`, `sh -n`) and workspace-internal `&&` verification chains in
+  default Auto mode, keep servers and watchers as managed background jobs, track
+  revision-fingerprinted checks, and revisit activity details with `F2`.
 - **Crash-safe work.** Durable file intents roll back interrupted workspace-tool writes, rolling
   Git checkpoints (`/checkpoints restore`) protect shell-driven changes, and interrupted model runs
   resume after restart.
@@ -90,11 +95,13 @@ never written to project configuration or session history.
   loading by default (`efficiency.lazy_mcp = true`), cache-stable static-first request prefixes,
   zero-LLM-cost soft pruning of stale outputs and superseded deltas, adaptive context-window
   compaction, selective memory distillation, and route-aware cache telemetry via `/tokens`.
-- **OpenCode-grade TUI craft.** 13 built-in semantic themes + `auto` terminal detection + custom
-  JSON themes with live preview, zero-freeze async fuzzy `@file`/`@agent`/`@sym:` completion,
-  unified Command Palette (`Ctrl+P` / `Ctrl+K`), 1-step Quick Model Picker (`Ctrl+L`) + 1-key
-  reasoning cycle (`Alt+V` / `Ctrl+X v`), configurable `Ctrl+X` leader chords, inline edit diffs,
-  separated reasoning panels, diff line gutters with hunk staging/reverting, and large-paste chips.
+- **OpenCode-grade TUI craft.** Signal-only chrome with a unified live turn bar (concrete
+  file/shell/LSP action, elapsed time, and active todo), coalesced exploration rows, deduplicated
+  inline edit diff cards, 13 built-in semantic themes + `auto` terminal detection + custom JSON
+  themes with live preview, zero-freeze async fuzzy `@file`/`@agent`/`@sym:` completion, unified
+  Command Palette (`Ctrl+P` / `Ctrl+K`), 1-step Quick Model Picker (`Ctrl+L`) + 1-key reasoning
+  cycle (`Alt+V` / `Ctrl+X v`), configurable `Ctrl+X` leader chords, separated reasoning panels,
+  diff line gutters with hunk staging/reverting, and large-paste chips.
 - **Explicit control.** Switch between implementation-focused **build** mode and read-only
   **plan** mode, with ordered `allow`, `ask`, and `deny` permission rules.
 - **Extensible workflows.** Add slash commands, opt-in skills (including `.claude/skills`,
@@ -206,7 +213,7 @@ Check the installation, environment diagnostics, and resolved configuration with
 
 ```bash
 noah --version
-noah doctor .               # fast parallel check (<200ms); add --deep, --strict, or --json
+noah doctor .               # fast parallel check (<200ms) incl. workspace LSP status; add --deep, --strict, or --json
 noah config show .
 noah update --check         # alias: noah upgrade --check
 ```

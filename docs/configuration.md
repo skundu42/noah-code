@@ -193,8 +193,14 @@ max_concurrent_subagents = 3
 enabled = true
 timeout_seconds = 5
 max_symbols = 300
-# Trusted user config may override a language server command:
+post_edit_diagnostics = true     # fast bounded diagnostics after edit/write/apply_patch
+post_edit_timeout_seconds = 1.5  # short per-edit budget (0.05..15s); cold warmup stays async
+use_project_binaries = true      # prefer node_modules/.bin and .venv/bin before PATH/toolchains
+max_clients = 12                 # LRU cap on concurrent (project_root, server) clients (1..64)
+disabled_languages = []          # e.g. ["yaml", "html"] to disable specific languages
+# Trusted user config may override any of 35+ language server commands:
 # servers.python = ["basedpyright-langserver", "--stdio"]
+# servers.typescript = ["vtsls", "--stdio"]
 
 [processes]
 max_jobs = 8
@@ -537,11 +543,17 @@ Auto mode (`auto_approve = true` by default, or `--auto` / `--permissions auto`)
 decisions to allow but never overrides an explicit deny. Elevated-risk commands such as file
 removal, downloads, and package installation still require explicit approval: interactively they
 ask, and in non-interactive `noah run` they are rejected outright instead of being silently
-approved. Compound shell commands and mutating or unrecognized Git commands cannot be silently
-auto-approved. Interpreters, eval/source commands, and indirect execution wrappers, plus arguments
-hidden behind variable, command, ANSI-C, or brace expansion, are denied under Auto mode; switch to
-Normal mode (`--permissions normal`, `NOAH_CODE_AUTO=0`, or `auto_approve = false`) when one of
-these commands needs explicit approval.
+approved. Recognized polyglot test, lint, typecheck, and syntax-check commands (`pytest`, `uv run`,
+`python -m pytest|mypy|ruff|unittest|py_compile`, `bun test`, `bun run test|lint|typecheck|check|build`,
+`deno test|check|lint`, `deno fmt --check`, `node --test`, `node --check`, `cargo`, `go`,
+`ruby -c`, `php -l`, `sh -n`) and workspace-internal `&&` verification chains (such as
+`cd web && npm test` or `cargo check && cargo test`) proceed in Auto mode while remaining denied in
+`plan` mode and asked in Normal mode. Arbitrary compound shell commands, redirects, mutating or
+unrecognized Git commands, arbitrary interpreter execution (`python -c`, `node -e`, `deno run`,
+`bash -c`), eval/source commands, indirect execution wrappers, and arguments hidden behind
+variable, command, ANSI-C, or brace expansion stay denied under Auto mode; switch to Normal mode
+(`--permissions normal`, `NOAH_CODE_AUTO=0`, or `auto_approve = false`) when one of these commands
+needs explicit approval.
 
 ## Installation and updates
 
