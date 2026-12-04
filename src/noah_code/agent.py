@@ -3209,7 +3209,13 @@ class CodingAgent(InteractiveAgent):
                 await task_tools.close()
         finally:
             try:
-                await self._aclose_sandbox_prewarm()
+                close_prewarm = getattr(self, "_aclose_sandbox_prewarm", None)
+                if callable(close_prewarm):
+                    await close_prewarm()
+                else:
+                    pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+                    if pool is not None:
+                        await pool.aclose()
             finally:
                 try:
                     for unsubscribe in self._observability_unsubs:
