@@ -8,14 +8,12 @@ import difflib
 import fnmatch
 import gc
 import hashlib
-import json
 import os
 import re
 import shlex
 import shutil
 import sys
 import tempfile
-import tomllib
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -46,6 +44,7 @@ from noah_code.permissions import (
     is_secret_path,
 )
 from noah_code.snapshots import SnapshotJournal
+from noah_code.syntax_validation import validate_source_postimage
 from noah_code.tool_output import ToolOutputStore
 from noah_code.verification import CheckLedger
 from noah_code.workspace import Workspace
@@ -2697,129 +2696,13 @@ class WorkspaceTools(Skill):
     def _validate_source_postimage(
         self, resolved: Path, data: bytes, *, before: bytes | None = None
     ) -> None:
-        """Fast stdlib syntax validation for Python, JSON, and TOML postimages."""
-        suffix = resolved.suffix.lower()
-        if suffix in {".py", ".pyi"}:
-            self._validate_python_source(resolved, data, before=before)
-        elif suffix == ".json":
-            self._validate_json_source(resolved, data, before=before)
-        elif suffix == ".toml":
-            self._validate_toml_source(resolved, data)
-
-    def _validate_json_source(
-        self, resolved: Path, data: bytes, *, before: bytes | None = None
-    ) -> None:
-        """Validate strict JSON postimages before writing; skip known JSONC configs."""
-        if resolved.name.lower() in {"tsconfig.json", "jsconfig.json"} or ".vscode" in resolved.parts:
-            return
-        display = self._workspace.relpath(resolved)
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"JSON syntax validation failed: {display}: invalid UTF-8 ({exc}). "
-                "No files changed."
-            ) from exc
-        try:
-            json.loads(text)
-        except json.JSONDecodeError as exc:
-            if before is None and resolved.is_file():
-                with contextlib.suppress(OSError):
-                    before = resolved.read_bytes()
-            if before is not None:
-                before_text = before.decode("utf-8-sig", errors="replace")
-                if "//" in before_text or "/*" in before_text:
-                    try:
-                        json.loads(before_text)
-                    except json.JSONDecodeError:
-                        # Existing file is commented JSONC; do not block edits.
-                        return
-            lines = text.splitlines()
-            line_text = lines[exc.lineno - 1] if 1 <= exc.lineno <= len(lines) else ""
-            column = max(1, exc.colno)
-            left = max(0, column - 81)
-            excerpt = line_text[left : left + 200]
-            caret = " " * min(200, max(0, column - left - 1)) + "^"
-            context = f"\n{excerpt}\n{caret}" if excerpt else ""
-            raise ValueError(
-                f"JSON syntax validation failed: {display}:{exc.lineno}:{column}: "
-                f"{exc.msg}. No files changed.{context}"
-            ) from exc
-
-    def _validate_toml_source(self, resolved: Path, data: bytes) -> None:
-        """Validate TOML postimages via stdlib tomllib before writing."""
-        display = self._workspace.relpath(resolved)
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"TOML syntax validation failed: {display}: invalid UTF-8 ({exc}). "
-                "No files changed."
-            ) from exc
-        try:
-            tomllib.loads(text)
-        except tomllib.TOMLDecodeError as exc:
-            msg = str(exc)
-            loc_match = re.search(r"at line (\d+), column (\d+)", msg)
-            context = ""
-            loc_suffix = ""
-            if loc_match is not None:
-                lineno = int(loc_match.group(1))
-                column = max(1, int(loc_match.group(2)))
-                loc_suffix = f":{lineno}:{column}"
-                lines = text.splitlines()
-                line_text = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
-                left = max(0, column - 81)
-                excerpt = line_text[left : left + 200]
-                caret = " " * min(200, max(0, column - left - 1)) + "^"
-                if excerpt:
-                    context = f"\n{excerpt}\n{caret}"
-            raise ValueError(
-                f"TOML syntax validation failed: {display}{loc_suffix}: {msg}. "
-                f"No files changed.{context}"
-            ) from exc
-
-    def _validate_python_source(
-        self, resolved: Path, data: bytes, *, before: bytes | None = None
-    ) -> None:
-        """Compile Python postimages in memory; never import or execute their code.
-
-        A pre-existing syntax error is not a bypass: a repair must leave the
-        entire file syntactically valid. Python decodes bytes itself, honoring
-        encoding declarations and BOMs without rewriting untouched bytes.
-        """
-        if resolved.suffix.lower() not in {".py", ".pyi"}:
-            return
-        display = self._workspace.relpath(resolved)
-        try:
-            compile(data, str(resolved), "exec", dont_inherit=True)
-        except SyntaxError as exc:
-            if before is None and resolved.is_file():
-                before = resolved.read_bytes()
-            already_invalid = False
-            if before is not None:
-                try:
-                    compile(before, str(resolved), "exec", dont_inherit=True)
-                except SyntaxError:
-                    already_invalid = True
-            line = (exc.text or "").rstrip("\r\n")
-            column = max(1, exc.offset or 1)
-            # Keep the offending area readable even for generated long lines.
-            left = max(0, column - 81)
-            excerpt = line[left : left + 200]
-            caret = " " * min(200, max(0, column - left - 1)) + "^"
-            context = f"\n{excerpt}\n{caret}" if excerpt else ""
-            guidance = (
-                "The existing file also has a syntax error. Submit a complete repair "
-                "that leaves the whole file valid, using one write or atomic patch."
-                if already_invalid else
-                "Re-read the edit anchor and check the complete replacement, including indentation."
-            )
-            raise ValueError(
-                f"Python syntax validation failed: {display}:{exc.lineno or 1}:{column}: "
-                f"{exc.msg}. No files changed.{context}\n{guidance} "
-                f"Validation uses Python {sys.version_info.major}.{sys.version_info.minor}."
-            ) from exc
+        """Validate source postimages before writing without executing user code."""
+        validate_source_postimage(
+            resolved,
+            data,
+            display=self._workspace.relpath(resolved),
+            before=before,
+        )
 
     def _atomic_write_bytes(
         self,
