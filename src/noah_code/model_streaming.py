@@ -13,28 +13,36 @@ clients keep their existing behavior. No output is simulated.
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import sys
+import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any, Literal
 
-from litellm import CustomStreamWrapper
-from nooa.unifiedllm.unifiedllm import UnifiedLLM
-from pydantic import BaseModel
-
-from noah_code import nooa_compat
-from noah_code.model_catalog import resolve_model_capabilities
-from noah_code.nooa_compat import (
-    install_completion_stream_observer,
-    install_responses_stream_observer,
-)
+if TYPE_CHECKING:
+    from litellm import CustomStreamWrapper as _CustomStreamWrapperBase
+    from nooa.unifiedllm.unifiedllm import UnifiedLLM as _UnifiedLLMBase
+else:
+    _CustomStreamWrapperBase = object
+    _UnifiedLLMBase = object
 
 logger = logging.getLogger(__name__)
+_LAZY_CLASS_LOCK = threading.Lock()
+
+
+def _litellm() -> Any:
+    """Return a monkeypatched module-level ``litellm`` or import it lazily."""
+
+    override = globals().get("litellm")
+    if override is not None:
+        return override
+    import litellm
+
+    return litellm
 
 StreamKind = Literal[
     "start", "text", "reasoning", "tool_progress", "finish", "error", "cancel"
@@ -134,6 +142,9 @@ def external_model_stream(
     model: str, *, enabled: bool = True
 ) -> Iterator[Callable[[StreamKind, str], None]]:
     """Observe genuine deltas from a non-LiteLLM transport in the same UI scope."""
+
+    import asyncio
+    from uuid import uuid4
 
     observer = _observer.get()
     call = (
@@ -418,7 +429,7 @@ async def _close_stream_async(raw: Any) -> None:
                 close()
 
 
-class _ObservedStream(CustomStreamWrapper):
+class _ObservedStreamImpl(_CustomStreamWrapperBase):
     """Iterator-only facade accepted by NOOA's existing isinstance check.
 
     The provider's original wrapper owns transport, logging, and accounting.
@@ -443,6 +454,8 @@ class _ObservedStream(CustomStreamWrapper):
             raise
 
     async def __aiter__(self) -> AsyncIterator[Any]:
+        import asyncio
+
         counter = _chunk_counter.get()
         try:
             async for chunk in self._raw:
@@ -457,25 +470,56 @@ class _ObservedStream(CustomStreamWrapper):
             raise
 
 
+def _get_observed_stream_class() -> type[Any]:
+    cached = globals().get("_ObservedStream")
+    if cached is not None:
+        return cached
+    with _LAZY_CLASS_LOCK:
+        cached = globals().get("_ObservedStream")
+        if cached is not None:
+            return cached
+        import types
+
+        custom_stream_wrapper = _litellm().CustomStreamWrapper
+        observed_cls: type[Any] = types.new_class(
+            "_ObservedStream",
+            (_ObservedStreamImpl, custom_stream_wrapper),
+            exec_body=lambda ns: ns.update(
+                {
+                    "__doc__": _ObservedStreamImpl.__doc__,
+                    "__module__": __name__,
+                    "__qualname__": "_ObservedStream",
+                }
+            ),
+        )
+        globals()["_ObservedStream"] = observed_cls
+        return observed_cls
+
+
 def _observe(raw: Any) -> Any:
     call = _call.get()
     counter = _chunk_counter.get()
     # OpenInference's LiteLLM instrumentation returns a plain generator,
     # while NOOA 0.0.13 only recognizes CustomStreamWrapper as a stream.
     # Keep the provider iterator intact behind the collector-compatible facade.
-    if not isinstance(raw, (CustomStreamWrapper, AsyncIterator, Iterator)):
+    custom_stream_wrapper = _litellm().CustomStreamWrapper
+    if not isinstance(raw, (custom_stream_wrapper, AsyncIterator, Iterator)):
         return raw
     if call is not None and call.observer.active:
         call.begin_attempt(raw)
     else:
         call = None
-        if isinstance(raw, CustomStreamWrapper) and counter is None:
+        if isinstance(raw, custom_stream_wrapper) and counter is None:
             return raw
-    return _ObservedStream(raw, call)
+    return _get_observed_stream_class()(raw, call)
 
 
 def _is_responses_stream(raw: Any) -> bool:
-    if raw is None or isinstance(raw, (BaseModel, Mapping, str, bytes)):
+    if raw is None or isinstance(raw, (Mapping, str, bytes)):
+        return False
+    pydantic_mod = sys.modules.get("pydantic")
+    base_model = getattr(pydantic_mod, "BaseModel", None) if pydantic_mod is not None else None
+    if isinstance(base_model, type) and isinstance(raw, base_model):
         return False
     if hasattr(raw, "output") and hasattr(raw, "status"):
         return False
@@ -539,6 +583,8 @@ def _collect_responses_sync(raw: Any) -> Any:
 
 
 async def _collect_responses_async(raw: Any) -> Any:
+    import asyncio
+
     if not _is_responses_stream(raw):
         return raw
     call = _call.get()
@@ -586,10 +632,16 @@ async def _collect_responses_async(raw: Any) -> Any:
     return _merge_stream_hidden_params(raw, completed)
 
 
-class StreamingLLM(UnifiedLLM):
+class _StreamingLLMImpl(_UnifiedLLMBase):
     """Delegate parsing to NOOA, enabling its streaming transport only in scope."""
 
     def __init__(self, inner: Any) -> None:
+        from noah_code import nooa_compat
+        from noah_code.nooa_compat import (
+            install_completion_stream_observer,
+            install_responses_stream_observer,
+        )
+
         self._inner = inner
         self._stream_options_disabled = False
         nooa_compat.init_llm_wrapper(self, inner)
@@ -631,6 +683,8 @@ class StreamingLLM(UnifiedLLM):
             if has_custom_base and not model_name.lower().startswith(("ollama/", "ollama_chat/"))
             else None
         )
+        from noah_code.model_catalog import resolve_model_capabilities
+
         return resolve_model_capabilities(
             model_name, provider_id=provider_hint
         ).supports_stream_options
@@ -648,6 +702,9 @@ class StreamingLLM(UnifiedLLM):
             finally:
                 _call.reset(token)
             return
+
+        import asyncio
+        from uuid import uuid4
 
         kwargs["stream"] = True
         injected_stream_options = False
@@ -680,6 +737,8 @@ class StreamingLLM(UnifiedLLM):
     async def _acall_once(
         self, messages: list[dict], tools: Any = None, output_model: Any = None, **kwargs: Any
     ) -> Any:
+        import asyncio
+
         call_kwargs = dict(kwargs)
         with self._scope(call_kwargs) as (call, injected_stream_options):
             try:
@@ -763,13 +822,54 @@ class StreamingLLM(UnifiedLLM):
         return getattr(self._inner, name)
 
 
+def _get_streaming_llm_class() -> type[Any]:
+    cached = globals().get("StreamingLLM")
+    if cached is not None:
+        return cached
+    with _LAZY_CLASS_LOCK:
+        cached = globals().get("StreamingLLM")
+        if cached is not None:
+            return cached
+        from nooa.unifiedllm.unifiedllm import UnifiedLLM
+
+        class StreamingLLM(_StreamingLLMImpl, UnifiedLLM):
+            """Delegate parsing to NOOA, enabling its streaming transport only in scope."""
+
+        StreamingLLM.__module__ = __name__
+        StreamingLLM.__qualname__ = "StreamingLLM"
+        globals()["StreamingLLM"] = StreamingLLM
+        return StreamingLLM
+
+
+if TYPE_CHECKING:
+
+    class _ObservedStream(_ObservedStreamImpl):
+        pass
+
+    class StreamingLLM(_StreamingLLMImpl):
+        pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "StreamingLLM":
+        return _get_streaming_llm_class()
+    if name == "_ObservedStream":
+        return _get_observed_stream_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def with_model_streaming(client: Any) -> Any:
     """Wrap supported NOOA clients; preserve unsupported/test clients unchanged."""
 
-    if isinstance(client, StreamingLLM):
+    if isinstance(client, _StreamingLLMImpl):
+        return client
+    existing = globals().get("StreamingLLM")
+    if existing is not None and isinstance(client, existing):
+        return client
+    if "nooa.unifiedllm" not in sys.modules:
         return client
     from nooa.unifiedllm import CompletionClient, ResponsesClient
 
     if isinstance(client, (CompletionClient, ResponsesClient)):
-        return StreamingLLM(client)
+        return _get_streaming_llm_class()(client)
     return client

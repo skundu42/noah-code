@@ -8,18 +8,16 @@ OTLP events, and a final exporter-side privacy/size guard.
 from __future__ import annotations
 
 import contextlib
-import io
 import os
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit, urlunsplit
 
 from noah_code import __version__
-from noah_code.redaction import redact_secrets
 
 if TYPE_CHECKING:
     from noah_code.config import TracingConfig
@@ -99,6 +97,8 @@ def _is_content_attribute(name: str) -> bool:
 
 def _bounded_value(value: Any, limit: int) -> Any:
     if isinstance(value, str):
+        from noah_code.redaction import redact_secrets
+
         cleaned = redact_secrets(value)
         return cleaned if len(cleaned) <= limit else cleaned[: max(limit - 1, 0)] + "…"
     if isinstance(value, tuple):
@@ -344,6 +344,8 @@ def resolve_otlp_target(
 
 def _signal_endpoint(base: str, signal: str) -> str:
     """Turn an OTLP/HTTP base endpoint into a signal-specific endpoint."""
+
+    from urllib.parse import urlsplit, urlunsplit
 
     parsed = urlsplit(base)
     path = parsed.path.rstrip("/")
@@ -865,11 +867,11 @@ def _extract_harness_metrics(metrics: Any) -> dict[str, Any]:
     totals = _empty_harness_totals()
     if metrics is None:
         return totals
-    try:
-        from nooa.runtime.harness_metrics import HarnessMetrics
-    except ImportError:
+    harness_mod = sys.modules.get("nooa.runtime.harness_metrics")
+    if harness_mod is None:
         return totals
-    if not isinstance(metrics, HarnessMetrics):
+    harness_cls = getattr(harness_mod, "HarnessMetrics", None)
+    if not isinstance(harness_cls, type) or not isinstance(metrics, harness_cls):
         return totals
 
     totals["length_recoveries"] = int(getattr(metrics, "length_continuation_count", 0) or 0)
@@ -901,10 +903,10 @@ def _extract_harness_metrics(metrics: Any) -> dict[str, Any]:
     # Read registered extensions read-only from `_extensions` so inspecting never mutates `metrics`.
     extensions = getattr(metrics, "_extensions", {})
     if isinstance(extensions, Mapping):
-        with contextlib.suppress(ImportError):
-            from nooa.runtime.media_recovery import MediaHarnessMetrics
-
-            media_ext = extensions.get(MediaHarnessMetrics)
+        media_mod = sys.modules.get("nooa.runtime.media_recovery")
+        media_cls = getattr(media_mod, "MediaHarnessMetrics", None) if media_mod is not None else None
+        if media_cls is not None:
+            media_ext = extensions.get(media_cls)
             if media_ext is not None:
                 rejected = list(getattr(media_ext, "rejected_retries", ()) or ())
                 collapses = list(getattr(media_ext, "image_limit_collapses", ()) or ())
@@ -914,10 +916,10 @@ def _extract_harness_metrics(metrics: Any) -> dict[str, Any]:
                 totals["media_image_limit_events_collapsed"] = int(
                     getattr(media_ext, "image_limit_events_collapsed", 0) or 0
                 )
-        with contextlib.suppress(ImportError):
-            from nooa.mcp.metrics import McpHarnessMetrics
-
-            mcp_ext = extensions.get(McpHarnessMetrics)
+        mcp_mod = sys.modules.get("nooa.mcp.metrics")
+        mcp_cls = getattr(mcp_mod, "McpHarnessMetrics", None) if mcp_mod is not None else None
+        if mcp_cls is not None:
+            mcp_ext = extensions.get(mcp_cls)
             if mcp_ext is not None:
                 calls = [str(call) for call in (getattr(mcp_ext, "result_errors", ()) or ())]
                 totals["mcp_result_errors"] = len(calls)
@@ -1312,18 +1314,35 @@ def setup_agent_telemetry(
     if not config.enabled:
         return telemetry
 
+    otlp_enabled = _otlp_configured(config)
+    jsonl_active = bool(config.jsonl_enabled and jsonl_dir)
+    if not jsonl_active and not otlp_enabled:
+        with _ROUTER_LOCK:
+            _LAST_OTLP_STATUS.update(
+                {
+                    "otlp_endpoint": None,
+                    "otlp_endpoints": {},
+                    "otlp_reachable": None,
+                    "otlp_upgraded_to_https": False,
+                }
+            )
+        content_status = "bounded" if config.capture_content else "off"
+        telemetry.info = f"disabled; content={content_status}"
+        return telemetry
+
     try:
+        import io
+
         from nooa.tracing import enable_tracing, exporters, set_session
 
         set_session(session_id)
         destinations: list[str] = []
         span_exporters: list[Any] = []
-        if config.jsonl_enabled and jsonl_dir:
+        if jsonl_active and jsonl_dir:
             local = exporters.jsonl(trace_dir=jsonl_dir)
             span_exporters.append(_filtered_exporter(local, config))
             destinations.append(f"jsonl={jsonl_dir}/{session_id}.jsonl")
 
-        otlp_enabled = _otlp_configured(config)
         if otlp_enabled:
             (
                 primary_otlp,

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any
 
-import yaml
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -274,6 +272,8 @@ def format_providers(active_model: str = "") -> str:
 
 
 def nooa_model_config_path(*, home: Path | None = None) -> Path:
+    from pathlib import Path
+
     return (home or Path.home()).expanduser() / ".config" / "nooa" / "llm_config.yaml"
 
 
@@ -286,6 +286,8 @@ def _validate_alias(alias: str) -> str:
 
 def validate_provider_base_url(base_url: str) -> str:
     """Validate an endpoint without allowing credentials in persisted URLs."""
+
+    from urllib.parse import urlparse
 
     selected = base_url.strip().rstrip("/")
     if any(character.isspace() or ord(character) < 32 for character in selected):
@@ -321,6 +323,11 @@ def save_custom_openai_provider(
     client_type: str = "completion",
 ) -> Path:
     """Save a secret-free NOOA alias for an OpenAI-compatible endpoint."""
+
+    import tempfile
+    from pathlib import Path
+
+    import yaml
 
     selected_alias = _validate_alias(alias)
     selected_model = model.strip()

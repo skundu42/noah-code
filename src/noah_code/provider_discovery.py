@@ -9,8 +9,6 @@ LiteLLM + curated catalog without leaking credentials or response bodies.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
 import re
 import time
@@ -18,18 +16,21 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, distribution
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
-from noah_code.credentials import provider_api_key
-from noah_code.model_catalog import register_runtime_model_capabilities
-from noah_code.providers import (
-    provider_preset,
-    validate_api_key_env,
-    validate_provider_base_url,
-)
+
+def _httpx() -> Any:
+    """Return a monkeypatched module-level ``httpx`` or import it lazily."""
+
+    override = globals().get("httpx")
+    if override is not None:
+        return override
+    import httpx
+
+    return httpx
 
 _MAX_RESPONSE_BYTES = 1_000_000
 _OPENROUTER_MAX_RESPONSE_BYTES = 5_000_000
@@ -118,6 +119,9 @@ def clear_ollama_show_cache() -> None:
 def _bundled_catalog() -> dict[str, Any]:
     """Read the pinned package's fallback data plus Noah's curated coding catalog."""
 
+    import json
+    from importlib.metadata import PackageNotFoundError, distribution
+
     from noah_code.model_catalog import curated_catalog_overlay
 
     payload: dict[str, Any] = {}
@@ -161,6 +165,8 @@ def catalog_models(provider: str) -> tuple[ModelInfo, ...]:
     if provider in {"custom", "ollama", "azure", "bedrock", "codex", *_LOCAL_RUNTIME_MAP}:
         # Installed tags and cloud deployment identifiers are user-specific.
         return ()
+    from noah_code.providers import provider_preset
+
     prefix = provider_preset(provider).prefix
     limit = _OPENROUTER_MAX_MODELS if provider == "openrouter" else _MAX_MODELS
     models: dict[str, ModelInfo] = {}
@@ -216,6 +222,10 @@ async def _fetch_inventory(
     extra_headers: Mapping[str, str] | None = None,
     allow_list_payload: bool = False,
 ) -> dict[str, Any] | list[Any]:
+    import asyncio
+    import json
+
+    httpx_mod = _httpx()
     headers: dict[str, str] = {"Accept": "application/json"}
     if extra_headers:
         for key, value in extra_headers.items():
@@ -225,7 +235,7 @@ async def _fetch_inventory(
         _validate_header_secret(api_key)
         headers.setdefault("Authorization", f"Bearer {api_key}")
     async with asyncio.timeout(timeout):
-        async with httpx.AsyncClient(
+        async with httpx_mod.AsyncClient(
             timeout=timeout, follow_redirects=False, transport=transport, trust_env=False
         ) as client:
             async with client.stream("GET", url, headers=headers) as response:
@@ -365,6 +375,8 @@ def _parse_ollama_show(model_id: str, payload: Mapping[str, Any]) -> OllamaModel
 
 
 def _register_ollama_details(details: OllamaModelDetails) -> None:
+    from noah_code.model_catalog import register_runtime_model_capabilities
+
     media: tuple[str, ...] = ("image",) if details.supports_vision else ()
     register_runtime_model_capabilities(
         f"ollama/{details.model}",
@@ -393,6 +405,8 @@ async def probe_ollama_model_details(
 
     if not _valid_model_id(model_id) or timeout <= 0:
         return None
+    from noah_code.providers import validate_provider_base_url
+
     try:
         endpoint = validate_provider_base_url(
             base_url or os.environ.get("OLLAMA_API_BASE") or "http://localhost:11434"
@@ -407,10 +421,14 @@ async def probe_ollama_model_details(
         _register_ollama_details(cached)
         return cached
 
+    import asyncio
+    import json
+
+    httpx_mod = _httpx()
     url = f"{endpoint_root}/api/show"
     try:
         async with asyncio.timeout(timeout):
-            async with httpx.AsyncClient(
+            async with httpx_mod.AsyncClient(
                 timeout=timeout, follow_redirects=False, transport=transport, trust_env=False
             ) as client:
                 async with client.stream(
@@ -427,7 +445,7 @@ async def probe_ollama_model_details(
                             return None
                         body.extend(chunk)
         payload = json.loads(body)
-    except (TimeoutError, httpx.HTTPError, ValueError, UnicodeError, OSError):
+    except (TimeoutError, httpx_mod.HTTPError, ValueError, UnicodeError, OSError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -465,6 +483,8 @@ async def _enrich_ollama_models(
 ) -> dict[str, OllamaModelDetails]:
     if not entries or timeout <= 0:
         return {}
+    import asyncio
+
     semaphore = asyncio.Semaphore(_OLLAMA_SHOW_CONCURRENCY)
     results: dict[str, OllamaModelDetails] = {}
 
@@ -508,6 +528,12 @@ async def detect_local_runtimes(
     if not 0 < timeout <= 30:
         raise ValueError("discovery timeout must be greater than zero and at most 30 seconds")
 
+    import asyncio
+
+    from noah_code.model_catalog import register_runtime_model_capabilities
+    from noah_code.providers import validate_provider_base_url
+
+    httpx_mod = _httpx()
     probe_targets: list[tuple[str, str, str]] = (
         list(candidates)
         if candidates is not None
@@ -527,7 +553,7 @@ async def detect_local_runtimes(
                 transport=transport,
                 max_bytes=_MAX_RESPONSE_BYTES,
             )
-        except (ValueError, TimeoutError, httpx.HTTPError, _DiscoveryError, OSError):
+        except (ValueError, TimeoutError, httpx_mod.HTTPError, _DiscoveryError, OSError):
             return None
         if not isinstance(payload, dict):
             return None
@@ -625,6 +651,8 @@ _CLOUD_ENDPOINTS: dict[str, _CloudEndpointSpec] = {
 def _cloud_auth_for_provider(provider: str) -> tuple[str | None, dict[str, str]]:
     """Return ``(bearer_api_key, extra_headers)`` for a supported cloud provider."""
 
+    from noah_code.credentials import provider_api_key
+
     if provider == "anthropic":
         key = provider_api_key("anthropic")
         if key:
@@ -712,6 +740,15 @@ async def discover_models(
             "Models reported by Codex; usage counts toward your account limits.",
         )
 
+    import asyncio
+
+    from noah_code.model_catalog import register_runtime_model_capabilities
+    from noah_code.providers import (
+        provider_preset,
+        validate_api_key_env,
+        validate_provider_base_url,
+    )
+
     catalog = await asyncio.to_thread(catalog_models, provider)
     url: str | None = None
     api_key: str | None = None
@@ -785,6 +822,7 @@ async def discover_models(
         )
         return ModelDiscoveryResult(catalog, "catalog", message)
 
+    httpx_mod = _httpx()
     started_at = time.monotonic()
     try:
         payload = await _fetch_inventory(
@@ -981,9 +1019,9 @@ async def discover_models(
                 else "No models were returned; check account access or enter a model manually."
             )
         return ModelDiscoveryResult(result, "endpoint", message)
-    except (TimeoutError, httpx.TimeoutException):
+    except (TimeoutError, httpx_mod.TimeoutException):
         message = "Model discovery timed out; check the endpoint or enter a model manually."
-    except httpx.HTTPError:
+    except httpx_mod.HTTPError:
         message = "Could not connect to the model-list endpoint; check its URL, TLS certificate, and running service."
     except _DiscoveryError as exc:
         message = str(exc)

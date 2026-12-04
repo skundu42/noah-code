@@ -8,12 +8,10 @@ entry.
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 from dataclasses import dataclass
 from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, distribution
 from typing import Any, Literal
 
 ClientType = Literal["chat", "responses"]
@@ -533,6 +531,9 @@ def _lookup_runtime_metadata(
 @lru_cache(maxsize=1)
 def _litellm_backup_catalog() -> dict[str, dict[str, Any]]:
     """Load LiteLLM's static backup metadata table once without network calls."""
+
+    import json
+    from importlib.metadata import PackageNotFoundError, distribution
 
     try:
         path = distribution("litellm").locate_file(

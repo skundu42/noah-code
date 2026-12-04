@@ -2,43 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import json
+import importlib
 import os
 import sys
-from dataclasses import asdict, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 import click
 
 from noah_code import __version__
-from noah_code.config import (
-    ConfigError,
-    NoahCodeConfig,
-    config_sources,
-    load_config,
-    save_user_default_model,
-    save_user_permission_mode,
-    save_user_reasoning_effort,
-    user_default_model,
-    user_permission_mode,
-)
-from noah_code.permission_modes import PERMISSION_MODES, permission_mode_flags
-from noah_code.redaction import safe_error_message
-from noah_code.sessions import SessionError, SessionStore
-from noah_code.updates import (
-    UpdateError,
-    _acquire_auto_update_lock,
-    _release_auto_update_lock,
-    check_for_update,
-    maybe_auto_update,
-    maybe_check_for_update,
-    upgrade,
-)
-from noah_code.workspace import WorkspaceError, open_workspace
 
 if TYPE_CHECKING:
     from noah_code.host import AgentHost
@@ -50,19 +21,43 @@ EXIT_SIGINT = 130
 
 _AUTO_UPDATE_CHECKED = False
 
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "AgentHost": ("noah_code.host", "AgentHost"),
+    "HostResult": ("noah_code.host", "HostResult"),
+    "ConsoleUI": ("noah_code.ui.console", "ConsoleUI"),
+    "ConfigError": ("noah_code.config", "ConfigError"),
+    "NoahCodeConfig": ("noah_code.config", "NoahCodeConfig"),
+    "config_sources": ("noah_code.config", "config_sources"),
+    "load_config": ("noah_code.config", "load_config"),
+    "save_user_default_model": ("noah_code.config", "save_user_default_model"),
+    "save_user_permission_mode": ("noah_code.config", "save_user_permission_mode"),
+    "save_user_reasoning_effort": ("noah_code.config", "save_user_reasoning_effort"),
+    "user_default_model": ("noah_code.config", "user_default_model"),
+    "user_permission_mode": ("noah_code.config", "user_permission_mode"),
+    "PERMISSION_MODES": ("noah_code.permission_modes", "PERMISSION_MODES"),
+    "permission_mode_flags": ("noah_code.permission_modes", "permission_mode_flags"),
+    "safe_error_message": ("noah_code.redaction", "safe_error_message"),
+    "SessionError": ("noah_code.sessions", "SessionError"),
+    "SessionStore": ("noah_code.sessions", "SessionStore"),
+    "UpdateError": ("noah_code.updates", "UpdateError"),
+    "_acquire_auto_update_lock": ("noah_code.updates", "_acquire_auto_update_lock"),
+    "_release_auto_update_lock": ("noah_code.updates", "_release_auto_update_lock"),
+    "check_for_update": ("noah_code.updates", "check_for_update"),
+    "maybe_auto_update": ("noah_code.updates", "maybe_auto_update"),
+    "maybe_check_for_update": ("noah_code.updates", "maybe_check_for_update"),
+    "upgrade": ("noah_code.updates", "upgrade"),
+    "WorkspaceError": ("noah_code.workspace", "WorkspaceError"),
+    "open_workspace": ("noah_code.workspace", "open_workspace"),
+}
+
 
 def __getattr__(name: str) -> Any:
-    if name in {"AgentHost", "HostResult"}:
-        from noah_code.host import AgentHost, HostResult
-
-        globals()["AgentHost"] = AgentHost
-        globals()["HostResult"] = HostResult
-        return globals()[name]
-    if name == "ConsoleUI":
-        from noah_code.ui.console import ConsoleUI
-
-        globals()["ConsoleUI"] = ConsoleUI
-        return ConsoleUI
+    target = _LAZY_IMPORTS.get(name)
+    if target is not None:
+        module_name, attr_name = target
+        value = getattr(importlib.import_module(module_name), attr_name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -70,7 +65,15 @@ def _lazy_symbol(name: str) -> Any:
     return getattr(sys.modules[__name__], name)
 
 
+def _cli_dep(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
+
+
 def _run_async(coro):  # noqa: ANN001
+    import asyncio
+
+    from noah_code.config import ConfigError
+
     try:
         return asyncio.run(coro)
     except KeyboardInterrupt:
@@ -152,7 +155,7 @@ def _cli_overrides(
     if reasoning_effort:
         overrides["reasoning_effort"] = reasoning_effort
     if permission_choice is not None:
-        overrides.update(permission_mode_flags(permission_choice))
+        overrides.update(_cli_dep("permission_mode_flags")(permission_choice))
     if max_iterations is not None:
         overrides["max_iterations"] = max_iterations
     if mode:
@@ -166,35 +169,38 @@ def _cli_overrides(
 
 def _configure_first_run_permissions() -> str:
     """Choose and save a permission default separately from the model provider."""
+    permission_modes = _cli_dep("PERMISSION_MODES")
     click.secho("Noah Code · permission mode", fg="bright_blue", bold=True, err=True)
-    for option in PERMISSION_MODES:
+    for option in permission_modes:
         click.echo(f"  {option.key} · {option.label}: {option.description}", err=True)
     click.echo("Saved for future launches; override with --permissions MODE.", err=True)
     selected = click.prompt(
-        "Default permission mode", type=click.Choice([option.key for option in PERMISSION_MODES]),
+        "Default permission mode", type=click.Choice([option.key for option in permission_modes]),
         default="normal", show_default=True, err=True,
     )
-    path = save_user_permission_mode(selected)
+    path = _cli_dep("save_user_permission_mode")(selected)
     click.echo(f"Saved {selected} permission mode in {path}.", err=True)
     return selected
 
 
 def _configure_first_run_model(model_override: str | None) -> str | None:
+    import asyncio
+
     return asyncio.run(_configure_first_run_model_async(model_override))
 
 
 async def _configure_first_run_model_async(model_override: str | None) -> str | None:
     """Prompt once for a cross-repository default before an interactive launch."""
 
-    if user_default_model() is not None:
+    if _cli_dep("user_default_model")() is not None:
         return model_override
 
     if model_override is not None:
-        path = save_user_default_model(model_override)
+        path = _cli_dep("save_user_default_model")(model_override)
         click.echo(f"Saved {model_override} as the default model in {path}.", err=True)
         return model_override
 
-    suggested = os.environ.get("NOAH_CODE_MODEL") or NoahCodeConfig().model
+    suggested = os.environ.get("NOAH_CODE_MODEL") or _cli_dep("NoahCodeConfig")().model
     click.secho("Noah Code · first-run model setup", fg="bright_blue", bold=True, err=True)
     click.echo(
         "Choose the model Noah Code should use by default in every repository.",
@@ -224,7 +230,7 @@ async def _configure_first_run_model_async(model_override: str | None) -> str | 
         try:
             if selected == "codex" or selected.startswith("codex/"):
                 selected = await _select_codex_model(None if selected == "codex" else selected)
-            path = save_user_default_model(selected)
+            path = _cli_dep("save_user_default_model")(selected)
         except ValueError as exc:
             click.echo(f"Invalid model: {exc}", err=True)
             continue
@@ -376,6 +382,9 @@ async def _run_transport(
     restrict_workspace: bool = False,
     **options: Any,
 ) -> int:
+    import contextlib
+
+    from noah_code.redaction import safe_error_message
     from noah_code.service import AgentService, ServiceError, serve_http
 
     try:
@@ -428,6 +437,8 @@ def browser_group() -> None:
 def browser_setup_cmd(browser: str, headed: bool, name: str) -> None:
     """Save the isolated Playwright MCP preset in user configuration."""
     from noah_code.browser import configure_browser
+    from noah_code.config import ConfigError
+    from noah_code.redaction import safe_error_message
 
     try:
         path = configure_browser(name=name, browser=browser, headless=not headed)
@@ -448,7 +459,10 @@ def mcp_group() -> None:
 @click.argument("path", required=False, type=click.Path())
 def mcp_list_cmd(path: str | None) -> None:
     """List configured MCP servers and detected external configs."""
+    from noah_code.config import ConfigError, load_config
     from noah_code.mcp_setup import discover_external_mcp_servers, list_mcp_servers
+    from noah_code.redaction import safe_error_message
+    from noah_code.workspace import WorkspaceError, open_workspace
 
     try:
         workspace = open_workspace(path)
@@ -501,6 +515,7 @@ def mcp_add_cmd(tokens: tuple[str, ...]) -> None:
         parse_mcp_add_target,
         save_user_mcp_server,
     )
+    from noah_code.redaction import safe_error_message
 
     try:
         if len(tokens) == 1 and tokens[0].strip().lower() in {p.key for p in MCP_PRESETS}:
@@ -531,6 +546,7 @@ def mcp_add_cmd(tokens: tuple[str, ...]) -> None:
 def mcp_preset_cmd(key: str) -> None:
     """Install a built-in MCP preset by key (see `noah mcp presets`)."""
     from noah_code.mcp_setup import get_mcp_preset, save_user_mcp_server
+    from noah_code.redaction import safe_error_message
 
     try:
         preset = get_mcp_preset(key)
@@ -550,6 +566,7 @@ def mcp_preset_cmd(key: str) -> None:
 def mcp_import_cmd(names: tuple[str, ...]) -> None:
     """Import MCP servers from Claude Code, Claude Desktop, and Cursor."""
     from noah_code.mcp_setup import discover_external_mcp_servers, save_user_mcp_server
+    from noah_code.redaction import safe_error_message
 
     try:
         discovered = discover_external_mcp_servers()
@@ -584,6 +601,7 @@ def mcp_import_cmd(names: tuple[str, ...]) -> None:
 def mcp_remove_cmd(name: str) -> None:
     """Remove an MCP server from user configuration."""
     from noah_code.mcp_setup import remove_user_mcp_server
+    from noah_code.redaction import safe_error_message
 
     try:
         removed = remove_user_mcp_server(name)
@@ -665,8 +683,12 @@ def checkpoints_group() -> None:
 def checkpoints_list(session_id: str | None, path: str | None, opt_path: str | None) -> None:
     """List git worktree checkpoints for a session."""
 
+    from pathlib import Path
+
     from noah_code.checkpoints import CheckpointError, CheckpointManager
-    from noah_code.sessions import SessionStore
+    from noah_code.config import ConfigError, load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
 
     effective_path = opt_path or path
     if effective_path is None and session_id is not None and (
@@ -715,6 +737,9 @@ def checkpoints_restore(ref: str, path: str | None) -> None:
         CheckpointManager,
         session_id_from_checkpoint_ref,
     )
+    from noah_code.config import ConfigError, load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
 
     try:
         workspace = open_workspace(path)
@@ -744,6 +769,10 @@ def sessions_group() -> None:
 @sessions_group.command("list")
 @click.argument("path", required=False, type=click.Path())
 def sessions_list(path: str | None) -> None:
+    from noah_code.config import ConfigError, load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
+
     try:
         workspace = open_workspace(path)
         config = load_config(workspace.root)
@@ -763,6 +792,10 @@ def sessions_list(path: str | None) -> None:
 @click.argument("path", required=False, type=click.Path())
 @click.option("-C", "--path", "opt_path", type=click.Path(), default=None, help="Workspace path")
 def sessions_show(session_id: str, path: str | None, opt_path: str | None) -> None:
+    from noah_code.config import ConfigError, load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
+
     try:
         workspace = open_workspace(opt_path or path)
         config = load_config(workspace.root)
@@ -779,6 +812,10 @@ def sessions_show(session_id: str, path: str | None, opt_path: str | None) -> No
 @click.argument("path", required=False, type=click.Path())
 @click.option("-C", "--path", "opt_path", type=click.Path(), default=None, help="Workspace path")
 def sessions_delete(session_id: str, path: str | None, opt_path: str | None) -> None:
+    from noah_code.config import ConfigError, load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
+
     try:
         workspace = open_workspace(opt_path or path)
         config = load_config(workspace.root)
@@ -791,6 +828,8 @@ def sessions_delete(session_id: str, path: str | None, opt_path: str | None) -> 
 
 
 def _worktree_manager(path: str | None):
+    from noah_code.config import load_config
+    from noah_code.workspace import open_workspace
     from noah_code.worktree import WorktreeManager, worktree_storage_root
 
     workspace = open_workspace(path)
@@ -809,6 +848,8 @@ def worktree_group() -> None:
 def worktree_create(name: str | None, path: str | None) -> None:
     """Create a linked worktree copy. Does not start a session."""
 
+    from noah_code.config import ConfigError
+    from noah_code.workspace import WorkspaceError
     from noah_code.worktree import WorktreeError
 
     try:
@@ -822,6 +863,8 @@ def worktree_create(name: str | None, path: str | None) -> None:
 @worktree_group.command("list")
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def worktree_list(path: str | None) -> None:
+    from noah_code.config import ConfigError
+    from noah_code.workspace import WorkspaceError
     from noah_code.worktree import WorktreeError
 
     try:
@@ -840,6 +883,10 @@ def worktree_list(path: str | None) -> None:
 @click.argument("name")
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def worktree_remove(name: str, path: str | None) -> None:
+    from pathlib import Path
+
+    from noah_code.config import ConfigError
+    from noah_code.workspace import WorkspaceError
     from noah_code.worktree import WorktreeError
 
     try:
@@ -858,6 +905,7 @@ def worktree_remove(name: str, path: str | None) -> None:
 
 def _github_manager(path: str | None):
     from noah_code.github import GithubManager
+    from noah_code.workspace import open_workspace
 
     workspace = open_workspace(path)
     return GithubManager(workspace.root)
@@ -872,6 +920,7 @@ def pr_group() -> None:
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def pr_list(path: str | None) -> None:
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         rows = _github_manager(path).list()
@@ -890,6 +939,7 @@ def pr_list(path: str | None) -> None:
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def pr_view(number: int | None, path: str | None) -> None:
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         click.echo(_github_manager(path).view(number))
@@ -907,6 +957,7 @@ def pr_create(title: str | None, body: str, base: str | None, path: str | None) 
     """Push HEAD and open a pull request. Does not start a session."""
 
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         info = _github_manager(path).create(title, body, base)
@@ -920,6 +971,7 @@ def pr_create(title: str | None, body: str, base: str | None, path: str | None) 
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def pr_push(path: str | None) -> None:
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         click.echo(_github_manager(path).push())
@@ -935,6 +987,7 @@ def pr_checkout(number: int, path: str | None) -> None:
     """Fetch a pull request as pr/N. Does not start a session."""
 
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         branch = _github_manager(path).checkout(number)
@@ -950,6 +1003,7 @@ def pr_checkout(number: int, path: str | None) -> None:
 @click.option("-C", "--path", "path", type=click.Path(), default=None)
 def pr_comment(number: int, body: str, path: str | None) -> None:
     from noah_code.github import GithubError
+    from noah_code.workspace import WorkspaceError
 
     try:
         click.echo(_github_manager(path).comment(number, body))
@@ -962,6 +1016,9 @@ def pr_comment(number: int, body: str, path: str | None) -> None:
 @click.argument("path", required=False, type=click.Path())
 def doctor(path: str | None) -> None:
     """Diagnostics for workspace, config, and model resolution."""
+    from noah_code.config import ConfigError, config_sources, load_config
+    from noah_code.workspace import WorkspaceError, open_workspace
+
     try:
         workspace = open_workspace(path)
     except WorkspaceError as exc:
@@ -1034,6 +1091,8 @@ def config_cmd(
 ) -> None:
     """Show resolved configuration."""
     from noah_code.commands import config_json
+    from noah_code.config import ConfigError, load_config
+    from noah_code.workspace import WorkspaceError, open_workspace
 
     overrides = _cli_overrides(
         model=model,
@@ -1063,16 +1122,19 @@ def providers_group() -> None:
 def providers_list() -> None:
     """Show popular providers and whether their credential environment is ready."""
 
+    from noah_code.config import ConfigError
     from noah_code.providers import format_providers
 
     try:
-        click.echo(format_providers(user_default_model() or ""))
+        click.echo(format_providers(_cli_dep("user_default_model")() or ""))
     except ConfigError as exc:
         click.echo(f"error: {exc}", err=True)
         raise SystemExit(EXIT_CONFIG) from exc
 
 
 async def _connect_codex_account(*, device_code: bool = False) -> None:
+    import asyncio
+
     from noah_code.codex_account import CodexLogin
 
     async with CodexLogin(method="device" if device_code else "browser") as login:
@@ -1123,9 +1185,14 @@ async def _select_codex_model(model: str | None = None, *, device_code: bool = F
 @click.option("--model", default=None, help="Codex model to save as the default; prompts if omitted")
 def providers_login(provider: str, device_code: bool, model: str | None) -> None:
     """Connect a Codex account and save an account model as the default."""
+    import asyncio
+
+    from noah_code.config import ConfigError
+    from noah_code.redaction import safe_error_message
+
     try:
         selected = asyncio.run(_select_codex_model(model, device_code=device_code))
-        path = save_user_default_model(selected)
+        path = _cli_dep("save_user_default_model")(selected)
     except ConfigError as exc:
         click.echo(f"error: {safe_error_message(exc)}", err=True)
         raise SystemExit(EXIT_CONFIG) from exc
@@ -1187,11 +1254,13 @@ def providers_add(
 ) -> None:
     """Configure a provider using account sign-in or environment credentials."""
 
+    from noah_code.config import ConfigError
     from noah_code.providers import (
         provider_preset,
         resolve_provider_model,
         save_custom_openai_provider,
     )
+    from noah_code.redaction import safe_error_message
 
     try:
         if provider == "custom":
@@ -1221,6 +1290,8 @@ def providers_add(
             preset = provider_preset(provider)
             selected_model = resolve_provider_model(provider, model)
             if provider == "codex":
+                import asyncio
+
                 asyncio.run(_connect_codex_account())
             click.echo(f"provider: {preset.label}")
             click.echo(f"model: {selected_model}")
@@ -1238,9 +1309,9 @@ def providers_add(
                     + "; values are never printed or stored"
                 )
         if set_default:
-            path = save_user_default_model(selected_model)
+            path = _cli_dep("save_user_default_model")(selected_model)
             if reasoning_effort is not None:
-                save_user_reasoning_effort(reasoning_effort)
+                _cli_dep("save_user_reasoning_effort")(reasoning_effort)
             click.echo(f"default model saved in {path}")
             if reasoning_effort is not None:
                 click.echo(f"reasoning effort: {reasoning_effort}")
@@ -1261,8 +1332,10 @@ def providers_add(
 @click.option("--force", is_flag=True, help="Run the package upgrade even if already current")
 def update_cmd(check_only: bool, force: bool) -> None:
     """Check for and install the latest noah-code release."""
+    from noah_code.updates import UpdateError
+
     try:
-        status = check_for_update()
+        status = _cli_dep("check_for_update")()
         if not status.available and not force:
             click.echo(f"noah-code {status.current} is up to date")
             return
@@ -1272,13 +1345,13 @@ def update_cmd(check_only: bool, force: bool) -> None:
             else:
                 click.echo(f"noah-code {status.current} is up to date")
             return
-        lock = _acquire_auto_update_lock()
+        lock = _cli_dep("_acquire_auto_update_lock")()
         if lock is None:
             raise UpdateError("another noah-code update is already in progress")
         try:
-            click.echo(upgrade())
+            click.echo(_cli_dep("upgrade")())
         finally:
-            _release_auto_update_lock(lock)
+            _cli_dep("_release_auto_update_lock")(lock)
         click.echo(f"noah-code update complete; latest release is {status.latest}")
     except UpdateError as exc:
         click.echo(f"update failed: {exc}", err=True)
@@ -1286,12 +1359,14 @@ def update_cmd(check_only: bool, force: bool) -> None:
 
 
 async def _maybe_auto_update(config: Any) -> bool:
+    import asyncio
+
     global _AUTO_UPDATE_CHECKED
     if _AUTO_UPDATE_CHECKED or not config.updates.auto_install:
         return False
     _AUTO_UPDATE_CHECKED = True
     message = await asyncio.to_thread(
-        maybe_auto_update,
+        _cli_dep("maybe_auto_update"),
         interval_hours=config.updates.interval_hours,
         timeout=config.updates.check_timeout_seconds,
     )
@@ -1303,6 +1378,7 @@ async def _maybe_auto_update(config: Any) -> bool:
 
 async def _maybe_update_notice(config: Any) -> None:
     """Print an update notice without installing; used by non-interactive runs."""
+    import asyncio
 
     global _AUTO_UPDATE_CHECKED
     if _AUTO_UPDATE_CHECKED or not config.updates.auto_install:
@@ -1310,7 +1386,7 @@ async def _maybe_update_notice(config: Any) -> None:
     _AUTO_UPDATE_CHECKED = True
     try:
         status = await asyncio.to_thread(
-            maybe_check_for_update,
+            _cli_dep("maybe_check_for_update"),
             interval_hours=config.updates.interval_hours,
             timeout=config.updates.check_timeout_seconds,
         )
@@ -1340,6 +1416,10 @@ async def _prepare(
     allow_auto_install: bool = True,
     permissions: str | None = None,
 ):
+    from noah_code.config import load_config
+    from noah_code.sessions import SessionError, SessionStore
+    from noah_code.workspace import WorkspaceError, open_workspace
+
     overrides = _cli_overrides(
         model=model,
         reasoning_effort=reasoning_effort,
@@ -1415,8 +1495,15 @@ async def _interactive(
     permissions: str | None = None,
     resume_picker: bool = False,
 ) -> int:
+    import asyncio
+
+    from noah_code.config import ConfigError, NoahCodeConfig, load_config
+    from noah_code.permission_modes import permission_mode_flags
+    from noah_code.redaction import safe_error_message
+    from noah_code.sessions import SessionError
+
     permission_choice = _permission_override(auto, yolo, permissions)
-    first_run = user_default_model() is None
+    first_run = _cli_dep("user_default_model")() is None
     frontend: Literal["tui", "console"] | None = "console" if use_console else None
     prepared, code = await _prepare(
         path=path,
@@ -1474,7 +1561,7 @@ async def _interactive(
         meta is None and not (continue_session or session_id)
         and permission_choice is None
         and not os.environ.get("NOAH_CODE_AUTO")
-        and user_permission_mode() is None
+        and _cli_dep("user_permission_mode")() is None
     )
     if permission_setup_required and not use_tui:
         try:
@@ -1570,6 +1657,10 @@ async def _interactive(
 
 
 def _parse_attach_endpoint(url: str) -> tuple[str, int, bool, str]:
+    from urllib.parse import urlsplit
+
+    from noah_code.config import ConfigError
+
     parsed = urlsplit(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
@@ -1594,6 +1685,10 @@ async def _http_service_json(
     target: str,
     payload: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    import asyncio
+    import contextlib
+    import json
+
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else b""
     reader, writer = await asyncio.open_connection(host, port, ssl=use_tls or None)
     try:
@@ -1635,7 +1730,15 @@ async def _run_attached(
     yolo: bool,
     json_output: bool,
 ) -> int:
+    import asyncio
+    import contextlib
+    import json
+    from dataclasses import asdict
+
+    from noah_code.config import ConfigError
     from noah_code.events import HostEvent, HostEventKind
+    from noah_code.redaction import safe_error_message
+    from noah_code.workspace import WorkspaceError, open_workspace
 
     host_result_cls = _lazy_symbol("HostResult")
     console_ui_cls = _lazy_symbol("ConsoleUI")
@@ -1877,6 +1980,14 @@ async def _run_session(
             yolo=yolo,
             json_output=json_output,
         )
+
+    import asyncio
+    import contextlib
+    import json
+    from dataclasses import asdict, replace
+
+    from noah_code.config import ConfigError
+    from noah_code.redaction import safe_error_message
 
     agent_host_cls = _lazy_symbol("AgentHost")
     host_result_cls = _lazy_symbol("HostResult")

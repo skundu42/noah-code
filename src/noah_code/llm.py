@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import email.utils
-import inspect
 import logging
 import math
 import os
 import random
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from nooa.unifiedllm.unifiedllm import UnifiedLLM
+if TYPE_CHECKING:
+    from nooa.unifiedllm.unifiedllm import UnifiedLLM as _UnifiedLLMBase
 
-from noah_code import nooa_compat
-from noah_code.config import REASONING_EFFORTS, RetryConfig
-from noah_code.model_catalog import ModelCapabilities, resolve_model_capabilities
+    from noah_code.config import RetryConfig
+    from noah_code.model_catalog import ModelCapabilities
+else:
+    _UnifiedLLMBase = object
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,18 @@ _REPLY_CAP_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _DEFAULT_MEDIA_RECOVERY_ATTEMPTS = 3
 _MEDIA_KINDS: tuple[str, ...] = ("image", "audio", "video", "pdf")
 _attempt_client: ContextVar[Any] = ContextVar("noah_resilient_attempt_client", default=None)
+_RESILIENT_CLASS_LOCK = threading.Lock()
+
+
+def _litellm() -> Any:
+    """Return a monkeypatched module-level ``litellm`` or import it lazily."""
+
+    override = globals().get("litellm")
+    if override is not None:
+        return override
+    import litellm
+
+    return litellm
 
 
 def _adapt_reasoning_effort(normalized: str, supported: tuple[str, ...]) -> str | None:
@@ -72,6 +84,8 @@ def reasoning_overrides(
     enforced when needed.
     """
 
+    from noah_code.config import REASONING_EFFORTS
+
     normalized = (effort or "default").strip().lower()
     if normalized not in REASONING_EFFORTS:
         raise ValueError(
@@ -81,6 +95,8 @@ def reasoning_overrides(
         return {}
     if model is None and provider_id is None and capabilities is None:
         return {"reasoning_effort": normalized}
+
+    from noah_code.model_catalog import resolve_model_capabilities
 
     caps = capabilities or resolve_model_capabilities(model or "", provider_id=provider_id)
     if not caps.supports_reasoning:
@@ -125,12 +141,12 @@ def get_llm_client(name: str, **overrides: Any) -> Any:
     # during some successful OpenRouter capability probes. Keep real
     # exceptions intact while preventing that debug-only output from corrupting
     # Noah's console and Textual renderers.
-    import litellm
-
-    litellm.suppress_debug_info = True
+    _litellm().suppress_debug_info = True
 
     from nooa.unifiedllm import get_llm_client as nooa_get_llm_client
     from nooa.unifiedllm import get_registry_config
+
+    from noah_code.model_catalog import resolve_model_capabilities
 
     config = get_registry_config(name)
     if config.get("noah_no_auth") is True:
@@ -305,7 +321,7 @@ def is_transient_llm_error(exc: BaseException) -> bool:
 
     if unsupported_attachment_format(exc):
         return False
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+    if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     status = _extract_status_code(exc)
     if status is not None:
@@ -374,6 +390,8 @@ def _disable_inner_retries(client: Any) -> None:
 
 
 async def _aclose_client_tree(client: Any, seen: set[int]) -> None:
+    import inspect
+
     current = client
     while current is not None and id(current) not in seen:
         seen.add(id(current))
@@ -395,6 +413,8 @@ async def _aclose_client_tree(client: Any, seen: set[int]) -> None:
 
 
 def _close_client_tree(client: Any, seen: set[int]) -> None:
+    import inspect
+
     current = client
     while current is not None and id(current) not in seen:
         seen.add(id(current))
@@ -411,7 +431,7 @@ def _close_client_tree(client: Any, seen: set[int]) -> None:
         current = getattr(current, "_inner", None)
 
 
-class ResilientLLM(UnifiedLLM):
+class _ResilientLLMImpl(_UnifiedLLMBase):
     """Provider-aware retries, sticky circuit-breaker cooldown, and ordered failover.
 
     Model calls are side-effect free from Noah's perspective, so a failure
@@ -431,6 +451,8 @@ class ResilientLLM(UnifiedLLM):
         cooldown_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        from noah_code import nooa_compat
+
         self._clients = (primary, *fallbacks)
         for wrapped in self._clients:
             _disable_inner_retries(wrapped)
@@ -500,6 +522,8 @@ class ResilientLLM(UnifiedLLM):
 
     @property
     def capabilities(self) -> ModelCapabilities | None:
+        from noah_code.model_catalog import ModelCapabilities
+
         caps = (
             getattr(self.active_client, "_model_capabilities", None)
             or getattr(self.active_client, "capabilities", None)
@@ -554,6 +578,8 @@ class ResilientLLM(UnifiedLLM):
         output_model: Any = None,
         **kwargs: Any,
     ) -> Any:
+        import asyncio
+
         last_error: BaseException | None = None
         call_kwargs = dict(kwargs)
         call_kwargs.setdefault("timeout", self._config.request_timeout_seconds)
@@ -743,6 +769,42 @@ class ResilientLLM(UnifiedLLM):
         return getattr(self.active_client, name)
 
 
+def _get_resilient_llm_class() -> type[Any]:
+    cached = globals().get("ResilientLLM")
+    if cached is not None:
+        return cached
+    with _RESILIENT_CLASS_LOCK:
+        cached = globals().get("ResilientLLM")
+        if cached is not None:
+            return cached
+        from nooa.unifiedllm.unifiedllm import UnifiedLLM
+
+        class ResilientLLM(_ResilientLLMImpl, UnifiedLLM):
+            """Provider-aware retries, sticky circuit-breaker cooldown, and ordered failover.
+
+            Model calls are side-effect free from Noah's perspective, so a failure
+            before a valid response may be retried. Tool calls emitted by a successful
+            response are outside this wrapper and are never replayed here.
+            """
+
+        ResilientLLM.__module__ = __name__
+        ResilientLLM.__qualname__ = "ResilientLLM"
+        globals()["ResilientLLM"] = ResilientLLM
+        return ResilientLLM
+
+
+if TYPE_CHECKING:
+
+    class ResilientLLM(_ResilientLLMImpl):
+        pass
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ResilientLLM":
+        return _get_resilient_llm_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _lookup_retry_after(headers: Any) -> Any:
     if isinstance(headers, Mapping):
         direct = headers.get("retry-after")
@@ -776,6 +838,8 @@ def _retry_after_seconds(exc: BaseException, *, now: datetime | None = None) -> 
     except (TypeError, ValueError):
         pass
     if isinstance(raw, str):
+        import email.utils
+
         try:
             parsed = email.utils.parsedate_to_datetime(raw.strip())
         except (TypeError, ValueError, IndexError, OverflowError):

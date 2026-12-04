@@ -2,26 +2,24 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import inspect
-import json
 import os
 import re
-import shlex
-import tempfile
+import sys
 import threading
 import types
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, Literal
 
-from noah_code.approvals import ApprovalBroker
-from noah_code.config import NoahCodeConfig
-from noah_code.permissions import PermissionCategory, PermissionEngine
+if TYPE_CHECKING:
+    import asyncio
+
+    from noah_code.approvals import ApprovalBroker
+    from noah_code.config import NoahCodeConfig
+    from noah_code.permissions import PermissionEngine
 
 _RESERVED_AGENT_ATTRS = frozenset(
     {
@@ -143,17 +141,17 @@ def is_mcp_tool_error(exc: BaseException) -> bool:
     """
 
     mcp_tool_error_cls: type[BaseException] | None = None
-    with suppress(ImportError, AttributeError):
-        from nooa.mcp.tool import MCPToolError
-
-        if isinstance(MCPToolError, type) and issubclass(MCPToolError, BaseException):
-            mcp_tool_error_cls = MCPToolError
+    mcp_tool_mod = sys.modules.get("nooa.mcp.tool")
+    if mcp_tool_mod is not None:
+        candidate = getattr(mcp_tool_mod, "MCPToolError", None)
+        if isinstance(candidate, type) and issubclass(candidate, BaseException):
+            mcp_tool_error_cls = candidate
     if mcp_tool_error_cls is None:
-        with suppress(ImportError, AttributeError):
-            from nooa.mcp import MCPToolError as _MCPToolError
-
-            if isinstance(_MCPToolError, type) and issubclass(_MCPToolError, BaseException):
-                mcp_tool_error_cls = _MCPToolError
+        mcp_mod = sys.modules.get("nooa.mcp")
+        if mcp_mod is not None:
+            candidate = getattr(mcp_mod, "MCPToolError", None)
+            if isinstance(candidate, type) and issubclass(candidate, BaseException):
+                mcp_tool_error_cls = candidate
 
     for item in _iter_exception_chain(exc):
         if mcp_tool_error_cls is not None and isinstance(item, mcp_tool_error_cls):
@@ -181,6 +179,8 @@ def format_mcp_result_preview(value: Any, *, max_chars: int = 200) -> str:
     if value is None:
         return ""
     if isinstance(value, dict):
+        import json
+
         try:
             raw = json.dumps(
                 value,
@@ -192,6 +192,8 @@ def format_mcp_result_preview(value: Any, *, max_chars: int = 200) -> str:
         except Exception:  # noqa: BLE001
             raw = str(value)
     elif isinstance(value, list | tuple):
+        import json
+
         try:
             raw = json.dumps(
                 list(value),
@@ -280,15 +282,19 @@ def reset_mcp_health_registry() -> None:
 def _read_nooa_mcp_result_errors() -> list[str]:
     """Read live NOOA ``McpHarnessMetrics.result_errors`` without mutating metrics state."""
 
-    try:
-        from nooa.mcp.metrics import McpHarnessMetrics
-        from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
-    except ImportError:
+    metrics_mod = sys.modules.get("nooa.mcp.metrics")
+    harness_mod = sys.modules.get("nooa.runtime.harness_metrics")
+    if metrics_mod is None or harness_mod is None:
+        return []
+    mcp_metrics_cls = getattr(metrics_mod, "McpHarnessMetrics", None)
+    harness_cls = getattr(harness_mod, "HarnessMetrics", None)
+    get_harness_metrics = getattr(harness_mod, "get_harness_metrics", None)
+    if mcp_metrics_cls is None or not isinstance(harness_cls, type) or not callable(get_harness_metrics):
         return []
     hm = get_harness_metrics()
-    if not isinstance(hm, HarnessMetrics):
+    if not isinstance(hm, harness_cls):
         return []
-    ext = getattr(hm, "_extensions", {}).get(McpHarnessMetrics)
+    ext = getattr(hm, "_extensions", {}).get(mcp_metrics_cls)
     if ext is None:
         return []
     raw = getattr(ext, "result_errors", ())
@@ -397,6 +403,8 @@ class _PersistentStdioSession:
     def __init__(
         self, connect_factory: Callable[[], AbstractAsyncContextManager[Any]]
     ) -> None:
+        import asyncio
+
         self._connect_factory = connect_factory
         self._lock = asyncio.Lock()
         self._runner_task: asyncio.Task[None] | None = None
@@ -423,6 +431,8 @@ class _PersistentStdioSession:
         ready: asyncio.Future[Any],
         stop_event: asyncio.Event,
     ) -> None:
+        import asyncio
+
         try:
             async with self._connect_factory() as session:
                 if not ready.done():
@@ -435,6 +445,8 @@ class _PersistentStdioSession:
                 raise
 
     async def _ensure_session_locked(self) -> Any:
+        import asyncio
+
         if self.is_connected and self._ready is not None:
             return self._ready.result()
         await self._teardown_locked()
@@ -452,6 +464,8 @@ class _PersistentStdioSession:
             raise
 
     async def _teardown_locked(self) -> None:
+        import asyncio
+
         task = self._runner_task
         stop_event = self._stop_event
         self._runner_task = None
@@ -490,6 +504,8 @@ class _PersistentStdioSession:
 
 
 def _install_persistent_stdio_pool(tool: Any) -> _PersistentStdioSession | None:
+    import inspect
+
     client = getattr(tool, "_client", None)
     if client is None or getattr(client, "transport", None) != "stdio":
         return None
@@ -539,6 +555,8 @@ async def close_mcp_servers(agent: Any) -> None:
                 pools.append(pool)
 
     if pools:
+        import asyncio
+
         await asyncio.gather(*(pool.aclose() for pool in pools), return_exceptions=True)
 
     health_map = getattr(agent, "_mcp_health", None)
@@ -574,6 +592,8 @@ class MCPPreset:
 
     def to_spec(self) -> dict[str, Any]:
         if self.transport == "stdio":
+            import shlex
+
             parts = shlex.split(self.target)
             return {
                 "command": parts[0],
@@ -704,6 +724,8 @@ def get_mcp_preset(key: str) -> MCPPreset:
 
 def parse_mcp_add_target(tokens: list[str] | tuple[str, ...]) -> tuple[str, str, str]:
     """Parse ``[stdio|http] NAME TARGET...`` or shorthand ``NAME URL_OR_CMD...``."""
+
+    import shlex
 
     parts = [part for part in tokens if part]
     if len(parts) < 2:
@@ -846,6 +868,8 @@ def load_mcp_servers(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     """Merge Claude/Cursor-style JSON, untrusted session requests, and trusted Noah config."""
 
+    import json
+
     servers: dict[str, dict[str, Any]] = {}
     sources: dict[str, str] = {}
     if isinstance(extra_servers, dict):
@@ -902,6 +926,10 @@ def save_user_mcp_server(
 ) -> Path:
     """Persist one server in a portable ``mcpServers`` JSON file."""
 
+    import json
+    import tempfile
+    from urllib.parse import urlparse
+
     clean_name = name.strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean_name):
         raise ValueError("server name must use letters, numbers, '.', '_' or '-'")
@@ -950,6 +978,9 @@ def save_user_mcp_server(
 def remove_user_mcp_server(name: str, *, home: Path | None = None) -> bool:
     """Remove ``name`` from the user's ``~/.config/noah-code/mcp.json`` if present."""
 
+    import json
+    import tempfile
+
     clean_name = name.strip()
     if not clean_name:
         return False
@@ -989,6 +1020,9 @@ def discover_external_mcp_servers(
     *, home: Path | None = None
 ) -> dict[str, tuple[dict[str, Any], str]]:
     """Inspect Claude Code, Claude Desktop, and Cursor user MCP configs safely."""
+
+    import json
+    from urllib.parse import urlparse
 
     user_home = _resolve_user_home(home)
     candidates: tuple[tuple[Path, str, bool], ...] = (
@@ -1053,6 +1087,10 @@ async def attach_mcp_server(
     startup: bool = False,
 ) -> str:
     """Permission-check and attach a single configured MCP server."""
+
+    import asyncio
+
+    from noah_code.permissions import PermissionCategory
 
     if trusted:
         decision = engine.decide(PermissionCategory.MCP, name, tool="mcp")
