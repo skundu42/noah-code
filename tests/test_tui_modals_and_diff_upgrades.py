@@ -45,8 +45,11 @@ from noah_code.tools.workspace_tools import WorkspaceTools
 from noah_code.ui import modals
 from noah_code.ui.diff_screen import DiffReviewScreen, _diff_renderable, extract_patch_hunks
 from noah_code.ui.modals import (
+    ActionStatic,
     ActivityHistoryScreen,
     ActivityRecord,
+    ApprovalModal,
+    CodexLoginScreen,
     ConfirmationModal,
     ContextVisibilityScreen,
     QuestionModal,
@@ -56,6 +59,7 @@ from noah_code.ui.modals import (
     TranscriptEntry,
     WorkLedgerScreen,
     _role_renderable,
+    _stylize_file_refs,
     extract_fenced_code_blocks,
     get_registered_code_block,
     get_registered_file_ref,
@@ -1054,3 +1058,216 @@ async def test_question_tools_multi_select_and_modal_space_toggle_and_descriptio
 
 async def _push_and_collect(app: NoahCodeApp, modal: QuestionModal, sink: list[QuestionAnswer | None]) -> None:
     sink.append(await app.push_screen_wait(modal))
+
+
+def test_stylize_file_refs_and_summary_markdown_avoid_underlines() -> None:
+    for theme_name in ("tokyo-night", "daylight"):
+        palette = THEMES[theme_name]
+        line = Text("✓ Edited src/noah_code/ui/modals.py:42 cleanly", style=palette.muted)
+        _stylize_file_refs(line, palette)
+        console = Console(width=100, color_system="truecolor")
+        segs = list(line.render(console))
+        assert all(not (seg.style and seg.style.underline is True) for seg in segs)
+        ref_seg = next(seg for seg in segs if "src/noah_code/ui/modals.py:42" in seg.text)
+        assert ref_seg.style is not None
+        assert ref_seg.style.underline is False
+        assert ref_seg.style.color is not None and ref_seg.style.color.triplet is not None
+        assert ref_seg.style.color.triplet.hex.lower() == palette.accent.lower()
+        assert str(ref_seg.style.meta.get("@click", "")).startswith("app.open_file_id('")
+
+        summary_group = _role_renderable(
+            TranscriptEntry(
+                "SUMMARY",
+                "# Summary\n\n## Details\n\nCheck `token()` and [link](https://example.com).",
+                markdown=True,
+            ),
+            palette,
+        )
+        summary_segs = list(console.render(summary_group))
+        assert all(not (seg.style and seg.style.underline is True) for seg in summary_segs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("theme_name", ["tokyo-night", "daylight"])
+async def test_action_static_richlog_and_modals_have_zero_underlines_and_themed_light_widgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    theme_name: str,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from rich.style import Style
+    from textual.widgets import Button, Link
+
+    from noah_code.approvals import ApprovalRequest
+    from noah_code.permissions import PermissionDecision
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    palette = THEMES[theme_name]
+
+    # Standalone unmounted ActionStatic / SelectableRichLog never crash on hover style lookup.
+    assert ActionStatic().link_style.underline is False
+    assert ActionStatic().link_style_hover.underline is False
+    assert SelectableRichLog().link_style.underline is False
+    assert SelectableRichLog().link_style_hover.underline is False
+
+    host = _fake_host(tmp_path)
+    host.config.ui.theme = theme_name
+    host.agent.lsp.document_symbols = AsyncMock(return_value="")
+    host.diff_diagnostics = AsyncMock()
+    host.agent.git._review_signature = AsyncMock(return_value="rev-1")
+
+    app = NoahCodeApp(host, TextualUI())
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+
+        # 1. ActionStatic preserves span colors and removes underlines at rest and on hover.
+        action = ActionStatic(
+            Text.assemble(
+                (
+                    " F9 ",
+                    Style(
+                        color=palette.accent,
+                        bgcolor=palette.raised,
+                        bold=True,
+                        meta={"@click": "app.team_setup"},
+                    ),
+                ),
+                (" Start a team", Style(color=palette.text, meta={"@click": "app.team_setup"})),
+            ),
+            id="verify-action-static",
+        )
+        await app.mount(action)
+        await pilot.pause()
+        rest_segs = [
+            seg
+            for strip in action.render_lines(action.region.reset_offset)
+            for seg in strip
+            if seg.text.strip()
+        ]
+        assert rest_segs
+        assert all(not (seg.style and seg.style.underline is True) for seg in rest_segs)
+        key_seg = next(seg for seg in rest_segs if "F9" in seg.text)
+        assert key_seg.style is not None and key_seg.style.color is not None
+        assert key_seg.style.color.triplet is not None
+        assert key_seg.style.color.triplet.hex.lower() == palette.accent.lower()
+
+        await pilot.hover(action, offset=(1, 0))
+        await pilot.pause()
+        hover_segs = [
+            seg
+            for strip in action.render_lines(action.region.reset_offset)
+            for seg in strip
+            if seg.text.strip()
+        ]
+        assert all(not (seg.style and seg.style.underline is True) for seg in hover_segs)
+
+        # 2. SelectableRichLog renders H1/H2/links/Copy #1/file refs with zero underlines.
+        conv = app.query_one("#conversation", SelectableRichLog)
+        conv.styles.display = "block"
+        conv.write(
+            _role_renderable(
+                TranscriptEntry(
+                    "NOAH",
+                    "# Heading\n\n## Sub\n\nRead [docs](https://example.com) and `code()`.\n\n"
+                    "```python\nvalue = 1\n```",
+                    markdown=True,
+                ),
+                palette,
+            ),
+            expand=True,
+        )
+        conv.write(
+            _role_renderable(
+                TranscriptEntry("ACTIVITY", "✓ Read src/noah_code/ui/modals.py:88"),
+                palette,
+            ),
+            expand=True,
+        )
+        await pilot.pause()
+        for row_idx in range(len(conv.lines)):
+            strip = conv.render_line(row_idx)
+            assert all(not (seg.style and seg.style.underline is True) for seg in strip)
+
+        # 3. DiffReviewScreen Input & OptionList bind cleanly to theme canvas/text (no black box in daylight).
+        diff_item = DiffFile(
+            "mod.py",
+            "unstaged",
+            "modified",
+            additions=1,
+            deletions=1,
+            patch="--- a/mod.py\n+++ b/mod.py\n@@ -1 +1 @@\n-old\n+new\n",
+            loaded=True,
+            revision="rev-1",
+        )
+        diff_screen = DiffReviewScreen(host, DiffReview([diff_item]))
+        await app.push_screen(diff_screen)
+        await pilot.pause()
+        diff_filter = diff_screen.query_one("#diff-filter", Input)
+        assert diff_filter.styles.background.hex.lower() == palette.canvas.lower()
+        assert diff_filter.styles.color.hex.lower() == palette.text.lower()
+        diff_filter.focus()
+        await pilot.pause()
+        assert diff_filter.styles.background.hex.lower() == palette.canvas.lower()
+        await app.pop_screen()
+
+        # 4. ApprovalModal buttons use theme tokens, height 3, and zero reverse focus styling.
+        req = ApprovalRequest(
+            "req-1",
+            PermissionDecision(
+                category="bash",
+                target="pytest -q",
+                action="ask",
+                matching_rule=None,
+                reason="needs approval",
+                remember_pattern="pytest -q",
+            ),
+            0.0,
+            MagicMock(),
+        )
+        approval = ApprovalModal(req)
+        await app.push_screen(approval)
+        await pilot.pause()
+        btn_once = approval.query_one("#once", Button)
+        btn_session = approval.query_one("#session", Button)
+        btn_reject = approval.query_one("#reject", Button)
+        btn_toggle = approval.query_one("#approval-toggle", Button)
+        assert btn_once.styles.background.hex.lower() == palette.accent.lower()
+        assert btn_session.styles.background.hex.lower() == palette.raised.lower()
+        assert btn_session.styles.color.hex.lower() == palette.text.lower()
+        assert btn_reject.styles.background.hex.lower() == palette.error.lower()
+        assert not btn_reject.styles.text_style.reverse
+        assert btn_once.region.height == btn_session.region.height == btn_reject.region.height == 3
+        btn_session.focus()
+        await pilot.pause()
+        assert btn_session.styles.background.hex.lower() == palette.accent.lower()
+        assert btn_session.styles.color.hex.lower() == palette.canvas.lower()
+        assert not btn_session.styles.text_style.reverse
+        btn_toggle.focus()
+        await pilot.pause()
+        assert btn_toggle.styles.background.hex.lower() == palette.raised.lower()
+        assert btn_toggle.styles.color.hex.lower() == palette.accent.lower()
+        assert not btn_toggle.styles.text_style.reverse
+        await app.pop_screen()
+
+        # 5. CodexLoginScreen Link removes Textual's default underline.
+        class _IdleLogin:
+            async def __aenter__(self) -> _IdleLogin:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def start(self) -> Any:
+                return SimpleNamespace(url="https://example.com/auth", code="")
+
+            async def wait(self) -> None:
+                await asyncio.sleep(5)
+
+        host.codex_login.return_value = _IdleLogin()
+        login_screen = CodexLoginScreen(host)
+        await app.push_screen(login_screen)
+        await pilot.pause()
+        login_link = login_screen.query_one("#codex-login-link", Link)
+        assert not login_link.styles.text_style.underline
+        await app.pop_screen()

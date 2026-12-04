@@ -16,17 +16,18 @@ import hashlib
 import inspect
 import re
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 from rich import box
-from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
-from rich.markdown import Markdown
+from rich.console import Console, ConsoleOptions, Group, JustifyMethod, RenderableType, RenderResult
+from rich.markdown import Heading, Markdown, MarkdownElement
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
+from rich.theme import Theme
 from textual.strip import Strip
 
 from noah_code.themes import THEMES, ThemePalette
@@ -79,6 +80,115 @@ def _resolve_palette(palette: ThemePalette | None) -> ThemePalette:
     return palette or THEMES["atom-one-dark"]
 
 
+def build_markdown_theme(palette: ThemePalette | None = None) -> Theme:
+    """Build a theme-aware Rich Markdown ``Theme`` with zero underlines or neon clashes."""
+
+    resolved = _resolve_palette(palette)
+    return Theme(
+        {
+            "markdown.h1": Style(color=resolved.accent, bold=True, underline=False),
+            "markdown.h1.border": Style(color=resolved.border),
+            "markdown.h2": Style(color=resolved.text, bold=True, underline=False),
+            "markdown.h3": Style(color=resolved.accent, bold=False, underline=False),
+            "markdown.h4": Style(color=resolved.text, bold=False, italic=True, underline=False),
+            "markdown.h5": Style(color=resolved.muted, bold=True, underline=False),
+            "markdown.h6": Style(color=resolved.muted, italic=True, underline=False),
+            "markdown.h7": Style(color=resolved.muted, italic=True, underline=False),
+            "markdown.code": Style(
+                color=resolved.accent,
+                bgcolor=resolved.raised,
+                underline=False,
+            ),
+            "markdown.code_block": Style(
+                color=resolved.accent,
+                bgcolor=resolved.raised,
+                underline=False,
+            ),
+            "markdown.link": Style(color=resolved.accent, bold=False, underline=False),
+            "markdown.link_url": Style(color=resolved.muted, underline=False),
+            "markdown.block_quote": Style(color=resolved.muted, italic=True),
+            "markdown.hr": Style(color=resolved.border),
+            "markdown.item.bullet": Style(color=resolved.accent, bold=True),
+            "markdown.item.number": Style(color=resolved.accent, bold=True),
+            "markdown.list": Style(color=resolved.accent),
+            "markdown.kbd": Style(
+                color=resolved.accent,
+                bgcolor=resolved.raised,
+                bold=True,
+            ),
+            "markdown.table.border": Style(color=resolved.border),
+            "markdown.table.header": Style(color=resolved.accent, bold=True),
+        }
+    )
+
+
+class LeftHeading(Heading):
+    """Markdown heading element that keeps H1–H6 left-aligned instead of centering H1."""
+
+    LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {
+        "h1": "left",
+        "h2": "left",
+        "h3": "left",
+        "h4": "left",
+        "h5": "left",
+        "h6": "left",
+    }
+
+
+class NoahMarkdown(Markdown):
+    """Theme-aware Rich ``Markdown`` with left-aligned headings and zero underlines."""
+
+    elements: ClassVar[dict[str, type[MarkdownElement]]] = {
+        **Markdown.elements,
+        "heading_open": LeftHeading,
+    }
+
+    def __init__(
+        self,
+        markup: str,
+        code_theme: str | None = None,
+        justify: JustifyMethod | None = None,
+        style: str | Style | None = None,
+        hyperlinks: bool = True,
+        inline_code_lexer: str | None = None,
+        inline_code_theme: str | None = None,
+        *,
+        palette: ThemePalette | None = None,
+    ) -> None:
+        resolved = _resolve_palette(palette)
+        self._noah_palette = resolved
+        self._noah_theme = build_markdown_theme(resolved)
+        super().__init__(
+            markup,
+            code_theme=code_theme or resolved.code_theme,
+            justify=justify,
+            style=resolved.text if style is None else style,
+            hyperlinks=hyperlinks,
+            inline_code_lexer=inline_code_lexer,
+            inline_code_theme=inline_code_theme,
+        )
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        theme = self._noah_theme
+        if self.hyperlinks:
+            # Rich uses ``markdown.link_url`` for visible link text when hyperlinks=True;
+            # keep visible link labels accent-colored with zero underline.
+            theme = Theme(
+                {
+                    **theme.styles,
+                    "markdown.link_url": Style(
+                        color=self._noah_palette.accent,
+                        bold=False,
+                        underline=False,
+                    ),
+                }
+            )
+        with console.use_theme(theme):
+            yield from super().__rich_console__(console, options)
+
+
 def _count_diff_changes(raw_lines: list[str]) -> tuple[int, int]:
     added = 0
     removed = 0
@@ -124,6 +234,7 @@ def render_inline_edit_diff(
             title=header,
             title_align="left",
             box=box.ROUNDED,
+            style=Style(bgcolor=resolved.surface),
             border_style=resolved.border,
             padding=(0, 1),
             expand=True,
@@ -174,6 +285,7 @@ def render_inline_edit_diff(
         title=header,
         title_align="left",
         box=box.ROUNDED,
+        style=Style(bgcolor=resolved.surface),
         border_style=resolved.border,
         padding=(0, 1),
         expand=True,
@@ -215,6 +327,7 @@ def render_reasoning_panel(
         title=title,
         title_align="left",
         box=box.ROUNDED,
+        style=Style(bgcolor=resolved.surface),
         border_style=resolved.border,
         padding=(0, 1),
         expand=True,
@@ -306,8 +419,9 @@ def render_markdown_with_code_headers(
     for kind, lang, body in segments:
         if kind == "prose":
             renderables.append(
-                Markdown(
+                NoahMarkdown(
                     body,
+                    palette=resolved,
                     code_theme=resolved.code_theme,
                     hyperlinks=True,
                     style=resolved.text,
@@ -333,22 +447,27 @@ def render_markdown_with_code_headers(
             )
         )
 
-        header = Text(no_wrap=True)
+        header = Text(no_wrap=True, overflow="ellipsis")
         header.append(
-            f" {lang} · {line_count} {unit} · ",
+            f" {lang} · {line_count} {unit} ·",
             style=Style(color=resolved.muted, bgcolor=resolved.raised),
         )
         header.append(
-            f"Copy #{block_index}",
+            f" Copy #{block_index} ",
             style=Style(
                 color=resolved.accent,
-                bgcolor=resolved.raised,
+                bgcolor=resolved.surface,
                 bold=True,
-                underline=True,
+                underline=False,
                 meta={"@click": f"app.copy_code_id('{block_id}')"},
             ),
         )
-        header.append(" ", style=Style(bgcolor=resolved.raised))
+        header_bar = Padding(
+            header,
+            (0, 0),
+            style=Style(bgcolor=resolved.raised),
+            expand=True,
+        )
 
         syntax = Syntax(
             body,
@@ -358,7 +477,7 @@ def render_markdown_with_code_headers(
             word_wrap=False,
             padding=(0, 1),
         )
-        renderables.append(Group(header, syntax))
+        renderables.append(Group(header_bar, syntax))
 
     if not renderables:
         renderables.append(Text("", style=resolved.text))

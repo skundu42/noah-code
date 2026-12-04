@@ -357,22 +357,28 @@ class CommandPaletteModal(ModalScreen[PaletteItem | None]):
         max-height: 92%;
         padding: 1 2;
         background: $surface;
-        border: round $primary;
+        color: $foreground;
+        border: round $panel;
     }
 
     CommandPaletteModal #palette-title {
         height: 1;
+        margin-bottom: 1;
         color: $accent;
         text-style: bold;
     }
 
     CommandPaletteModal #palette-filter {
         margin: 0 0 1 0;
+        background: $background;
+        color: $foreground;
+        border: round $panel;
     }
 
     CommandPaletteModal #palette-list {
         height: 1fr;
         background: $background;
+        color: $foreground;
         border: none;
     }
 
@@ -448,9 +454,9 @@ class CommandPaletteModal(ModalScreen[PaletteItem | None]):
         return self._option_index_to_item.get(highlighted)
 
     def _format_header(self, category: str, count: int, width: int, pal: ThemePalette) -> Text:
-        title = f"── {category.upper()} ({count}) "
-        fill = "─" * max(2, width - Text(title).cell_len)
-        header = Text(f"{title}{fill}", style=Style(color=pal.muted, bold=True), no_wrap=True)
+        header = Text(no_wrap=True)
+        header.append(f" {category.upper()}", style=Style(color=pal.muted, bold=True))
+        header.append(f"  {count}", style=Style(color=pal.muted, dim=True))
         header.truncate(width, overflow="crop")
         return header
 

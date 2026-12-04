@@ -301,22 +301,28 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
         max-height: 92%;
         padding: 1 2;
         background: $surface;
-        border: round $primary;
+        color: $foreground;
+        border: round $panel;
     }
 
     QuickModelPickerModal #model-picker-title {
         height: 1;
+        margin-bottom: 1;
         color: $accent;
         text-style: bold;
     }
 
     QuickModelPickerModal #model-picker-filter {
         margin: 0 0 1 0;
+        background: $background;
+        color: $foreground;
+        border: round $panel;
     }
 
     QuickModelPickerModal #model-picker-list {
         height: 1fr;
         background: $background;
+        color: $foreground;
         border: none;
     }
 
@@ -469,10 +475,13 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
     def _format_section_header(
         self, section: str, count: int, width: int, pal: ThemePalette
     ) -> Text:
-        prefix = "★ " if section == "Favorites" else ""
-        title = f"── {prefix}{section.upper()} ({count}) "
-        fill = "─" * max(2, width - Text(title).cell_len)
-        header = Text(f"{title}{fill}", style=Style(color=pal.muted, bold=True), no_wrap=True)
+        header = Text(no_wrap=True)
+        if section == "Favorites":
+            header.append(" ★ ", style=Style(color=pal.warning, bold=True))
+            header.append(section.upper(), style=Style(color=pal.muted, bold=True))
+        else:
+            header.append(f" {section.upper()}", style=Style(color=pal.muted, bold=True))
+        header.append(f"  {count}", style=Style(color=pal.muted, dim=True))
         header.truncate(width, overflow="crop")
         return header
 

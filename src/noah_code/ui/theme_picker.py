@@ -91,17 +91,22 @@ class ThemePickerModal(ModalScreen[str | None]):
         max-height: 92%;
         padding: 1 2;
         background: $surface;
-        border: round $primary;
+        color: $foreground;
+        border: round $panel;
     }
 
     ThemePickerModal #theme-picker-title {
         height: 1;
+        margin-bottom: 1;
         color: $accent;
         text-style: bold;
     }
 
     ThemePickerModal #theme-picker-filter {
         margin: 0 0 1 0;
+        background: $background;
+        color: $foreground;
+        border: round $panel;
     }
 
     ThemePickerModal #theme-picker-preview {
@@ -113,6 +118,7 @@ class ThemePickerModal(ModalScreen[str | None]):
     ThemePickerModal #theme-picker-list {
         height: 1fr;
         background: $background;
+        color: $foreground;
         border: none;
     }
 

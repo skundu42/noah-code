@@ -9,10 +9,164 @@ Screen {
     }
 }
 
+* {
+    link-style: none;
+    link-style-hover: bold;
+    link-color: $nc-accent;
+    link-color-hover: $nc-accent;
+    link-background: transparent;
+    link-background-hover: $nc-raised;
+}
+
+Input {
+    background: $nc-canvas;
+    color: $nc-text;
+    border: round $nc-border;
+    background-tint: transparent;
+}
+
+Input:focus {
+    background: $nc-canvas;
+    color: $nc-text;
+    border: round $nc-accent;
+    background-tint: transparent;
+}
+
+Input > .input--placeholder,
+Input > .input--suggestion {
+    color: $nc-muted;
+}
+
+Input > .input--cursor {
+    background: $nc-accent;
+    color: $nc-canvas;
+    text-style: none;
+}
+
+Input > .input--selection {
+    background: $nc-accent;
+    color: $nc-canvas;
+}
+
+Button {
+    background: $nc-raised;
+    color: $nc-text;
+    border: none;
+    height: 1;
+    min-width: 10;
+    padding: 0 2;
+    text-style: bold;
+    tint: transparent;
+    background-tint: transparent;
+}
+
+Button:hover {
+    background: $nc-border;
+    color: $nc-text;
+    border: none;
+    text-style: bold;
+}
+
+Button:focus {
+    background: $nc-accent;
+    color: $nc-canvas;
+    border: none;
+    background-tint: transparent;
+    text-style: bold;
+}
+
+Button.-active {
+    border: none;
+    tint: transparent;
+}
+
+Button.-primary {
+    background: $nc-accent;
+    color: $nc-canvas;
+    border: none;
+}
+
+Button.-primary:hover,
+Button.-primary:focus {
+    background: $nc-accent;
+    color: $nc-canvas;
+    border: none;
+    background-tint: transparent;
+    text-style: bold;
+}
+
+Button.-error {
+    background: $nc-error;
+    color: $nc-canvas;
+    border: none;
+}
+
+Button.-error:hover,
+Button.-error:focus {
+    background: $nc-error;
+    color: $nc-canvas;
+    border: none;
+    background-tint: transparent;
+    text-style: bold;
+}
+
+Button:disabled {
+    background: $nc-surface;
+    color: $nc-muted;
+    border: none;
+    text-opacity: 0.7;
+}
+
+OptionList {
+    background: $nc-canvas;
+    color: $nc-text;
+    border: none;
+    background-tint: transparent;
+}
+
+OptionList:focus {
+    background: $nc-canvas;
+    color: $nc-text;
+    border: none;
+    background-tint: transparent;
+}
+
+OptionList > .option-list--option-hover {
+    background: $nc-surface;
+}
+
+OptionList > .option-list--option-highlighted,
+OptionList:focus > .option-list--option-highlighted {
+    background: $nc-raised;
+    color: $nc-text;
+    text-style: bold;
+}
+
+OptionList > .option-list--option-disabled {
+    color: $nc-muted;
+}
+
+OptionList > .option-list--separator {
+    color: $nc-border;
+}
+
+Link {
+    color: $nc-accent;
+    background: transparent;
+    text-style: none;
+}
+
+Link:hover,
+Link:focus {
+    color: $nc-accent;
+    background: $nc-raised;
+    text-style: bold;
+}
+
 #header {
     dock: top;
     height: 1;
-    padding: 0 1;
+    padding: 0 2;
     background: $nc-surface;
     color: $nc-text;
 }
@@ -92,6 +246,8 @@ Screen {
 
 #transcript-find-input:focus {
     border: none;
+    background: $nc-surface;
+    background-tint: transparent;
 }
 
 #transcript-find-count {
@@ -231,13 +387,13 @@ Screen {
     padding: 0 1;
     background: $nc-surface;
     color: $nc-muted;
-    border-left: thick $nc-accent;
+    border-left: tall $nc-accent;
 }
 
 #context-hint {
     height: 1;
-    padding: 0 3;
-    background: $nc-canvas;
+    padding: 0 2;
+    background: $nc-surface;
     color: $nc-muted;
 }
 
@@ -541,9 +697,24 @@ DiffReviewScreen {
     color: $nc-muted;
 }
 
+#codex-login-link {
+    color: $nc-accent;
+    background: $nc-raised;
+    padding: 0 1;
+    text-style: none;
+}
+
+#codex-login-link:hover,
+#codex-login-link:focus {
+    color: $nc-accent;
+    background: $nc-raised;
+    text-style: bold;
+}
+
 #codex-login-buttons {
     height: 3;
     margin-top: 1;
+    align: left middle;
 }
 
 #codex-login-buttons Button {
@@ -755,10 +926,14 @@ ApprovalModal #approval-body,
     border: none;
     background: $nc-surface;
     color: $nc-accent;
+    text-style: none;
 }
 
+#approval-toggle:hover,
 #approval-toggle:focus {
-    text-style: bold reverse;
+    background: $nc-raised;
+    color: $nc-accent;
+    text-style: bold;
 }
 
 ApprovalModal #approval-buttons {
@@ -771,6 +946,7 @@ ApprovalModal #approval-buttons Button {
     min-width: 0;
     margin: 0;
     padding: 0;
+    border: none;
 }
 
 ApprovalModal #approval-buttons #once {
@@ -855,6 +1031,7 @@ ApprovalModal #approval-buttons #once {
 
 #work-filters {
     height: 3;
+    align: left middle;
 }
 
 #work-filters Button {
@@ -977,6 +1154,7 @@ ApprovalModal #approval-buttons #once {
 #team-buttons {
     height: 3;
     margin-top: 1;
+    align: left middle;
 }
 
 #team-buttons Button {
@@ -1022,12 +1200,6 @@ ApprovalModal #approval-buttons #once {
     border: none;
     scrollbar-color: $nc-border;
     scrollbar-background: $nc-canvas;
-}
-
-OptionList > .option-list--option-highlighted {
-    background: $nc-raised;
-    color: $nc-text;
-    text-style: bold;
 }
 
 /* --------------------------------------------------------------------------

@@ -34,6 +34,8 @@ from noah_code.ui.modals import get_registered_code_block
 from noah_code.ui.textual_app import NoahCodeApp, TextualUI
 from noah_code.ui.transcript import (
     CodeBlockInfo,
+    NoahMarkdown,
+    build_markdown_theme,
     highlight_search_matches,
     highlight_strip_matches,
     render_inline_edit_diff,
@@ -391,3 +393,106 @@ def test_highlight_search_matches_active_vs_inactive_and_renderables() -> None:
     assert hl_strip.cell_length == 20
     token_segs = [seg for seg in hl_strip if seg.text == "token"]
     assert len(token_segs) == 1 and token_segs[0].style is not None and token_segs[0].style.bold
+
+
+@pytest.mark.parametrize("theme_name", ["tokyo-night", "daylight", "catppuccin-latte", "one-light"])
+def test_noah_markdown_eliminates_underlines_neon_magenta_and_black_inline_code(
+    theme_name: str,
+) -> None:
+    palette = THEMES[theme_name]
+    md_theme = build_markdown_theme(palette)
+    for key in (
+        "markdown.h1",
+        "markdown.h2",
+        "markdown.h3",
+        "markdown.h4",
+        "markdown.h5",
+        "markdown.h6",
+        "markdown.link",
+        "markdown.link_url",
+        "markdown.code",
+    ):
+        assert md_theme.styles[key].underline is not True
+
+    sample = (
+        "# Primary Title\n\n"
+        "## Section Heading\n\n"
+        "### Subsection\n\n"
+        "Use `inline_expr()` and see [Noah Docs](https://example.com).\n\n"
+        "> Quoted context without magenta.\n\n"
+        "- First bullet\n"
+        "1. First numbered\n\n"
+        "---\n\n"
+        "| Key | Value |\n"
+        "| --- | ----- |\n"
+        "| a   | b     |\n"
+    )
+    console = Console(width=96, color_system="truecolor")
+    options = console.options.update_width(96)
+
+    for hyperlinks in (True, False):
+        md = NoahMarkdown(sample, palette=palette, hyperlinks=hyperlinks)
+        segments = list(console.render(md, options))
+        assert all(not (seg.style and seg.style.underline is True) for seg in segments)
+        # No raw ANSI magenta or black background leakage on headings/blockquotes/inline code.
+        for seg in segments:
+            if seg.style is None or not seg.text.strip():
+                continue
+            if seg.style.color is not None:
+                assert seg.style.color.name != "magenta"
+            if "inline_expr()" in seg.text:
+                assert seg.style.color is not None
+                assert seg.style.bgcolor is not None
+                assert seg.style.color.triplet is not None
+                assert seg.style.bgcolor.triplet is not None
+                assert seg.style.color.triplet.hex.lower() == palette.accent.lower()
+                assert seg.style.bgcolor.triplet.hex.lower() == palette.raised.lower()
+
+    # H1 stays left-aligned rather than floating centered in the pane.
+    h1_lines = console.render_lines(NoahMarkdown("# Primary Title", palette=palette), options, pad=False)
+    assert "".join(seg.text for seg in h1_lines[0]).startswith("Primary Title")
+
+
+@pytest.mark.parametrize("theme_name", ["tokyo-night", "daylight"])
+def test_code_block_header_and_cards_are_full_width_surface_filled_and_ununderlined(
+    theme_name: str,
+) -> None:
+    palette = THEMES[theme_name]
+    console = Console(width=96, color_system="truecolor")
+    options = console.options.update_width(96)
+
+    rendered, blocks = render_markdown_with_code_headers(
+        "Intro `foo()`\n\n```python\nx = 1\nprint(x)\n```\n",
+        palette=palette,
+    )
+    assert len(blocks) == 1
+    segments = list(console.render(rendered, options))
+    assert all(not (seg.style and seg.style.underline is True) for seg in segments)
+
+    lines = console.render_lines(rendered, options, pad=False)
+    copy_line = next(line for line in lines if "Copy #1" in "".join(seg.text for seg in line))
+    code_line = next(line for line in lines if "print(x)" in "".join(seg.text for seg in line))
+    assert sum(seg.cell_length for seg in copy_line) == sum(seg.cell_length for seg in code_line) == 96
+    assert "python · 2 lines · Copy #1" in "".join(seg.text for seg in copy_line)
+
+    copy_seg = next(seg for seg in copy_line if "Copy #1" in seg.text)
+    assert copy_seg.style is not None
+    assert copy_seg.style.underline is False
+    assert copy_seg.style.bgcolor is not None and copy_seg.style.bgcolor.triplet is not None
+    assert copy_seg.style.bgcolor.triplet.hex.lower() == palette.surface.lower()
+
+    diff_card = render_inline_edit_diff(
+        "src/app.py",
+        "@@ -1 +1 @@\n-old\n+new\n",
+        palette=palette,
+    )
+    assert isinstance(diff_card.style, Style)
+    assert diff_card.style.bgcolor is not None and diff_card.style.bgcolor.name == palette.surface
+
+    reasoning_card = render_reasoning_panel("Checking edge cases.", collapsed=False, palette=palette)
+    assert isinstance(reasoning_card, Panel)
+    assert isinstance(reasoning_card.style, Style)
+    assert (
+        reasoning_card.style.bgcolor is not None
+        and reasoning_card.style.bgcolor.name == palette.surface
+    )

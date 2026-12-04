@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Group
-from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
 from rich.padding import Padding
 from rich.segment import Segment
@@ -105,6 +104,29 @@ def _style_strip_span(strip: Strip, start: int, end: int, style: Style) -> Strip
     return Strip(segments, length)
 
 
+def _widget_theme_palette(widget: Any) -> ThemePalette | None:
+    try:
+        palette = getattr(widget.app, "theme_palette", None)
+    except Exception:  # noqa: BLE001
+        return None
+    return palette if isinstance(palette, ThemePalette) else None
+
+
+class ActionStatic(Static):
+    """Clickable Static that preserves Rich span colors with zero link underlines."""
+
+    @property
+    def link_style(self) -> Style:
+        return Style(underline=False)
+
+    @property
+    def link_style_hover(self) -> Style:
+        palette = _widget_theme_palette(self)
+        if palette is not None:
+            return Style(underline=False, bgcolor=palette.raised, bold=True)
+        return Style(underline=False, bold=True)
+
+
 class SelectableRichLog(RichLog):
     """A RichLog whose rendered lines participate in Textual text selection and search highlights."""
 
@@ -112,6 +134,17 @@ class SelectableRichLog(RichLog):
         super().__init__(*args, **kwargs)
         self._search_query = ""
         self._search_active_row = -1
+
+    @property
+    def link_style(self) -> Style:
+        return Style(underline=False)
+
+    @property
+    def link_style_hover(self) -> Style:
+        palette = _widget_theme_palette(self)
+        if palette is not None:
+            return Style(underline=False, bgcolor=palette.raised)
+        return Style(underline=False, bold=True)
 
     def set_search_highlight(self, query: str, *, active_row: int = -1) -> None:
         """Apply live search highlighting across rendered rows without rewriting transcript lines."""
@@ -186,7 +219,7 @@ class SelectableRichLog(RichLog):
             self._widest_line_width = 0
         self.virtual_size = Size(self._widest_line_width, len(self.lines))
         before = len(self.lines) + getattr(self, "_start_line", 0)
-        self.write(renderable, scroll_end=scroll_end)
+        self.write(renderable, expand=True, scroll_end=scroll_end)
         after = len(self.lines) + getattr(self, "_start_line", 0)
         self.refresh()
         return max(after - before, 0)
@@ -415,7 +448,8 @@ def get_registered_file_ref(ref_id: str) -> tuple[str, int | None] | None:
     return value
 
 
-def _stylize_file_refs(text: Text) -> None:
+def _stylize_file_refs(text: Text, palette: ThemePalette | None = None) -> None:
+    resolved = palette or THEMES["atom-one-dark"]
     plain = text.plain
     for match in _FILE_REF_PATTERN.finditer(plain):
         path = match.group("path")
@@ -423,7 +457,11 @@ def _stylize_file_refs(text: Text) -> None:
         line_no = int(raw_line) if raw_line is not None else None
         ref_id = register_file_ref(path, line_no)
         text.stylize(
-            Style(underline=True, meta={"@click": f"app.open_file_id('{ref_id}')"}),
+            Style(
+                color=resolved.accent,
+                underline=False,
+                meta={"@click": f"app.open_file_id('{ref_id}')"},
+            ),
             match.start(),
             match.end(),
         )
@@ -480,7 +518,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         elif entry.role == "RECEIPT" and "/diff" in entry.text:
             text.stylize(Style(meta={"@click": "app.review_changes"}))
         if entry.role in {"ACTIVITY", "STATUS"}:
-            _stylize_file_refs(text)
+            _stylize_file_refs(text, palette)
         diff_specs: list[tuple[str, str, int, int]] = []
         if entry.edit_diffs:
             diff_specs.extend(
@@ -524,8 +562,11 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
             rendered = render_markdown_with_code_headers(entry.text, palette=palette)
             return Group(label, Padding(rendered.renderable, (0, 0, 1, 2)))
         normalized = _normalize_markdown(entry.text)
-        body: Any = Markdown(
+        from noah_code.ui.transcript import NoahMarkdown
+
+        body: Any = NoahMarkdown(
             normalized,
+            palette=palette,
             code_theme=palette.code_theme,
             hyperlinks=True,
             style=palette.text,
@@ -533,7 +574,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
     else:
         body = Text(entry.text, style=palette.text)
         if entry.role in {"ERROR", "COMMAND"}:
-            _stylize_file_refs(body)
+            _stylize_file_refs(body, palette)
     return Group(label, Padding(body, (0, 0, 1, 2)))
 
 

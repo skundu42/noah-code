@@ -9,12 +9,12 @@ from typing import TextIO
 
 from rich.console import Console
 from rich.live import Live
-from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
 from noah_code.approvals import ApprovalChoice, ApprovalRequest
 from noah_code.events import HostEvent, HostEventKind
+from noah_code.themes import THEMES, ThemePalette, resolve_auto_theme_name
 from noah_code.tools.question_tools import QuestionAnswer, QuestionPrompt, console_question_handler
 
 
@@ -29,6 +29,9 @@ class ConsoleUI:
         self._model_live: Live | None = None
         self._model_preview = ""
         self._model_call_id = ""
+
+    def _palette(self) -> ThemePalette:
+        return THEMES[resolve_auto_theme_name()]
 
     def set_status(self, text: str) -> None:
         self._status_line = text
@@ -69,7 +72,9 @@ class ConsoleUI:
         self._stop_live()
         if event.kind == HostEventKind.MESSAGE:
             if self.markdown and event.meta.get("format", "markdown") == "markdown":
-                self.console.print(Markdown(event.text))
+                from noah_code.ui.transcript import NoahMarkdown
+
+                self.console.print(NoahMarkdown(event.text, palette=self._palette()))
             else:
                 self.console.print(event.text, markup=False, highlight=False)
         elif event.kind == HostEventKind.REASONING:
@@ -89,6 +94,7 @@ class ConsoleUI:
                         added=int(event.meta.get("added_lines", 0) or 0),
                         removed=int(event.meta.get("removed_lines", 0) or 0),
                         max_lines=14,
+                        palette=self._palette(),
                     )
                 )
         elif event.kind == HostEventKind.SHELL_CHUNK:

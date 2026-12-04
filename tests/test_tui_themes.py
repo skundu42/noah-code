@@ -279,3 +279,35 @@ async def test_theme_picker_enter_commits_without_reverting() -> None:
         assert app.modal_result == "dracula"
         assert app.active_theme == "dracula"
         assert app.preview_history[-1] == "dracula"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("theme_name", ["daylight", "tokyo-night"])
+async def test_theme_picker_uses_app_palette_tokens_inside_noah_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    theme_name: str,
+) -> None:
+    import importlib
+
+    from noah_code.ui.textual_app import NoahCodeApp, TextualUI
+
+    monkeypatch.setattr(
+        "noah_code.ui.textual_app.maybe_check_for_update",
+        lambda **_kwargs: None,
+    )
+    helpers = importlib.import_module("test_textual_tui")
+    host = helpers._fake_host(tmp_path)
+    host.config.ui.theme = theme_name
+    palette = THEMES[theme_name]
+
+    app = NoahCodeApp(host, TextualUI())
+    async with app.run_test(size=(120, 36)) as pilot:
+        modal = ThemePickerModal(current_theme=theme_name)
+        await app.push_screen(modal)
+        await pilot.pause()
+        dialog = modal.query_one("#theme-picker-dialog")
+        filt = modal.query_one("#theme-picker-filter", Input)
+        assert dialog.styles.background.hex.lower() == palette.surface.lower()
+        assert filt.styles.background.hex.lower() == palette.canvas.lower()
+        assert filt.styles.color.hex.lower() == palette.text.lower()

@@ -173,3 +173,45 @@ def test_console_ui_satisfies_hostui_protocol() -> None:
 
 def test_theme_names_are_non_empty() -> None:
     assert len(THEME_NAMES) >= 4
+
+
+@pytest.mark.parametrize(
+    ("terminal_theme", "expected_theme_name"),
+    [("light", "daylight"), ("dark", "atom-one-dark")],
+)
+def test_console_ui_uses_themed_noah_markdown_without_underlines(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_theme: str,
+    expected_theme_name: str,
+) -> None:
+    from noah_code.themes import THEMES
+    from noah_code.ui.transcript import NoahMarkdown
+
+    monkeypatch.setenv("NOAH_TERMINAL_THEME", terminal_theme)
+    captured: list[Any] = []
+    ui = ConsoleUI(markdown=True, file=io.StringIO())
+    ui.console = Console(file=io.StringIO(), width=90, color_system="truecolor")
+    orig_print = ui.console.print
+
+    def _capture(obj: Any, *args: Any, **kwargs: Any) -> None:
+        captured.append(obj)
+        orig_print(obj, *args, **kwargs)
+
+    monkeypatch.setattr(ui.console, "print", _capture)
+    ui.render(
+        HostEvent(
+            HostEventKind.MESSAGE,
+            "# Heading\n\n## Sub\n\nUse `code()` and [docs](https://example.com).",
+        )
+    )
+    assert len(captured) == 1
+    rendered = captured[0]
+    assert isinstance(rendered, NoahMarkdown)
+    palette = THEMES[expected_theme_name]
+    assert rendered._noah_palette.name == palette.name
+    segments = list(ui.console.render(rendered, ui.console.options.update_width(90)))
+    assert all(not (seg.style and seg.style.underline is True) for seg in segments)
+    code_seg = next(seg for seg in segments if "code()" in seg.text)
+    assert code_seg.style is not None and code_seg.style.bgcolor is not None
+    assert code_seg.style.bgcolor.triplet is not None
+    assert code_seg.style.bgcolor.triplet.hex.lower() == palette.raised.lower()

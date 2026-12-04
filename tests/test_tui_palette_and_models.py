@@ -199,7 +199,9 @@ async def test_command_palette_modal_categories_shortcuts_highlights_and_navigat
         option_list = modal.query_one("#palette-list", OptionList)
         # First option is a disabled category section header; highlight lands on first selectable item!
         assert option_list.get_option_at_index(0).disabled is True
-        assert "ACTIONS" in str(option_list.get_option_at_index(0).prompt)
+        header0 = str(option_list.get_option_at_index(0).prompt)
+        assert "ACTIONS" in header0 and "2" in header0
+        assert "─" not in header0
         assert modal._highlighted_item() == items[0]
 
         # Shortcut badge appears in rendered row.
@@ -360,6 +362,7 @@ async def test_quick_model_picker_sections_badges_favorite_toggle_and_one_step_s
         assert "POPULAR CODING" in joined
         assert "CONFIGURED/LOCAL" in joined
         assert "★" in joined
+        assert "─" not in joined
         assert "Anthropic" in joined
         assert "200k ctx" in joined
         assert "reasoning:high" in joined
