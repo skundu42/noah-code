@@ -577,3 +577,107 @@ def test_execution_context_exposes_only_supported_agent_surface() -> None:
     assert "nested proxies hide signatures" in _NOAH_EXECUTION_CONTEXT
     assert "import noah_code" not in _NOAH_EXECUTION_CONTEXT
     assert "import subprocess" not in _NOAH_EXECUTION_CONTEXT
+
+
+def test_prompt_includes_lsp_polyglot_and_craft_guidance() -> None:
+    for needle in (
+        "self.lsp",
+        "definition",
+        "type_definition",
+        "references",
+        "incoming_calls",
+        "outgoing_calls",
+        "code_actions",
+        "document_symbols",
+        "workspace_symbols",
+        "diagnostics",
+        "npm",
+        "cargo",
+        "go",
+        "root causes",
+        "cheat failures",
+        "concise, direct",
+    ):
+        assert needle in _NOAH_CODEACT_INSTRUCTIONS, needle
+
+    for needle in (
+        "self.lsp",
+        "diagnostics",
+        "document_symbols",
+        "references",
+        "npm",
+        "cargo",
+        "go",
+        "root causes",
+    ):
+        assert needle in _NOAH_CODEACT_INSTRUCTIONS_COMPACT, needle
+
+
+@pytest.mark.asyncio
+async def test_build_and_plan_static_system_prompt_is_byte_identical_and_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import litellm
+    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
+
+    from noah_code.config import load_config
+    from noah_code.workspace import Workspace
+
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def _done() -> LLMResponse:
+        return LLMResponse(
+            raw_response=None,
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_1",
+                    name="return_result",
+                    arguments=json.dumps({"explanation": "ok"}),
+                )
+            ],
+            finish_reason="tool_calls",
+            usage=None,
+        )
+
+    class _CaptureLLM(FakeLLMClient):
+        def __init__(self) -> None:
+            super().__init__([_done()])
+            self.model = "gpt-4o-mini"
+            self.captured: list[dict[str, object]] = []
+
+        async def acall(self, messages, tools=None, output_model=None, **kwargs):
+            self.captured = list(messages)
+            return await super().acall(messages, tools=tools, output_model=output_model, **kwargs)
+
+    async def _capture(mode: str) -> tuple[str, int]:
+        cfg = load_config(
+            repo,
+            cli_overrides={
+                "session_dir": str(tmp_path / f"sessions-{mode}"),
+                "summarization": {"policy": "none"},
+            },
+        )
+        llm = _CaptureLLM()
+        agent = CodingAgent(Workspace(root=repo.resolve()), cfg, llm=llm)
+        if mode == "plan":
+            agent.set_mode("plan")
+        try:
+            await agent.handle(notification={"user_messages": ["hello"]})
+        finally:
+            await agent.close_tools()
+        sys_text = str(llm.captured[0]["content"])
+        sys_tokens = int(litellm.token_counter(model="gpt-4o-mini", messages=[llm.captured[0]]))
+        return sys_text, sys_tokens
+
+    build_sys, build_tokens = await _capture("build")
+    plan_sys, plan_tokens = await _capture("plan")
+    assert build_sys == plan_sys
+    assert build_tokens == plan_tokens
+    assert build_tokens <= 1421

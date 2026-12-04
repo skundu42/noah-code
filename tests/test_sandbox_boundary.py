@@ -477,16 +477,62 @@ def test_broker_allowlist_readonly_guards_and_llm_replies_parity() -> None:
         ("todos", "clear_done"),
         ("ask", "questions"),
         ("lsp", "call_hierarchy"),
+        ("lsp", "code_actions"),
+        ("lsp", "incoming_calls"),
+        ("lsp", "outgoing_calls"),
         ("lsp", "rename_apply"),
+        ("lsp", "status"),
+        ("lsp", "type_definition"),
     ):
         assert _PermissionSandboxedExecutor._path_allowed(path), path
 
     assert ("lsp", "rename_apply") in _PermissionSandboxedExecutor._READONLY_BLOCKED_PATHS
+    for readonly_lsp_op in (
+        ("lsp", "code_actions"),
+        ("lsp", "incoming_calls"),
+        ("lsp", "outgoing_calls"),
+        ("lsp", "status"),
+        ("lsp", "type_definition"),
+    ):
+        assert readonly_lsp_op not in _PermissionSandboxedExecutor._READONLY_BLOCKED_PATHS
 
     readonly_exec = object.__new__(_PermissionSandboxedExecutor)
     readonly_exec._agent = SimpleNamespace(_readonly=True, _sandbox_approved_roots=set())
     assert readonly_exec._approved_path(("lsp", "rename_apply")) is False
     assert readonly_exec._approved_path(("lsp", "call_hierarchy")) is True
+    assert readonly_exec._approved_path(("lsp", "type_definition")) is True
+    assert readonly_exec._approved_path(("lsp", "incoming_calls")) is True
+    assert readonly_exec._approved_path(("lsp", "outgoing_calls")) is True
+    assert readonly_exec._approved_path(("lsp", "code_actions")) is True
+    assert readonly_exec._approved_path(("lsp", "status")) is True
+
+
+@pytest.mark.asyncio
+async def test_coding_agent_wires_extended_lsp_config(tmp_path: Path) -> None:
+    from noah_code.workspace import Workspace
+
+    cfg = load_config(
+        tmp_path,
+        cli_overrides={
+            "session_dir": str(tmp_path / "sessions"),
+            "lsp": {
+                "post_edit_diagnostics": False,
+                "post_edit_timeout_seconds": 2.5,
+                "use_project_binaries": False,
+                "max_clients": 6,
+                "disabled_languages": ["YAML", "go"],
+            },
+        },
+    )
+    agent = CodingAgent(Workspace(root=tmp_path.resolve()), cfg)
+    try:
+        assert agent.lsp._post_edit_diagnostics is False
+        assert agent.lsp._post_edit_timeout == pytest.approx(2.5)
+        assert agent.lsp._use_project_binaries is False
+        assert agent.lsp._max_clients == 6
+        assert agent.lsp._disabled_languages == frozenset({"yaml", "go"})
+    finally:
+        await agent.close_tools()
 
 
 def test_validator_unblocks_pure_stdlib_and_gives_actionable_fix_hints(tmp_path: Path) -> None:

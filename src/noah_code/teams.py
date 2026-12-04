@@ -60,7 +60,7 @@ TEAM_WORKFLOWS: Mapping[str, TeamWorkflow] = MappingProxyType(
                     (
                         TeamRole(
                             "general",
-                            "Implement the objective using the analysis reports. Run appropriate validation and report changed files, results, and remaining limitations.",
+                            "Implement the objective using the analysis reports. Check LSP diagnostics and run appropriate repo validation, then report changed files, observed results, and remaining limitations.",
                         ),
                     ),
                     readonly=False,

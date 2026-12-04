@@ -193,3 +193,47 @@ async def test_actual_worker_can_discover_tools_without_reflecting_the_proxy() -
         assert "denied" in str(blocked.error)
     finally:
         await executor.aclose()
+
+
+def test_lsp_contracts_and_polyglot_workspace_docs_are_bounded_and_complete() -> None:
+    from noah_code.tools.lsp_tools import LSPTools
+
+    catalog = ToolContracts(
+        {"ws": WorkspaceTools, "lsp": LSPTools},
+        allowed_paths=_PermissionSandboxedExecutor._EXACT_PATHS,
+    )
+    lsp_help = catalog.help("lsp")
+    assert len(lsp_help) < MAX_HELP_CHARS
+    assert "More tools omitted" not in lsp_help
+    for op in (
+        "lsp.definition",
+        "lsp.type_definition",
+        "lsp.implementation",
+        "lsp.references",
+        "lsp.hover",
+        "lsp.document_symbols",
+        "lsp.workspace_symbols",
+        "lsp.repository_map",
+        "lsp.diagnostics",
+        "lsp.code_actions",
+        "lsp.call_hierarchy",
+        "lsp.incoming_calls",
+        "lsp.outgoing_calls",
+        "lsp.changed_symbols",
+        "lsp.rename_preview",
+        "lsp.rename_apply",
+        "lsp.status",
+    ):
+        assert f"self.{op}" in lsp_help, op
+    assert "1-indexed (path, line, column)" in lsp_help
+    assert "parser fallback" in lsp_help
+    assert "rename_preview" in catalog.help("lsp.rename_apply")
+
+    assert '"**/*"' in catalog.help("ws.list")
+    assert '"**/*"' in catalog.help("ws.list_files")
+    assert "Multi-language syntax checks" in catalog.help("ws.write")
+    assert "Multi-language syntax checks" in catalog.help("ws.replace")
+    assert "LSP diagnostics" in catalog.help("ws.replace")
+    run_help = catalog.help("ws.run")
+    assert "git status --short" in run_help
+    assert "python -m unittest" not in run_help

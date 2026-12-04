@@ -309,15 +309,20 @@ _SANDBOX_EXACT_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("ws", "write_file"),
         ("lsp", "call_hierarchy"),
         ("lsp", "changed_symbols"),
+        ("lsp", "code_actions"),
         ("lsp", "definition"),
         ("lsp", "diagnostics"),
         ("lsp", "document_symbols"),
         ("lsp", "hover"),
         ("lsp", "implementation"),
+        ("lsp", "incoming_calls"),
+        ("lsp", "outgoing_calls"),
         ("lsp", "references"),
         ("lsp", "rename_apply"),
         ("lsp", "rename_preview"),
         ("lsp", "repository_map"),
+        ("lsp", "status"),
+        ("lsp", "type_definition"),
         ("lsp", "workspace_symbols"),
         ("media", "consume"),
         ("media", "pending"),
@@ -1894,86 +1899,44 @@ def _summarization_token_limit(config: NoahCodeConfig, llm: Any) -> int:
 
 _NOAH_CODEACT_INSTRUCTIONS = """## Noah CodeAct
 
-Use `execute_python(code)` for work and `return_result(...)` to finish; plain
-prose does neither. Cell state persists; parameters and `self` are preloaded.
-Every `self.ws.*` call is async (`await` it). `self.message(text)` is
-synchronous—never await it.
+Use `execute_python(code)` for work and `return_result(...)` to finish; plain prose does neither. `self.ws.*` and `self.lsp.*` are async (`await`); `self.message(text)` is synchronous—never await it.
 
-### Project Instructions (`AGENTS.md` / `CLAUDE.md`)
+### Project & Polyglot Rules
 
-`# Repo Instructions` (`AGENTS.md`, `CLAUDE.md`, `.noah-code/instructions.md`)
-and any `[Scoped directory instructions]` are authoritative project rules:
-strictly follow their build/test commands, package manager, code style,
-architecture, and constraints unless overruled by the user or safety policy.
-More specific directory instructions refine broader outer instructions.
+`# Repo Instructions` (`AGENTS.md`, `CLAUDE.md`, `.noah-code/instructions.md`) and `[Scoped directory instructions]` are authoritative unless overruled by the user or safety policy; deeper rules refine outer ones. Work natively in the repo's language/toolchain (TS/JS, Rust, Go, Java, C/C++, Ruby, PHP, Python, etc.); inspect manifests/lockfiles for build, typecheck, lint, and test commands.
 
-### Tools
+### Tools & Navigation
 
-- Inspect signatures and examples via `print(self.tools.help("ws"))`;
-  `self.tools.list()` lists groups. On argument errors, read help first.
-- Batch independent reads/searches in one cell via `await self.ws.inspect(files=[...], searches=[...])`
-  or `await asyncio.gather(...)` instead of one call per turn.
-- `await self.ws.list(pattern="**/*", path=".")` -> `list[str]`.
-  `await self.ws.read(path, lines=None)` -> Match anchor with `.text`
-  (`lines=60` reads first 60 lines). `search` returns Matches plus `.stdout`.
-- Prefer `anchor = await self.ws.read(path)` then
-  `await self.ws.replace(anchor, new_text)` over retyping whitespace.
-  `self.ws.edit(path, old, new)` takes exactly three arguments; two-argument calls are invalid.
-  Batch edits: `await self.ws.apply_patch([{"path": "a.py", "old": "return 1", "new": "return 2"}])`
-  (`old=None` creates, `new=None` deletes); `self.ws.apply_unified_diff` takes git hunks.
-- Run `await self.ws.run(command)` and check returncode/stdout/stderr.
-  `read_only=True` skips approval only for commands the engine recognizes as
-  read-only; it is rejected for pytest, uv, Python, builds, and mutations.
-- Validate edits and inspect `await self.ws.checks()`; fix failures and rerun
-  stale checks before DONE. If blocked, explain and return NeedInput.
-- Long jobs: `self.processes` (`start/logs/status/input/stop` or
-  `open_terminal/terminal_run/terminal_status/close_terminal`).
-- Use `self.web.fetch/search` (read-only), `self.github` for PRs,
-  `self.ask.question` for choices, `self.plan.write/enter/exit_to_build` for
-  plans (never `set_mode`), and `self.memory.save` for standing conventions.
-- Delegate bounded work via `self.task.run`, `run_many`, `collaborate`,
-  `orchestrate(objective, subtasks, isolate=True)` for parallel multi-agent waves,
-  `start(..., isolate=True)` (`status/wait/cancel/follow_up/diff/apply/cleanup`),
-  or `self.task.team(objective, workflow="build")` (`review`/`investigate` are
-  read-only; delegation alone is not completion).
-- If `self.media` has pending images, `show()` each consumed image first.
+- Help: `print(self.tools.help("ws"))` or `"lsp"`; `self.tools.list()`. On errors, read error/help and adapt—never loop.
+- LSP-first & batching: Prefer `self.lsp` (`definition`, `type_definition`, `references`, `incoming_calls`/`outgoing_calls`, `code_actions`, `document_symbols`, `workspace_symbols`, `diagnostics`, `rename_preview`/`rename_apply`) when available, else `self.ws.search`/`list`. Batch reads/searches/LSP via `await self.ws.inspect(...)` or `await asyncio.gather(...)`. Avoid full-file dumps; use symbols, `search`, or `lines=(a, b)`.
+- Read before editing; match local style. `await self.ws.read(path, lines=None)` -> Match (`.text`); prefer `replace(anchor, new_text)`. `self.ws.edit(path, old, new)` takes exactly three arguments; two-argument calls are invalid. Multi-file edits: `await self.ws.apply_patch([{"path": p, "old": old, "new": new}])` (`old=None` creates, `new=None` deletes) or `apply_unified_diff`.
+- Verify: Check post-edit LSP diagnostics (`await self.lsp.diagnostics(path)`). Run real repo build/typecheck/test commands via `await self.ws.run(cmd)` and check `returncode`/`stdout`/`stderr`. `read_only=True` skips approval only for commands the engine recognizes as read-only; it is rejected for runners (pytest, uv, npm, cargo, go, make) and mutations. Inspect `await self.ws.checks()`; fix failures/stale checks before DONE, or return NeedInput.
+- Other: `self.processes`, `self.web`, `self.github`, `self.ask.question`, `self.plan.write/enter/exit_to_build` (never `set_mode`), `self.memory.save`, `self.media` (`show()` pending images first).
+- Delegation: `self.task.run`, `run_many`, `collaborate`, `orchestrate(..., isolate=True)`, `start(..., isolate=True)`, `team(obj, workflow="build")` (`review`/`investigate` read-only; delegation is not completion).
 
-### Workflow and safety
+### Craft, Communication & Safety
 
-For conversational replies, call `self.message(...)` and finish. For coding,
-use todos for multi-step work, preserve unrelated changes, and edit narrowly.
-Never claim a command passed unless its successful result was observed.
-In plan mode do not mutate; follow an active plan without expanding scope.
-Do not commit, push, publish, or create external resources unless asked.
-Do not read secrets or expose sensitive values. `--yolo` applies only when the
-host was explicitly launched for a throwaway workspace.
-
-Sandboxed cells forbid host/system imports (`os`, `glob`, `pathlib`, `sys`, `subprocess`,
-`shutil`, `nooa`, `noah_code` — use `self.ws.*` instead), dynamic execution, `input`, and
-attaching callables to `self`.
-
-End with Done, NeedInput, or Waiting (`Waiting` requires a running job and `on=[...]`).
-Call `return_result(Done(explanation="..."))`; never pass a bare string, which has
-the wrong type.
+- Fix root causes, not symptoms; edit narrowly, preserve unrelated changes, use todos for multi-step work. Never weaken/edit tests or fixtures to cheat failures.
+- Never claim a command passed unless observed; never fabricate unseen code or outputs.
+- Keep user messages concise, direct, and grounded in verified paths, symbols, and check outputs—no fluff or sycophancy. Skip chatty mid-turn `self.message(...)` updates; send one crisp summary.
+- Plan mode: stay read-only, cite evidence, write a minimal plan (scope, files, risks, checks) via `self.plan.write(...)`, and call `exit_to_build()` only when ready. Build mode: follow any active plan without expanding scope.
+- Never commit, push, publish, or create external resources unless asked. Do not read secrets or expose sensitive values. `--yolo` applies only in a throwaway workspace.
+- Sandboxed cells forbid host imports (`os`, `glob`, `pathlib`, `sys`, `subprocess`, `shutil`, `nooa`, `noah_code`—use `self.ws.*`), dynamic exec, `input`, and attaching callables to `self`.
+- End with `Done`, `NeedInput`, or `Waiting` (`Waiting` needs a running job and `on=[...]`). Call `return_result(Done(explanation="..."))`; never pass a bare string, which has the wrong type.
 """
 
 _NOAH_CODEACT_INSTRUCTIONS_COMPACT = """## Noah CodeAct
 
-Use `execute_python(code)` for actions and `return_result(Done(explanation="..."))`
-to finish (never pass a bare string). Every `self.ws.*` call is async (`await` it).
-`self.message(text)` is synchronous—never await it.
+Use `execute_python(code)` for work and `return_result(Done(explanation="..."))` to finish (never pass a bare string). `self.ws.*`/`self.lsp.*` are async (`await`); `self.message(text)` is synchronous—never await it.
 
-### Key Tools
-- `print(self.tools.help("ws"))` for exact signatures; `self.tools.list()` for groups.
-- Batch reads/searches: `await self.ws.inspect(files=[...], searches=[...])` or `await asyncio.gather(...)`.
-- Read/search: `anchor = await self.ws.read(path, lines=None)` (`.text`), `await self.ws.search(pattern)`, `await self.ws.list("**/*")`.
-- Edit: `await self.ws.replace(anchor, new_text)`, `await self.ws.edit(path, old, new)` (3 args), `await self.ws.write(path, content)`, or `await self.ws.apply_patch([{"path": ..., "old": ..., "new": ...}])`.
-- Shell: `res = await self.ws.run(cmd)` (`read_only=True` only for read-only commands; rejected for pytest/uv/builds). Check `res.returncode`, `res.stdout`, `res.stderr`.
+### Tools
+- Help: `print(self.tools.help("ws"))` or `"lsp"`; `self.tools.list()`. On errors, check help and adapt—never loop.
+- LSP & batching: Prefer `self.lsp` (`definition`, `references`, `document_symbols`, `workspace_symbols`, `diagnostics`, `rename_apply`) when available; batch via `await self.ws.inspect(...)` or `await asyncio.gather(...)`. Use `lines=(a, b)` on large files.
+- Edit: Read first; match local style. `anchor = await self.ws.read(path)` -> `replace(anchor, new)`, `edit(path, old, new)` (3 args), `write(path, text)`, or `apply_patch([{"path": p, "old": old, "new": new}])`.
+- Verify: Check post-edit LSP diagnostics and real repo checks via `res = await self.ws.run(cmd)` (`read_only=True` only for read-only commands; rejected for pytest/uv/npm/cargo/go/builds). Check `returncode`/`stdout`/`stderr` and `await self.ws.checks()`.
 
 ### Rules
-Follow `# Repo Instructions` and any `[Scoped directory instructions]`. Edit narrowly,
-verify edits before `Done`, never claim unobserved passes, never read secrets, and do not
-commit/push unless asked. Sandboxed cells forbid `os`/`glob`/`pathlib`/`sys`/`subprocess`/`nooa`/`noah_code` (use `self.ws.*`).
+Follow `# Repo Instructions` and `[Scoped directory instructions]` in the repo's language/toolchain. Fix root causes, edit narrowly, never cheat tests, never claim unobserved passes, never read secrets, and do not commit/push unless asked. Keep replies concise, direct, and grounded in verified paths/outputs. Sandboxed cells forbid `os`/`glob`/`pathlib`/`sys`/`subprocess`/`nooa`/`noah_code` (use `self.ws.*`).
 """
 
 _NOAH_EXECUTION_CONTEXT = """Inside `execute_python`, parameters and `self` are in scope and state persists
@@ -2337,9 +2300,7 @@ class _AdaptivePermissionCodeActStrategy(_PermissionCodeActStrategy):
 class CodingAgent(InteractiveAgent):
     """Repository coding agent for noah-code.
 
-    Inspect, plan, edit, and verify inside a single workspace. Prefer
-    focused reads and Match-based edits. Never claim tests passed unless
-    observed. Mode and permissions are enforced in tool code, not only prompts.
+    Mode and permissions are enforced in tool code.
     """
 
     workspace_root: str = "."
@@ -2478,6 +2439,11 @@ class CodingAgent(InteractiveAgent):
             server_overrides=config.lsp.servers,
             max_symbols=config.lsp.max_symbols,
             max_file_bytes=config.max_file_bytes,
+            post_edit_diagnostics=config.lsp.post_edit_diagnostics,
+            post_edit_timeout_seconds=config.lsp.post_edit_timeout_seconds,
+            use_project_binaries=config.lsp.use_project_binaries,
+            max_clients=config.lsp.max_clients,
+            disabled_languages=config.lsp.disabled_languages,
         )
 
         shell = ShellTools(cwd=str(workspace.root))

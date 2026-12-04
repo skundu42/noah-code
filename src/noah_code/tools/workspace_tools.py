@@ -622,7 +622,7 @@ def _apply_unique_replacement(
 
 
 def _format_lsp_diagnostic_lines(raw: str, *, max_items: int = 8) -> list[str]:
-    """Return prioritized, bounded multi-line LSP diagnostics (errors first)."""
+    """Return prioritized, bounded multi-line LSP diagnostics (new errors first)."""
 
     lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
     if not lines:
@@ -630,15 +630,39 @@ def _format_lsp_diagnostic_lines(raw: str, *, max_items: int = 8) -> list[str]:
     first = lines[0]
     if first in {"ok — no diagnostics", "not supported"} or first.startswith("unavailable"):
         return [first]
-    errors = [line for line in lines if "[error]" in line]
-    warnings = [line for line in lines if "[warning]" in line and "[error]" not in line]
-    others = [line for line in lines if "[error]" not in line and "[warning]" not in line]
-    ordered = [*errors, *warnings, *others]
+    new_errors = [line for line in lines if "[new error]" in line]
+    errors = [line for line in lines if "[error]" in line and "[new error]" not in line]
+    new_warnings = [
+        line
+        for line in lines
+        if "[new warning]" in line and "[new error]" not in line and "[error]" not in line
+    ]
+    warnings = [
+        line
+        for line in lines
+        if "[warning]" in line
+        and "[new error]" not in line
+        and "[error]" not in line
+        and "[new warning]" not in line
+    ]
+    others = [
+        line
+        for line in lines
+        if "[new error]" not in line
+        and "[error]" not in line
+        and "[new warning]" not in line
+        and "[warning]" not in line
+    ]
+    ordered = [*new_errors, *errors, *new_warnings, *warnings, *others]
     shown = ordered[:max_items]
     remaining = len(ordered) - len(shown)
     if remaining > 0:
         shown.append(f"... (+{remaining} more diagnostics)")
     return shown
+
+
+def _is_noisy_lsp_diagnostic_status(line: str) -> bool:
+    return line in {"ok — no diagnostics", "not supported"} or line.startswith("unavailable")
 
 
 def _build_compact_edit_diff(
@@ -1520,19 +1544,30 @@ class WorkspaceTools(Skill):
     async def _sync_and_attach_diagnostics(self, resolved: Path, result: FileWrite) -> None:
         if self._lsp is None:
             return
-        await self._lsp.sync_paths([resolved])
-        if not hasattr(self._lsp, "diagnostics_for_paths"):
-            return
         rel = self._workspace.relpath(resolved)
-        diagnostics: dict[str, str] = {}
-        with contextlib.suppress(Exception):
-            diagnostics = await self._lsp.diagnostics_for_paths([rel])
-        raw = diagnostics.get(rel) or ""
+        post_edit_fn = getattr(self._lsp, "post_edit_diagnostics", None)
+        raw_val: Any = ""
+        if callable(post_edit_fn) and getattr(self._lsp, "_post_edit_diagnostics", True):
+            post_diags: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                post_diags = await post_edit_fn([rel])
+            raw_val = post_diags.get(rel) or ""
+        else:
+            await self._lsp.sync_paths([resolved])
+            if callable(post_edit_fn) and not getattr(self._lsp, "_post_edit_diagnostics", True):
+                return
+            if not hasattr(self._lsp, "diagnostics_for_paths"):
+                return
+            fallback_diags: dict[str, str] = {}
+            with contextlib.suppress(Exception):
+                fallback_diags = await asyncio.wait_for(
+                    self._lsp.diagnostics_for_paths([rel]),
+                    timeout=1.5,
+                )
+            raw_val = fallback_diags.get(rel) or ""
+        raw = "\n".join(raw_val) if isinstance(raw_val, list) else str(raw_val or "")
         diag_lines = _format_lsp_diagnostic_lines(raw, max_items=8)
-        if not diag_lines:
-            return
-        first = diag_lines[0]
-        if first in {"ok — no diagnostics", "not supported"} or first.startswith("unavailable"):
+        if not diag_lines or _is_noisy_lsp_diagnostic_status(diag_lines[0]):
             return
         result.message += "\nDiagnostics:\n" + "\n".join(f"  {line}" for line in diag_lines)
 
@@ -1888,20 +1923,46 @@ class WorkspaceTools(Skill):
             else:
                 deleted_paths.append(item["path"])
         if self._lsp is not None and (deleted_paths or changed_paths):
-            await self._lsp.sync_paths([*deleted_paths, *changed_paths])
-        if self._lsp is not None and changed_paths:
-            diagnostics = await self._lsp.diagnostics_for_paths(changed_paths)
-            rows.append("Diagnostics:")
-            for path, result in diagnostics.items():
-                diag_lines = _format_lsp_diagnostic_lines(result, max_items=8)
-                if not diag_lines:
-                    rows.append(f"  {path}: unavailable")
-                elif len(diag_lines) == 1:
-                    rows.append(f"  {path}: {diag_lines[0]}")
+            post_edit_fn = getattr(self._lsp, "post_edit_diagnostics", None)
+            raw_diagnostics: dict[str, Any] = {}
+            if callable(post_edit_fn) and getattr(self._lsp, "_post_edit_diagnostics", True):
+                with contextlib.suppress(Exception):
+                    if deleted_paths:
+                        raw_diagnostics = await post_edit_fn(
+                            changed_paths, deleted=deleted_paths
+                        )
+                    else:
+                        raw_diagnostics = await post_edit_fn(changed_paths)
+            else:
+                await self._lsp.sync_paths([*deleted_paths, *changed_paths])
+                if (
+                    changed_paths
+                    and not (
+                        callable(post_edit_fn)
+                        and not getattr(self._lsp, "_post_edit_diagnostics", True)
+                    )
+                    and hasattr(self._lsp, "diagnostics_for_paths")
+                ):
+                    with contextlib.suppress(Exception):
+                        raw_diagnostics = await asyncio.wait_for(
+                            self._lsp.diagnostics_for_paths(changed_paths),
+                            timeout=1.5,
+                        )
+            diag_rows: list[str] = []
+            for path, raw_val in raw_diagnostics.items():
+                text = "\n".join(raw_val) if isinstance(raw_val, list) else str(raw_val or "")
+                diag_lines = _format_lsp_diagnostic_lines(text, max_items=8)
+                if not diag_lines or _is_noisy_lsp_diagnostic_status(diag_lines[0]):
+                    continue
+                if len(diag_lines) == 1:
+                    diag_rows.append(f"  {path}: {diag_lines[0]}")
                 else:
-                    rows.append(f"  {path}:")
+                    diag_rows.append(f"  {path}:")
                     for diag_line in diag_lines:
-                        rows.append(f"    {diag_line}")
+                        diag_rows.append(f"    {diag_line}")
+            if diag_rows:
+                rows.append("Diagnostics:")
+                rows.extend(diag_rows)
         return "\n".join(rows)
 
     async def apply_unified_diff(

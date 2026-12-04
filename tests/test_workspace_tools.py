@@ -1786,3 +1786,151 @@ async def test_auto_mode_runs_safe_verification_chain_and_denies_unsafe_chains(
     finally:
         await auto_ws.close()
         await plan_ws.close()
+
+
+@pytest.mark.asyncio
+async def test_post_edit_lsp_prioritizes_new_errors_avoids_stalls_and_stays_clean_on_non_lsp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from noah_code.tools.workspace_tools import _format_lsp_diagnostic_lines
+
+    # 1. [new error] takes priority over [error], [new warning], [warning], and other lines.
+    ranked = _format_lsp_diagnostic_lines(
+        "\n".join(
+            [
+                "a.ts:9:1 [warning] old warn",
+                "a.ts:8:1 [error] existing err",
+                "a.ts:7:1 [new warning] fresh warn",
+                "a.ts:2:1 [new error] introduced type error",
+                "a.ts:5:1 [info] note",
+            ]
+        ),
+        max_items=4,
+    )
+    assert ranked[0].startswith("a.ts:2:1 [new error]")
+    assert ranked[1].startswith("a.ts:8:1 [error]")
+    assert ranked[2].startswith("a.ts:7:1 [new warning]")
+    assert ranked[3].startswith("a.ts:9:1 [warning]")
+    assert ranked[4] == "... (+1 more diagnostics)"
+
+    # 2. post_edit_diagnostics() hook is used for write/edit/apply_patch without noisy non-LSP output.
+    class _PostEditLSP:
+        _post_edit_diagnostics = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], list[str] | None]] = []
+            self.synced: list[list[object]] = []
+
+        async def sync_paths(self, paths):
+            self.synced.append(list(paths))
+
+        async def post_edit_diagnostics(self, paths, *, deleted=None):
+            self.calls.append((list(paths), list(deleted) if deleted is not None else None))
+            if "app.ts" in paths:
+                return {
+                    "app.ts": [
+                        "app.ts:1:7 [new error] Type 'string' is not assignable to type 'number'",
+                        "app.ts:3:1 [error] Missing return",
+                    ]
+                }
+            return {}
+
+    lsp = _PostEditLSP()
+    workspace = Workspace(root=tmp_path.resolve())
+    engine = PermissionEngine(DEFAULT_PERMISSION_RULES, mode="build", auto_approve=True)
+    approvals = ApprovalBroker(engine, handler=_always_once)
+    journal = SnapshotJournal()
+    journal.begin_turn()
+    ws = WorkspaceTools(workspace, ShellTools(cwd=str(workspace.root)), engine, approvals, journal, lsp=lsp)
+    try:
+        written = await ws.write_file("app.ts", "const x: number = 'bad';\n")
+        assert "Diagnostics:" in written.message
+        assert "[new error]" in written.message
+        assert lsp.synced == []  # post_edit_diagnostics handles sync without clobbering pre-edit baseline
+
+        # Non-LSP / clean apply_patch emits zero Diagnostics noise.
+        patched_clean = await ws.apply_patch(
+            [{"path": "README.txt", "old": None, "new": "hello\n"}]
+        )
+        assert "Diagnostics:" not in patched_clean
+        assert "not supported" not in patched_clean
+        assert "unavailable" not in patched_clean
+
+        # apply_patch with deletion forwards deleted paths to post_edit_diagnostics.
+        patched_del = await ws.apply_patch(
+            [
+                {"path": "app.ts", "old": "const x: number = 'bad';", "new": "const x: number = 'still';"},
+                {"path": "README.txt", "old": "hello\n", "new": None},
+            ]
+        )
+        assert "Diagnostics:" in patched_del
+        assert "[new error]" in patched_del
+        assert lsp.calls[-1] == (["app.ts"], ["README.txt"])
+
+        # Disabled post_edit_diagnostics still syncs active clients without attaching diagnostics.
+        lsp._post_edit_diagnostics = False
+        edited_disabled = await ws.edit("app.ts", "'still'", "'ok'")
+        assert "Diagnostics:" not in edited_disabled.message
+        assert len(lsp.synced) == 1
+    finally:
+        await ws.close()
+
+    # 3. Fallback LSP (diagnostics_for_paths only) filters non-LSP noise & respects short timeout.
+    class _NoisyAndSlowFallbackLSP:
+        def __init__(self, *, slow: bool = False) -> None:
+            self.slow = slow
+
+        async def sync_paths(self, paths):
+            return None
+
+        async def diagnostics_for_paths(self, paths):
+            if self.slow:
+                await asyncio.sleep(5.0)
+            return {
+                p: ("not supported" if p.endswith(".txt") else "unavailable — missing binary")
+                for p in paths
+            }
+
+    ws_noisy = WorkspaceTools(
+        workspace,
+        ShellTools(cwd=str(workspace.root)),
+        engine,
+        approvals,
+        journal,
+        lsp=_NoisyAndSlowFallbackLSP(slow=False),
+    )
+    try:
+        clean_patch = await ws_noisy.apply_patch(
+            [
+                {"path": "note.txt", "old": None, "new": "a\n"},
+                {"path": "mod.rs", "old": None, "new": "fn main() {}\n"},
+            ]
+        )
+        assert "Diagnostics:" not in clean_patch
+        assert "not supported" not in clean_patch
+        assert "unavailable" not in clean_patch
+    finally:
+        await ws_noisy.close()
+
+    # Patch wait_for timeout down so the short-timeout test finishes in milliseconds.
+    real_wait_for = asyncio.wait_for
+
+    async def _fast_wait_for(coro, timeout=None):
+        return await real_wait_for(coro, timeout=min(timeout or 0.05, 0.05))
+
+    monkeypatch.setattr("noah_code.tools.workspace_tools.asyncio.wait_for", _fast_wait_for)
+    ws_slow = WorkspaceTools(
+        workspace,
+        ShellTools(cwd=str(workspace.root)),
+        engine,
+        approvals,
+        journal,
+        lsp=_NoisyAndSlowFallbackLSP(slow=True),
+    )
+    try:
+        res = await ws_slow.write_file("slow.py", "x = 1\n")
+        assert "Diagnostics:" not in res.message
+        patch_res = await ws_slow.apply_patch([{"path": "slow.py", "old": "x = 1", "new": "x = 2"}])
+        assert "Diagnostics:" not in patch_res
+    finally:
+        await ws_slow.close()

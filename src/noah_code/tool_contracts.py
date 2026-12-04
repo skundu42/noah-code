@@ -33,12 +33,12 @@ class _Details:
 _LIST = _Details(
     "list[str]: workspace-relative path strings; iterate or join the strings directly.",
     "A bounded listing may end with a truncation marker. Each entry is a string.",
-    ('paths = await self.ws.list("**/*.py"); print("\\n".join(paths))',),
+    ('paths = await self.ws.list("**/*"); print("\\n".join(paths))',),
 )
 _WRITE = _Details(
     "FileWrite with .path, .message, .diff, .new_text; print(result) for the edit report.",
     "Creates or overwrites the whole file. Read an existing file before replacing its content. "
-    "Python files are syntax-checked before writes.",
+    "Multi-language syntax checks run before writes; active LSP diagnostics attach after writes.",
     ('print(await self.ws.write("notes.txt", "Hello\\n"))',),
 )
 _EDIT = _Details(
@@ -49,7 +49,7 @@ _EDIT = _Details(
 _DETAILS = {
     "ws.list": _LIST,
     "ws.list_files": _Details(
-        _LIST.returns, _LIST.notes, ('print(await self.ws.list_files("**/*.py"))',)
+        _LIST.returns, _LIST.notes, ('print(await self.ws.list_files("**/*"))',)
     ),
     "ws.read": _Details(
         "WorkspaceMatch with .text (raw file text), .path, .start, .end; "
@@ -76,7 +76,8 @@ _DETAILS = {
         "replace(path, old, new) replaces exactly one literal occurrence. A Match retains the "
         "original preimage; reuse it instead of retyping existing indentation. Refresh stale "
         "anchors with read(). A read preview cannot be used as an anchor. Match form accepts "
-        "exactly two arguments. Python files are syntax-checked before writes.",
+        "exactly two arguments. Multi-language syntax checks run before writes; active LSP "
+        "diagnostics attach after writes.",
         (
             'anchor = await self.ws.read("example.py"); '
             'print(await self.ws.replace(anchor, anchor.text.replace("return 1", "return 2")))',
@@ -115,10 +116,13 @@ _DETAILS = {
     ),
     "ws.run": _Details(
         "ShellResult with .returncode, .stdout, .stderr, .timed_out; success requires returncode=0.",
-        "Await the command and inspect its result. Tests/builds/Python use the default "
-        "read_only=False; read_only=True is reserved for recognized read-only shell commands.",
+        "Await the command and inspect its result. Tests, builds, typechecks, and mutations use "
+        "the default read_only=False; read_only=True is reserved for recognized read-only shell "
+        "commands.",
         (
-            'result = await self.ws.run("python -m unittest discover -s tests"); '
+            'status = await self.ws.run("git status --short", read_only=True); '
+            "print(status.returncode, status.stdout)",
+            'result = await self.ws.run("<repo test or build cmd>"); '
             "print(result.returncode, result.stdout, result.stderr)",
         ),
     ),
@@ -136,6 +140,91 @@ _DETAILS = {
         "str: recorded verification commands, status, and staleness after edits.",
         "Run checks again when edits make earlier evidence stale.",
         ("print(await self.ws.checks())",),
+    ),
+    "lsp.definition": _Details(
+        "str: definition location(s) as path:line:col.",
+        "line and column are 1-indexed (path, line, column).",
+        ('print(await self.lsp.definition("src/app.ts", 12, 8))',),
+    ),
+    "lsp.type_definition": _Details(
+        "str: type definition location(s) as path:line:col.",
+        "line and column are 1-indexed (path, line, column).",
+        ('print(await self.lsp.type_definition("src/app.ts", 12, 8))',),
+    ),
+    "lsp.implementation": _Details(
+        "str: concrete implementation location(s) as path:line:col.",
+        "line and column are 1-indexed (path, line, column).",
+        ('print(await self.lsp.implementation("src/service.go", 20, 6))',),
+    ),
+    "lsp.references": _Details(
+        "str: workspace reference location(s) as path:line:col.",
+        "line and column are 1-indexed (path, line, column); include_declaration defaults True.",
+        ('print(await self.lsp.references("src/app.ts", 12, 8))',),
+    ),
+    "lsp.hover": _Details(
+        "str: type signature and documentation at position.",
+        "line and column are 1-indexed (path, line, column).",
+        ('print(await self.lsp.hover("src/app.ts", 12, 8))',),
+    ),
+    "lsp.document_symbols": _Details(
+        "str: declarations in one file.",
+        "Uses LSP when available, with a built-in parser fallback when no server is installed.",
+        ('print(await self.lsp.document_symbols("src/app.ts"))',),
+    ),
+    "lsp.workspace_symbols": _Details(
+        "str: matching declarations across the workspace.",
+        "Queries active LSP servers when available, falling back to the built-in parser map.",
+        ('print(await self.lsp.workspace_symbols("Session"))',),
+    ),
+    "lsp.repository_map": _Details(
+        "str: compact workspace declaration map.",
+        "Alias for workspace_symbols(query); uses LSP with built-in parser fallback.",
+        ('print(await self.lsp.repository_map("auth"))',),
+    ),
+    "lsp.diagnostics": _Details(
+        "str: current LSP diagnostics for one file, or 'ok — no diagnostics'.",
+        "Check after edits to catch type/compile errors across supported languages.",
+        ('print(await self.lsp.diagnostics("src/app.ts"))',),
+    ),
+    "lsp.code_actions": _Details(
+        "str: numbered list of available LSP quickfixes/refactors (never applies edits).",
+        "line and column are 1-indexed (path, line, column); optional end_line, end_column, only.",
+        ('print(await self.lsp.code_actions("src/app.ts", 12, 8, only="quickfix"))',),
+    ),
+    "lsp.call_hierarchy": _Details(
+        "str: incoming callers and/or outgoing callees for the symbol at position.",
+        "line and column are 1-indexed (path, line, column); direction is 'incoming', 'outgoing', or 'both'.",
+        ('print(await self.lsp.call_hierarchy("src/app.ts", 12, 8, direction="both"))',),
+    ),
+    "lsp.incoming_calls": _Details(
+        "str: incoming callers of the symbol at position.",
+        "1-indexed (path, line, column) shorthand for call_hierarchy(..., direction='incoming').",
+        ('print(await self.lsp.incoming_calls("src/app.ts", 12, 8))',),
+    ),
+    "lsp.outgoing_calls": _Details(
+        "str: outgoing callees invoked from the symbol at position.",
+        "1-indexed (path, line, column) shorthand for call_hierarchy(..., direction='outgoing').",
+        ('print(await self.lsp.outgoing_calls("src/app.ts", 12, 8))',),
+    ),
+    "lsp.changed_symbols": _Details(
+        "str: declarations in Git-changed source files.",
+        "Uses document_symbols (LSP with parser fallback) across modified workspace files.",
+        ("print(await self.lsp.changed_symbols())",),
+    ),
+    "lsp.rename_preview": _Details(
+        "str: workspace rename edit preview (read-only, never applies changes).",
+        "line and column are 1-indexed (path, line, column). Preview before calling rename_apply.",
+        ('print(await self.lsp.rename_preview("src/app.ts", 12, 8, "newName"))',),
+    ),
+    "lsp.rename_apply": _Details(
+        "str: atomic workspace rename report via apply_patch.",
+        "line and column are 1-indexed (path, line, column). Prefer rename_preview first; blocked in read-only/plan mode.",
+        ('print(await self.lsp.rename_apply("src/app.ts", 12, 8, "newName"))',),
+    ),
+    "lsp.status": _Details(
+        "str: active LSP clients, detected workspace languages, binary sources, and install hints.",
+        "Read-only status check for diagnosing available or missing language servers.",
+        ("print(await self.lsp.status())",),
     ),
     "task.orchestrate": _Details(
         "str: consolidated multi-subagent wave report, applied files, and conflict diagnostics.",
