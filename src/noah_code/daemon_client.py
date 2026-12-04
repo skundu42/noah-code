@@ -888,6 +888,38 @@ def _reap_child_pid(pid: Any) -> None:
             os.waitpid(pid, os.WNOHANG)
 
 
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if *pid* still exists after reaping if it is our child."""
+    _reap_child_pid(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _wait_for_pid_exit(pid: Any, *, timeout: float) -> bool:
+    """Poll until *pid* has actually exited (or *timeout* elapses)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    if pid == os.getpid():
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.01
+    while True:
+        if not _pid_is_alive(pid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 1.5, 0.05)
+
+
 def _wait_for_lock_release(paths: DaemonPaths, *, timeout: float) -> bool:
     deadline = time.monotonic() + max(0.0, timeout)
     delay = 0.02
@@ -1157,6 +1189,7 @@ def stop_daemon(
 ) -> dict[str, Any]:
     """Stop a running Noah daemon gracefully (or with ``force=True``)."""
     resolved = paths or resolve_daemon_paths()
+    deadline = time.monotonic() + max(0.0, timeout)
     conn, meta, _err = _probe_running(resolved, timeout=min(1.5, timeout))
     if conn is not None:
         pid = conn.health.get("pid")
@@ -1164,20 +1197,27 @@ def stop_daemon(
             force=force,
             timeout=min(5.0, timeout),
         )
-        stopped = _wait_for_lock_release(resolved, timeout=timeout)
-        if (
-            not stopped
-            and force
-            and isinstance(pid, int)
-            and pid > 0
-            and is_daemon_lock_held(resolved)
-        ):
+        stopped = _wait_for_lock_release(resolved, timeout=max(0.0, deadline - time.monotonic()))
+        remote_pid: int | None = (
+            pid
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and pid != os.getpid()
+            else None
+        )
+        if not stopped and force and remote_pid is not None and is_daemon_lock_held(resolved):
             with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
-            stopped = _wait_for_lock_release(resolved, timeout=2.0)
+                os.kill(remote_pid, signal.SIGTERM)
+            stopped = _wait_for_lock_release(
+                resolved, timeout=max(2.0, deadline - time.monotonic())
+            )
         if not stopped:
             raise DaemonError(f"daemon (pid={pid}) did not stop within {timeout:.1f}s")
-        _reap_child_pid(pid)
+        exited = _wait_for_pid_exit(pid, timeout=max(0.5, deadline - time.monotonic()))
+        if not exited and force and remote_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(remote_pid, signal.SIGTERM)
+            exited = _wait_for_pid_exit(remote_pid, timeout=2.0)
+        if not exited:
+            raise DaemonError(f"daemon (pid={pid}) did not exit within {timeout:.1f}s")
         _cleanup_stale_files(resolved, meta)
         return {"stopped": True, "was_running": True, "pid": pid}
 
@@ -1188,11 +1228,13 @@ def stop_daemon(
                 "daemon lock is held but HTTP endpoint is unresponsive; pass force=True to signal it"
             )
         if lock_pid is not None and lock_pid > 0:
-            with contextlib.suppress(OSError):
-                os.kill(lock_pid, signal.SIGTERM)
-            if not _wait_for_lock_release(resolved, timeout=timeout):
+            if lock_pid != os.getpid():
+                with contextlib.suppress(OSError):
+                    os.kill(lock_pid, signal.SIGTERM)
+            if not _wait_for_lock_release(resolved, timeout=max(0.0, deadline - time.monotonic())):
                 raise DaemonError(f"unresponsive daemon (pid={lock_pid}) did not stop")
-            _reap_child_pid(lock_pid)
+            if not _wait_for_pid_exit(lock_pid, timeout=max(0.5, deadline - time.monotonic())):
+                raise DaemonError(f"unresponsive daemon (pid={lock_pid}) did not exit")
         _cleanup_stale_files(resolved, meta)
         return {"stopped": True, "was_running": True, "pid": lock_pid}
 

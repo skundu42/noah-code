@@ -1034,3 +1034,79 @@ def test_idle_elapsed_supports_wall_clock_and_monotonic_timestamps(tmp_path: Pat
     assert 24.0 <= epoch_elapsed <= 30.0
     mono_elapsed = daemon._idle_elapsed_seconds(max(1.0, time.monotonic() - 12.0))
     assert 11.0 <= mono_elapsed <= 17.0
+
+
+def test_daemon_shutdown_does_not_block_asyncio_run_on_slow_prewarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slow/blocked prewarm must run on a daemon thread so asyncio.run() exits immediately."""
+    from noah_code.daemon import _prewarm_agent_runtime
+
+    paths = _make_short_paths(tmp_path, "slowpw")
+    prewarm_started = threading.Event()
+    release_prewarm = threading.Event()
+
+    async def fake_serve_unix(
+        service: Any,
+        socket_path: Path,
+        *,
+        auth_token: str,
+        verify_peer_uid: bool = True,
+        on_shutdown: Any = None,
+    ) -> _FakeEndpoint:
+        _ = (service, auth_token, verify_peer_uid, on_shutdown)
+        ep = _FakeEndpoint(socket_path)
+        await ep.bind()
+        return ep
+
+    def slow_prewarm() -> None:
+        prewarm_started.set()
+        release_prewarm.wait(timeout=10.0)
+
+    daemon = NoahDaemon(
+        paths,
+        config=NoahCodeConfig(),
+        idle_timeout_seconds=0.0,
+        prewarm=True,
+        prewarm_fn=slow_prewarm,
+        serve_unix_fn=fake_serve_unix,
+        service_factory=_FakeService,
+    )
+
+    async def _run_and_stop_immediately() -> None:
+        serve_task = asyncio.create_task(daemon.serve_forever(install_signals=False))
+        deadline = time.monotonic() + 2.0
+        while not prewarm_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert prewarm_started.is_set()
+        assert daemon._prewarm_thread is not None
+        assert daemon._prewarm_thread.daemon is True
+        await daemon.request_shutdown()
+        await serve_task
+
+    try:
+        started_at = time.monotonic()
+        asyncio.run(_run_and_stop_immediately())
+        elapsed = time.monotonic() - started_at
+        # Must NOT block on release_prewarm (10s) inside loop.shutdown_default_executor().
+        assert elapsed < 1.5, f"asyncio.run stalled {elapsed:.2f}s waiting on prewarm thread"
+        assert not is_daemon_lock_held(paths)
+        assert daemon._prewarm_cancel.is_set()
+    finally:
+        release_prewarm.set()
+
+    # Cancel event prevents _prewarm_agent_runtime from importing litellm after shutdown starts.
+    called: list[str] = []
+    cancel_ev = threading.Event()
+
+    def _fake_load_agent() -> None:
+        called.append("agent")
+        cancel_ev.set()
+
+    def _fake_litellm() -> None:
+        called.append("litellm")
+
+    monkeypatch.setattr("noah_code.host._load_agent_runtime", _fake_load_agent)
+    monkeypatch.setattr("noah_code.llm._litellm", _fake_litellm)
+    _prewarm_agent_runtime(cancel_ev)
+    assert called == ["agent"]

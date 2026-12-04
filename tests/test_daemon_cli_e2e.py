@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -840,3 +841,57 @@ def test_stdlib_cached_update_notice_honors_check_enabled_not_auto_install(
     # check_enabled = false MUST suppress update notices!
     cfg_path.write_text("[updates]\ncheck_enabled = false\n")
     assert _read_cached_update_notice_stdlib() is None
+
+
+def test_stop_daemon_waits_for_pid_exit_and_immediate_stop_leaves_no_lingering_pid(
+    daemon_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop_daemon() must wait until the daemon PID actually exits; immediate stop never lingers."""
+    import noah_code.daemon_client as dc
+
+    paths = resolve_daemon_paths(daemon_env)
+
+    # 1. Live daemon with prewarm enabled: start -> immediate stop must leave 0 lingering PIDs.
+    conn = ensure_daemon_running(paths, timeout=10.0)
+    live_pid = int(conn.health["pid"])
+    assert _pid_alive(live_pid)
+
+    t0 = time.monotonic()
+    res = stop_daemon(paths, timeout=5.0)
+    stop_elapsed = time.monotonic() - t0
+    assert res["stopped"] is True
+    assert res["pid"] == live_pid
+    assert stop_elapsed < 2.0, f"immediate daemon stop took too long ({stop_elapsed:.2f}s)"
+    # Must ALREADY be dead upon return (no polling loop needed).
+    assert not _pid_alive(live_pid), f"daemon pid {live_pid} lingered after stop_daemon returned"
+
+    # 2. Synthetic delayed process exit: stop_daemon() must wait for PID exit after lock release.
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.35)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        fake_client = SimpleNamespace(shutdown=lambda **_kw: {"status": "shutting_down"})
+        fake_conn = SimpleNamespace(
+            health={"pid": sleeper.pid, "version": "test"},
+            socket_path=paths.socket_path,
+            client=lambda **_kw: fake_client,
+        )
+        monkeypatch.setattr(dc, "_probe_running", lambda *_a, **_kw: (fake_conn, None, None))
+        monkeypatch.setattr(dc, "_wait_for_lock_release", lambda *_a, **_kw: True)
+        monkeypatch.setattr(dc, "_cleanup_stale_files", lambda *_a, **_kw: None)
+
+        wait_start = time.monotonic()
+        result = stop_daemon(paths, timeout=5.0)
+        wait_elapsed = time.monotonic() - wait_start
+        assert result["stopped"] is True
+        assert result["pid"] == sleeper.pid
+        assert wait_elapsed >= 0.25
+        assert not _pid_alive(sleeper.pid)
+    finally:
+        if sleeper.poll() is None:
+            sleeper.kill()
+            sleeper.wait(timeout=2.0)

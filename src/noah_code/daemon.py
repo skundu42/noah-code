@@ -11,6 +11,7 @@ import os
 import signal
 import stat
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -63,12 +64,16 @@ class _ServeUnixProtocol(Protocol):
     ) -> _UnixEndpointProtocol: ...
 
 
-def _prewarm_agent_runtime() -> None:
+def _prewarm_agent_runtime(cancel_event: threading.Event | None = None) -> None:
     """Load heavy agent/LLM modules off the event loop so first turn is warm."""
+    if cancel_event is not None and cancel_event.is_set():
+        return
     from noah_code.host import _load_agent_runtime
     from noah_code.llm import _litellm
 
     _load_agent_runtime()
+    if cancel_event is not None and cancel_event.is_set():
+        return
     with contextlib.suppress(Exception):
         _litellm()
 
@@ -200,7 +205,9 @@ class NoahDaemon:
         self._history_limit_override = history_limit
         self._watchdog_interval = float(watchdog_interval_seconds)
         self._prewarm_enabled = prewarm
-        self._prewarm_fn = prewarm_fn or _prewarm_agent_runtime
+        self._prewarm_fn = prewarm_fn
+        self._prewarm_cancel = threading.Event()
+        self._prewarm_thread: threading.Thread | None = None
         self._serve_unix_fn = serve_unix_fn
         self._service_factory = service_factory or AgentService
         self._clock = clock
@@ -354,12 +361,41 @@ class NoahDaemon:
             return self._service_factory(workspace, config)
 
     async def _run_prewarm(self) -> None:
+        """Run runtime pre-warming on a dedicated daemon thread so shutdown never stalls."""
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[None] = loop.create_future()
+
+        def _finish() -> None:
+            if not done.done():
+                done.set_result(None)
+
+        def _worker() -> None:
+            try:
+                if self._prewarm_cancel.is_set():
+                    return
+                if self._prewarm_fn is not None:
+                    self._prewarm_fn()
+                else:
+                    _prewarm_agent_runtime(self._prewarm_cancel)
+            except Exception as exc:  # noqa: BLE001
+                if not self._prewarm_cancel.is_set():
+                    logger.warning("background runtime pre-warm failed: %s", exc)
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_finish)
+
+        thread = threading.Thread(
+            target=_worker,
+            name="noah-daemon-prewarm",
+            daemon=True,
+        )
+        self._prewarm_thread = thread
+        thread.start()
         try:
-            await asyncio.to_thread(self._prewarm_fn)
+            await done
         except asyncio.CancelledError:
+            self._prewarm_cancel.set()
             raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("background runtime pre-warm failed: %s", exc)
 
     def _read_service_stats(self) -> dict[str, Any]:
         service = self._service
@@ -489,6 +525,7 @@ class NoahDaemon:
                     await self._watchdog_task
             self._watchdog_task = None
 
+            self._prewarm_cancel.set()
             if self._prewarm_task is not None and self._prewarm_task is not current:
                 if not self._prewarm_task.done():
                     self._prewarm_task.cancel()
