@@ -17,12 +17,12 @@ class PermissionModeOption:
 
 PERMISSION_MODES = (
     PermissionModeOption(
-        "normal", "Normal (recommended)",
-        "Ask before commands that need approval; keep protective blocks enabled.",
+        "auto", "Auto (recommended)",
+        "Approve routine actions automatically; block interpreters and keep risky-action approvals.",
     ),
     PermissionModeOption(
-        "auto", "Auto",
-        "Approve routine actions automatically; block interpreters and keep risky-action approvals.",
+        "normal", "Normal",
+        "Ask before commands that need approval; keep protective blocks enabled.",
     ),
     PermissionModeOption(
         "yolo", "YOLO",

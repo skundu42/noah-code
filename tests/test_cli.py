@@ -859,3 +859,129 @@ def test_serve_restricts_workspace_by_default_when_path_given(
     res_no_path = CliRunner().invoke(cli_group, ["serve"])
     assert res_no_path.exit_code == 0
     assert captured[-1] == (None, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_console", [False, True])
+async def test_interactive_relaunch_runs_after_host_close_only_when_requested(
+    monkeypatch, tmp_path: Path, use_console: bool
+) -> None:
+    events: list[str] = []
+
+    class _RestartHost:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self._restart_after_exit = False
+
+        async def run_tui(self, **_kwargs: object) -> int:
+            events.append("run_tui")
+            self._restart_after_exit = True
+            return 0
+
+        async def run_interactive(self) -> int:
+            events.append("run_interactive")
+            self._restart_after_exit = True
+            return 0
+
+        async def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setattr("noah_code.cli.user_default_model", lambda: "openai/gpt")
+    monkeypatch.setattr("noah_code.cli.AgentHost", _RestartHost)
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: tmp_path / "missing.toml")
+    monkeypatch.setenv("NOAH_CODE_SESSION_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setattr("noah_code.cli._relaunch_current_process", lambda: events.append("relaunch"))
+
+    exit_code = await _interactive(use_console=use_console, **_interactive_kwargs(tmp_path))  # type: ignore[arg-type]
+
+    assert exit_code == 0
+    expected_run = "run_interactive" if use_console else "run_tui"
+    assert events == [expected_run, "close", "relaunch"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_val", "restart_flag"),
+    [(1, True), (0, False), (0, "truthy-not-bool")],
+)
+async def test_interactive_does_not_relaunch_on_nonzero_or_non_true_flag(
+    monkeypatch, tmp_path: Path, exit_val: int, restart_flag: object
+) -> None:
+    events: list[str] = []
+
+    class _NoRestartHost:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self._restart_after_exit = restart_flag
+
+        async def run_tui(self, **_kwargs: object) -> int:
+            events.append("run_tui")
+            return exit_val
+
+        async def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setattr("noah_code.cli.user_default_model", lambda: "openai/gpt")
+    monkeypatch.setattr("noah_code.cli.AgentHost", _NoRestartHost)
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: tmp_path / "missing.toml")
+    monkeypatch.setenv("NOAH_CODE_SESSION_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setattr("noah_code.cli._relaunch_current_process", lambda: events.append("relaunch"))
+
+    code = await _interactive(use_console=False, **_interactive_kwargs(tmp_path))  # type: ignore[arg-type]
+
+    assert code == exit_val
+    assert events == ["run_tui", "close"]
+
+
+def test_relaunch_current_process_guards_and_exec_targets(monkeypatch, tmp_path: Path) -> None:
+    import sys
+
+    from noah_code.cli import _relaunch_current_process
+
+    exec_calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        "noah_code.cli.os.execv",
+        lambda path, argv: exec_calls.append((str(path), list(argv))),
+    )
+    monkeypatch.setattr("noah_code.cli.sys.argv", ["noah", "--mode", "plan"])
+
+    class _FakeStream:
+        def __init__(self, tty: bool) -> None:
+            self._tty = tty
+
+        def isatty(self) -> bool:
+            return self._tty
+
+        def flush(self) -> None:
+            pass
+
+    # 1. Under PYTEST_CURRENT_TEST (default in pytest), relaunch is always a no-op.
+    monkeypatch.setattr("noah_code.cli.sys.stdin", _FakeStream(True))
+    monkeypatch.setattr("noah_code.cli.sys.stdout", _FakeStream(True))
+    _relaunch_current_process()
+    assert exec_calls == []
+
+    # 2. Without PYTEST_CURRENT_TEST, non-TTY streams still guard against os.execv.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr("noah_code.cli.sys.stdin", _FakeStream(False))
+    monkeypatch.setattr("noah_code.cli.sys.stdout", _FakeStream(True))
+    _relaunch_current_process()
+    assert exec_calls == []
+
+    # 3. TTY + executable <sys.prefix>/bin/noah -> execs that binary once.
+    fake_prefix = tmp_path / "venv"
+    noah_bin = fake_prefix / "bin" / "noah"
+    noah_bin.parent.mkdir(parents=True)
+    noah_bin.write_text("#!/bin/sh\n")
+    noah_bin.chmod(0o755)
+    monkeypatch.setattr("noah_code.cli.sys.prefix", str(fake_prefix))
+    monkeypatch.setattr("noah_code.cli.sys.stdin", _FakeStream(True))
+    monkeypatch.setattr("noah_code.cli.sys.stdout", _FakeStream(True))
+    _relaunch_current_process()
+    assert exec_calls == [(str(noah_bin), [str(noah_bin), "--mode", "plan"])]
+
+    # 4. Missing bin/noah -> falls back to sys.executable -m noah_code.
+    exec_calls.clear()
+    noah_bin.unlink()
+    _relaunch_current_process()
+    assert exec_calls == [
+        (sys.executable, [sys.executable, "-m", "noah_code", "--mode", "plan"])
+    ]

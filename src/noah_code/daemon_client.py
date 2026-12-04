@@ -1546,9 +1546,9 @@ def _resolve_user_permission_mode_stdlib() -> str:
             raise ValueError(f"invalid configuration: {key} must be a boolean")
     if data.get("yolo"):
         return "yolo"
-    if data.get("auto_approve"):
-        return "auto"
-    return "normal"
+    if data.get("auto_approve") is False:
+        return "normal"
+    return "auto"
 
 
 def _build_run_overrides(
@@ -1600,8 +1600,8 @@ def _build_run_overrides(
     else:
         eff_perm = _resolve_user_permission_mode_stdlib()
 
-    # Always send resolved permission_mode & sandbox posture so a normal invocation
-    # can NEVER silently reattach to a previous idle --yolo / unsafe session.
+    # Always send resolved permission_mode & sandbox posture so a default/normal
+    # invocation can NEVER silently reattach to a previous idle --yolo / unsafe session.
     overrides["permission_mode"] = eff_perm
     overrides["unsafe_inprocess_code_execution"] = bool(
         unsafe_inprocess_code_execution or _env_truthy("NOAH_CODE_UNSAFE_INPROCESS")

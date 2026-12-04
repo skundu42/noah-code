@@ -16,7 +16,16 @@ from noah_code.config import (
     user_permission_mode,
 )
 from noah_code.host import AgentHost
+from noah_code.permission_modes import PERMISSION_MODES
 from noah_code.workspace import Workspace
+
+
+def test_permission_modes_order_and_recommended_label() -> None:
+    assert [option.key for option in PERMISSION_MODES] == ["auto", "normal", "yolo"]
+    by_key = {option.key: option for option in PERMISSION_MODES}
+    assert by_key["auto"].label == "Auto (recommended)"
+    assert by_key["normal"].label == "Normal"
+    assert "(recommended)" not in by_key["normal"].label
 
 
 @pytest.fixture
@@ -59,7 +68,8 @@ def test_switching_from_yolo_clears_previous_bypass(user_config: Path, mode: str
         ("", None),
         ('model = "configured-model"\n', None),
         ("auto_approve = false\n", "normal"),
-        ("yolo = false\n", "normal"),
+        ("auto_approve = false\nyolo = false\n", "normal"),
+        ("yolo = false\n", "auto"),
         ("auto_approve = true\n", "auto"),
         ("yolo = true\n", "yolo"),
         ("auto_approve = true\nyolo = true\n", "yolo"),
@@ -153,7 +163,7 @@ def test_nonboolean_saved_flags_are_not_interpreted_as_modes(
 async def test_host_updates_permissions_only_after_saving_before_start(
     tmp_path: Path, user_config: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    config = NoahCodeConfig(session_dir=tmp_path / "sessions", yolo=True)
+    config = NoahCodeConfig(session_dir=tmp_path / "sessions", auto_approve=False, yolo=True)
     host = AgentHost(Workspace(root=tmp_path.resolve()), config, llm=FakeLLMClient())
     saved: list[str] = []
 
@@ -212,7 +222,7 @@ async def test_host_rejects_invalid_mode_before_saving(
         await host.configure_permission_mode("unknown")
 
     save.assert_not_called()
-    assert host.config.auto_approve is False
+    assert host.config.auto_approve is True
     assert host.config.yolo is False
     assert not user_config.exists()
 
@@ -234,6 +244,6 @@ async def test_host_rejects_permission_change_once_agent_exists(
         await host.configure_permission_mode("yolo")
 
     save.assert_not_called()
-    assert host.config.auto_approve is False
+    assert host.config.auto_approve is True
     assert host.config.yolo is False
     assert not user_config.exists()

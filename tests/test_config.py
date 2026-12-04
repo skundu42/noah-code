@@ -23,9 +23,17 @@ from noah_code.config import (
 
 def test_defaults_and_cli_override(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("NOAH_CODE_MODEL", raising=False)
-    cfg = load_config(tmp_path, cli_overrides={"model": "claude-opus-4-8", "auto_approve": True})
+    monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: tmp_path / "missing.toml")
+    default_cfg = load_config(tmp_path)
+    assert default_cfg.auto_approve is True
+    assert default_cfg.yolo is False
+    assert NoahCodeConfig().auto_approve is True
+    assert NoahCodeConfig().yolo is False
+
+    cfg = load_config(tmp_path, cli_overrides={"model": "claude-opus-4-8", "auto_approve": False})
     assert cfg.model == "claude-opus-4-8"
-    assert cfg.auto_approve is True
+    assert cfg.auto_approve is False
     assert NoahCodeConfig().efficiency.lazy_mcp is True
     assert NoahCodeConfig().efficiency.memory_distillation == "heuristic"
     assert NoahCodeConfig().efficiency.context_token_budget == 64_000
@@ -54,10 +62,8 @@ def test_env_overrides_project(tmp_path: Path, monkeypatch) -> None:
 def test_project_config_cannot_weaken_security(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
     monkeypatch.delenv("NOAH_CODE_AUTO_UPDATE", raising=False)
-    monkeypatch.setattr(
-        "noah_code.config._user_config_path",
-        lambda: tmp_path / "home" / ".config" / "noah-code" / "config.toml",
-    )
+    user_config = tmp_path / "home" / ".config" / "noah-code" / "config.toml"
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: user_config)
     conf = tmp_path / ".noah-code"
     conf.mkdir()
     (conf / "config.toml").write_text(
@@ -78,7 +84,7 @@ def test_project_config_cannot_weaken_security(tmp_path: Path, monkeypatch) -> N
         "enabled = false\n"
     )
     cfg = load_config(tmp_path, cli_overrides={"mode": "plan"})
-    assert cfg.auto_approve is False
+    assert cfg.auto_approve is True
     assert cfg.yolo is False
     assert cfg.checkpoints.enabled is True
     assert cfg.unsafe_inprocess_code_execution is False
@@ -88,9 +94,18 @@ def test_project_config_cannot_weaken_security(tmp_path: Path, monkeypatch) -> N
     assert cfg.lsp.servers == {}
     assert cfg.processes.max_jobs == 8
     assert cfg.updates.auto_install is False
+
+    # When user config explicitly opts into normal mode (auto_approve = false),
+    # an untrusted repository config MUST NOT flip auto_approve back to true or set yolo.
+    user_config.parent.mkdir(parents=True, exist_ok=True)
+    user_config.write_text("auto_approve = false\n")
+    strict_cfg = load_config(tmp_path, cli_overrides={"mode": "plan"})
+    assert strict_cfg.auto_approve is False
+    assert strict_cfg.yolo is False
+
     from noah_code.permissions import PermissionEngine
 
-    engine = PermissionEngine(cfg.permission_rules, mode=cfg.mode, yolo=cfg.yolo)
+    engine = PermissionEngine(strict_cfg.permission_rules, mode=strict_cfg.mode, yolo=strict_cfg.yolo)
     assert engine.decide("read", ".env").action == "deny"
     assert engine.decide("edit", "app.py").action == "deny"
     assert engine.decide("bash", "git push origin main").action == "deny"

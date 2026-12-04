@@ -194,7 +194,7 @@ def _configure_first_run_permissions() -> str:
     click.echo("Saved for future launches; override with --permissions MODE.", err=True)
     selected = click.prompt(
         "Default permission mode", type=click.Choice([option.key for option in permission_modes]),
-        default="normal", show_default=True, err=True,
+        default="auto", show_default=True, err=True,
     )
     path = _cli_dep("save_user_permission_mode")(selected)
     click.echo(f"Saved {selected} permission mode in {path}.", err=True)
@@ -1751,6 +1751,32 @@ def _build_remote_overrides(
     return overrides
 
 
+def _relaunch_current_process() -> None:
+    """Re-exec the current Noah Code process in place after an interactive upgrade."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        stdin_tty = bool(sys.stdin is not None and sys.stdin.isatty())
+        stdout_tty = bool(sys.stdout is not None and sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):
+        return
+    if not (stdin_tty and stdout_tty):
+        return
+    import contextlib
+    from pathlib import Path
+
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.flush()
+
+    noah_bin = Path(sys.prefix) / "bin" / "noah"
+    if noah_bin.is_file() and os.access(noah_bin, os.X_OK):
+        os.execv(str(noah_bin), [str(noah_bin), *sys.argv[1:]])
+    else:
+        os.execv(sys.executable, [sys.executable, "-m", "noah_code", *sys.argv[1:]])
+
+
 async def _interactive(
     *,
     path: str | None,
@@ -1771,11 +1797,10 @@ async def _interactive(
     import asyncio
 
     from noah_code.config import ConfigError, NoahCodeConfig, load_config
-    from noah_code.permission_modes import permission_mode_flags
     from noah_code.redaction import safe_error_message
     from noah_code.sessions import SessionError
 
-    permission_choice = _permission_override(auto, yolo, permissions)
+    _permission_override(auto, yolo, permissions)
     first_run = _cli_dep("user_default_model")() is None
     frontend: Literal["tui", "console"] | None = "console" if use_console else None
     prepared, code = await _prepare(
@@ -1857,24 +1882,7 @@ async def _interactive(
                 workspace.root,
                 cli_overrides={**overrides, "session_dir": store.session_dir},
             )
-    permission_setup_required = (
-        meta is None and not (continue_session or session_id)
-        and permission_choice is None
-        and not os.environ.get("NOAH_CODE_AUTO")
-        and _cli_dep("user_permission_mode")() is None
-    )
-    if permission_setup_required and not use_tui:
-        try:
-            selected_permissions = _configure_first_run_permissions()
-        except (OSError, ValueError, ConfigError) as exc:
-            click.echo(f"error: permission setup failed: {exc}", err=True)
-            return EXIT_CONFIG
-        except click.Abort:
-            click.echo("error: permission setup was cancelled", err=True)
-            return EXIT_CONFIG
-        flags = permission_mode_flags(selected_permissions)
-        config.auto_approve = flags["auto_approve"]
-        config.yolo = flags["yolo"]
+    permission_setup_required = False
     agent_host_cls = _lazy_symbol("AgentHost")
     daemon_conn = None
     daemon_enabled = bool(getattr(getattr(config, "daemon", None), "enabled", True))
@@ -1942,21 +1950,25 @@ async def _interactive(
             )
             or model_setup_required(meta.model if meta is not None else config.model)
         )
+        exit_code = EXIT_OK
         try:
             try:
-                return await host.run_tui(
+                exit_code = await host.run_tui(
                     onboarding_required=onboarding_required,
                     permission_setup_required=permission_setup_required,
                 )
             except RuntimeError as exc:
                 click.echo(f"error: {exc}", err=True)
-                return EXIT_CONFIG
+                exit_code = EXIT_CONFIG
             except KeyboardInterrupt:
-                return EXIT_SIGINT
+                exit_code = EXIT_SIGINT
         finally:
             # run_tui closes itself, but an import failure or a close that was
             # cut short by cancellation must not leak leases, storage, or tools.
             await host.close()
+        if exit_code == EXIT_OK and getattr(host, "_restart_after_exit", False) is True:
+            _relaunch_current_process()
+        return exit_code
     if resume_picker and meta is None:
         if daemon_conn is not None:
             from noah_code.remote_host import RemoteAgentHost
@@ -2020,13 +2032,17 @@ async def _interactive(
             store=store,
             ui=console_ui_cls(markdown=config.ui.markdown),
         )
+    exit_code = EXIT_OK
     try:
         try:
-            return await host.run_interactive()
+            exit_code = await host.run_interactive()
         except KeyboardInterrupt:
-            return EXIT_SIGINT
+            exit_code = EXIT_SIGINT
     finally:
         await host.close()
+    if exit_code == EXIT_OK and getattr(host, "_restart_after_exit", False) is True:
+        _relaunch_current_process()
+    return exit_code
 
 
 def _parse_attach_endpoint(url: str) -> tuple[str, int, bool, str]:

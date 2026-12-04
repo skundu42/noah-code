@@ -1,4 +1,4 @@
-"""First-run permission choices persist without changing unattended launches."""
+"""Default auto mode launches without blocking permission prompts while preserving explicit overrides."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import click
 import pytest
 from click.testing import CliRunner
 
-from noah_code.cli import cli_group, interactive_cmd
+from noah_code.cli import _configure_first_run_permissions, cli_group, interactive_cmd
 from noah_code.host import HostResult
 
 
@@ -51,68 +52,89 @@ def setup_launch(tmp_path: Path, monkeypatch):
     return config_path, launches
 
 
-@pytest.mark.parametrize("mode", ["normal", "auto", "yolo"])
 @pytest.mark.parametrize("explicit_console", [True, False])
-def test_console_first_choice_applies_immediately_and_is_saved_once(
-    setup_launch, tmp_path, mode, explicit_console,
+def test_console_defaults_to_auto_without_blocking_prompt(
+    setup_launch, tmp_path, explicit_console,
 ):
     config_path, launches = setup_launch
     if not explicit_console:
         with config_path.open("a") as stream:
             stream.write('[ui]\nfrontend = "console"\n')
-    arguments = [str(tmp_path), *(["--console"] if explicit_console else [])]
-    runner = CliRunner()
-    result = runner.invoke(interactive_cmd, arguments, input=f"{mode}\n")
-    assert result.exit_code == 0, result.output
-    assert "Normal (recommended)" in result.output
-    assert "block interpreters" in result.output
-    assert "Skip permission checks and approval prompts" in result.output
-    assert launches[-1].config.auto_approve is (mode == "auto")
-    assert launches[-1].config.yolo is (mode == "yolo")
-    saved = tomllib.loads(config_path.read_text())
-    assert saved["auto_approve"] is (mode == "auto")
-    assert saved["yolo"] is (mode == "yolo")
-    again = runner.invoke(interactive_cmd, arguments)
-    assert again.exit_code == 0, again.output
-    assert "Default permission mode" not in again.output
-    assert launches[-1].config.yolo is (mode == "yolo")
-
-
-def test_console_enter_defaults_to_normal_and_cancel_starts_nothing(setup_launch, tmp_path):
-    config_path, launches = setup_launch
-    result = CliRunner().invoke(interactive_cmd, ["--console", str(tmp_path)], input="\x03")
-    assert result.exit_code != 0
-    assert launches == []
-    assert "yolo" not in tomllib.loads(config_path.read_text())
-    result = CliRunner().invoke(interactive_cmd, ["--console", str(tmp_path)], input="\n")
-    assert result.exit_code == 0, result.output
-    assert not launches[-1].config.yolo and not launches[-1].config.auto_approve
-
-
-def test_console_save_failure_does_not_start_or_replace_settings(
-    setup_launch, tmp_path, monkeypatch,
-):
-    config_path, launches = setup_launch
     before = config_path.read_bytes()
-
-    def fail(mode):
-        raise OSError("read-only config")
-
-    monkeypatch.setattr("noah_code.cli.save_user_permission_mode", fail)
-    result = CliRunner().invoke(interactive_cmd, ["--console", str(tmp_path)], input="yolo\n")
-    assert result.exit_code == 2
-    assert "permission setup failed" in result.output
-    assert not launches
+    arguments = [str(tmp_path), *(["--console"] if explicit_console else [])]
+    result = CliRunner().invoke(interactive_cmd, arguments)
+    assert result.exit_code == 0, result.output
+    assert "Default permission mode" not in result.output
+    assert launches[-1].frontend == "console"
+    assert launches[-1].config.auto_approve is True
+    assert launches[-1].config.yolo is False
     assert config_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("options", [[], ["--model", "explicit-alias"]])
-def test_tui_with_preconfigured_model_still_gets_permission_setup(setup_launch, tmp_path, options):
+def test_tui_defaults_to_auto_without_permission_setup_gate(setup_launch, tmp_path, options):
     config_path, launches = setup_launch
+    before = config_path.read_bytes()
     result = CliRunner().invoke(interactive_cmd, [str(tmp_path), *options])
     assert result.exit_code == 0, result.output
-    assert launches[-1].options["permission_setup_required"] is True
-    assert "yolo" not in tomllib.loads(config_path.read_text())
+    assert launches[-1].frontend == "tui"
+    assert launches[-1].options["permission_setup_required"] is False
+    assert launches[-1].config.auto_approve is True
+    assert launches[-1].config.yolo is False
+    assert config_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("console_flag", [[], ["--console"]])
+def test_saved_auto_approve_false_restores_normal_mode(setup_launch, tmp_path, console_flag):
+    config_path, launches = setup_launch
+    config_path.write_text('model = "test-alias"\nauto_approve = false\n')
+    result = CliRunner().invoke(interactive_cmd, [*console_flag, str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "Default permission mode" not in result.output
+    assert launches[-1].config.auto_approve is False
+    assert launches[-1].config.yolo is False
+    if not console_flag:
+        assert launches[-1].options["permission_setup_required"] is False
+
+
+@pytest.mark.parametrize("mode", ["normal", "auto", "yolo"])
+def test_permission_helper_defaults_to_auto_and_persists_explicit_choice(
+    setup_launch, mode,
+):
+    config_path, _launches = setup_launch
+
+    @click.command()
+    def cmd() -> None:
+        _configure_first_run_permissions()
+
+    result = CliRunner().invoke(cmd, input=f"{mode}\n")
+    assert result.exit_code == 0, result.output
+    assert "Auto (recommended)" in result.output
+    assert "Normal (recommended)" not in result.output
+    assert "block interpreters" in result.output
+    assert "Skip permission checks and approval prompts" in result.output
+    saved = tomllib.loads(config_path.read_text())
+    assert saved["auto_approve"] is (mode == "auto")
+    assert saved["yolo"] is (mode == "yolo")
+
+
+def test_permission_helper_enter_defaults_to_auto_and_cancel_writes_nothing(setup_launch):
+    config_path, _launches = setup_launch
+    before = config_path.read_bytes()
+
+    @click.command()
+    def cmd() -> None:
+        _configure_first_run_permissions()
+
+    cancelled = CliRunner().invoke(cmd, input="\x03")
+    assert cancelled.exit_code != 0
+    assert config_path.read_bytes() == before
+
+    defaulted = CliRunner().invoke(cmd, input="\n")
+    assert defaulted.exit_code == 0, defaulted.output
+    saved = tomllib.loads(config_path.read_text())
+    assert saved["auto_approve"] is True
+    assert saved["yolo"] is False
 
 
 @pytest.mark.parametrize(
@@ -145,18 +167,22 @@ def test_conflicting_modes_fail_before_startup(setup_launch, tmp_path, flags):
     assert not launches and config_path.read_bytes() == before
 
 
-def test_unattended_run_does_not_prompt_or_save_a_mode(setup_launch, tmp_path):
+def test_unattended_run_defaults_to_auto_without_prompt_or_saving(setup_launch, tmp_path):
     config_path, launches = setup_launch
     before = config_path.read_bytes()
     result = CliRunner().invoke(cli_group, ["run", "Explain the code", str(tmp_path), "--json"])
     assert result.exit_code == 0, result.output
     assert launches[-1].frontend == "run"
+    assert launches[-1].config.auto_approve is True
+    assert launches[-1].config.yolo is False
     assert "Default permission mode" not in result.output
     assert config_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("setting", ["true", "false"])
-def test_environment_mode_skips_setup(setup_launch, tmp_path, monkeypatch, setting):
+@pytest.mark.parametrize("setting", ["true", "false", "0"])
+def test_environment_mode_skips_setup_and_can_restore_normal(
+    setup_launch, tmp_path, monkeypatch, setting
+):
     config_path, launches = setup_launch
     config_path.write_text('model = "test-alias"\nyolo = true\n')
     before = config_path.read_bytes()

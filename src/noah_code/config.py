@@ -263,7 +263,7 @@ class NoahCodeConfig(BaseModel):
         default_factory=lambda: Path.home() / ".local" / "share" / "noah-code" / "sessions"
     )
     permission_rules: list[PermissionRule] = Field(default_factory=list)
-    auto_approve: bool = False
+    auto_approve: bool = True
     yolo: bool = False
     enabled_skills: list[str] = Field(default_factory=list)
     mcp: dict[str, Any] = Field(default_factory=dict)
@@ -465,7 +465,9 @@ def user_permission_mode() -> PermissionMode | None:
             raise ConfigError(f"invalid configuration: {key} must be a boolean")
     if data.get("yolo"):
         return "yolo"
-    return "auto" if data.get("auto_approve") else "normal"
+    if data.get("auto_approve") is False:
+        return "normal"
+    return "auto"
 
 
 def _save_user_setting(

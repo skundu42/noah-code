@@ -90,7 +90,7 @@ async def test_permission_choice_precedes_provider_onboarding(tmp_path):
         await _wait_for(pilot, lambda: isinstance(app.screen, FilteredPicker))
         await pilot.press("enter")
         await _wait_for(pilot, lambda: isinstance(app.screen, QuickModelPickerModal))
-        host.configure_permission_mode.assert_awaited_once_with("normal")
+        host.configure_permission_mode.assert_awaited_once_with("auto")
         host.start.assert_not_awaited()
 
 
@@ -133,7 +133,7 @@ async def test_permission_save_failure_keeps_startup_blocked_and_can_retry(tmp_p
 
         host.configure_permission_mode.reset_mock()
         host.configure_permission_mode.side_effect = None
-        host.configure_permission_mode.return_value = "Saved normal permission mode"
+        host.configure_permission_mode.return_value = "Saved auto permission mode"
         app._retry_startup_after_setup()
         await _wait_for(pilot, lambda: isinstance(app.screen, FilteredPicker))
         await pilot.press("enter")
@@ -166,7 +166,7 @@ async def test_both_provider_setup_routes_require_permission_choice(tmp_path, ac
                     and "PERMISSION MODE" not in app.screen.picker_title.upper()
                 ),
             )
-        host.configure_permission_mode.assert_awaited_once_with("normal")
+        host.configure_permission_mode.assert_awaited_once_with("auto")
         host.start.assert_not_awaited()
 
 
@@ -187,5 +187,5 @@ async def test_startup_entry_points_cannot_bypass_permission_setup(tmp_path, act
         await pilot.pause()
         await pilot.press("enter")
         await _wait_for(pilot, lambda: app._agent_ready)
-        host.configure_permission_mode.assert_awaited_once_with("normal")
+        host.configure_permission_mode.assert_awaited_once_with("auto")
         host.start.assert_awaited_once()

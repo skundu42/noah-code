@@ -862,13 +862,19 @@ async def test_daemon_shutdown_refuses_active_turns_unless_forced(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_workspace_config_never_copies_auto_or_yolo(tmp_path: Path) -> None:
+def test_resolve_workspace_config_never_copies_auto_or_yolo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws_a = tmp_path / "repo_a"
     ws_b = tmp_path / "repo_b"
     ws_a.mkdir()
     ws_b.mkdir()
     (ws_b / ".noah-code").mkdir()
     (ws_b / ".noah-code" / "config.toml").write_text('model = "repo-b/custom"\n', encoding="utf-8")
+
+    user_cfg = tmp_path / "user-config.toml"
+    monkeypatch.setenv("NOAH_CODE_CONFIG", str(user_cfg))
+    monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
 
     elevated_base = NoahCodeConfig(
         session_dir=tmp_path / "sessions",
@@ -877,11 +883,22 @@ def test_resolve_workspace_config_never_copies_auto_or_yolo(tmp_path: Path) -> N
         model="base/override-model",
         tracing={"enabled": False},
     )
-    resolved = _resolve_workspace_config(ws_b, ws_a, elevated_base)
-    assert resolved.auto_approve is False
-    assert resolved.yolo is False
-    assert resolved.session_dir == elevated_base.session_dir
-    assert resolved.model == "repo-b/custom"
+
+    # Default user config -> auto_approve defaults to True, yolo MUST NOT be copied from base
+    resolved_default = _resolve_workspace_config(ws_b, ws_a, elevated_base)
+    assert resolved_default.auto_approve is True
+    assert resolved_default.yolo is False
+    assert resolved_default.session_dir == elevated_base.session_dir
+    assert resolved_default.model == "repo-b/custom"
+
+    # When user explicitly opted into normal mode (auto_approve = false), elevated base
+    # MUST NEVER leak auto_approve=True or yolo=True into target workspace!
+    user_cfg.write_text("auto_approve = false\n", encoding="utf-8")
+    resolved_normal = _resolve_workspace_config(ws_b, ws_a, elevated_base)
+    assert resolved_normal.auto_approve is False
+    assert resolved_normal.yolo is False
+    assert resolved_normal.session_dir == elevated_base.session_dir
+    assert resolved_normal.model == "repo-b/custom"
 
     # Explicit per-session overrides apply ONLY to the resolved copy
     overridden = _resolve_workspace_config(
@@ -896,11 +913,17 @@ def test_resolve_workspace_config_never_copies_auto_or_yolo(tmp_path: Path) -> N
     assert overridden.reasoning_effort == "high"
 
 
-async def test_per_workspace_isolation_and_reattach_escalation_rejected(tmp_path: Path) -> None:
+async def test_per_workspace_isolation_and_reattach_escalation_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws_a = tmp_path / "ws_a"
     ws_b = tmp_path / "ws_b"
+    ws_c = tmp_path / "ws_c"
     ws_a.mkdir()
     ws_b.mkdir()
+    ws_c.mkdir()
+    monkeypatch.setenv("NOAH_CODE_CONFIG", str(tmp_path / "missing-user.toml"))
+    monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
     base_cfg = NoahCodeConfig(session_dir=tmp_path / "sessions", tracing={"enabled": False})
     service = _make_service(ws_a, config=base_cfg)
 
@@ -929,11 +952,11 @@ async def test_per_workspace_isolation_and_reattach_escalation_rejected(tmp_path
             assert host_a.config.yolo is True
             assert host_a.config.mode == "plan"
             assert host_a.config.model == "openai/test-a"
-            # Service base config must remain neutral!
+            # Service base config must remain non-yolo default!
             assert service.config.yolo is False
-            assert service.config.auto_approve is False
+            assert service.config.auto_approve is True
 
-            # Open ws_b WITHOUT overrides -> MUST NOT inherit yolo/auto_approve
+            # Open ws_b WITHOUT overrides -> default auto, MUST NOT inherit yolo from ws_a
             status, sess_b = await _unix_http(
                 sock_path,
                 "POST",
@@ -944,14 +967,14 @@ async def test_per_workspace_isolation_and_reattach_escalation_rejected(tmp_path
             sid_b = sess_b["session_id"]
             host_b = service.get(sid_b).host
             assert host_b.config.yolo is False
-            assert host_b.config.auto_approve is False
+            assert host_b.config.auto_approve is True
 
-            # Attempting silent permission escalation on reattach -> 409
+            # Attempting silent permission change / escalation on reattach -> 409
             for bad_override in (
                 {"yolo": True},
-                {"auto_approve": True},
                 {"permission_mode": "yolo"},
-                {"permission_mode": "auto"},
+                {"auto_approve": False},
+                {"permission_mode": "normal"},
                 {"unsafe_inprocess_code_execution": True},
             ):
                 status, err = await _unix_http(
@@ -962,18 +985,49 @@ async def test_per_workspace_isolation_and_reattach_escalation_rejected(tmp_path
                 )
                 assert status == 409, (bad_override, err)
 
-            # Attempting reattach to ws_a (yolo) with explicit normal -> 409
-            status, _ = await _unix_http(
+            # Open ws_c explicitly in normal mode -> escalating to auto or yolo on reattach -> 409
+            status, sess_c = await _unix_http(
                 sock_path,
                 "POST",
                 "/v1/sessions",
                 {
-                    "cwd": str(ws_a),
-                    "reattach_workspace": True,
+                    "cwd": str(ws_c),
                     "overrides": {"permission_mode": "normal"},
+                    "client_id": "client-c",
                 },
             )
-            assert status == 409
+            assert status == 201
+            sid_c = sess_c["session_id"]
+            host_c = service.get(sid_c).host
+            assert host_c.config.auto_approve is False
+            assert host_c.config.yolo is False
+            for bad_override in (
+                {"auto_approve": True},
+                {"permission_mode": "auto"},
+                {"yolo": True},
+                {"permission_mode": "yolo"},
+            ):
+                status, err = await _unix_http(
+                    sock_path,
+                    "POST",
+                    "/v1/sessions",
+                    {"cwd": str(ws_c), "session_id": sid_c, "overrides": bad_override},
+                )
+                assert status == 409, (bad_override, err)
+
+            # Attempting reattach to ws_a (yolo) with explicit normal OR auto -> 409
+            for downgraded_mode in ("normal", "auto"):
+                status, _ = await _unix_http(
+                    sock_path,
+                    "POST",
+                    "/v1/sessions",
+                    {
+                        "cwd": str(ws_a),
+                        "reattach_workspace": True,
+                        "overrides": {"permission_mode": downgraded_mode},
+                    },
+                )
+                assert status == 409
 
             # Attempting reattach with mismatched workspace -> 409
             status, _ = await _unix_http(

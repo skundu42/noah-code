@@ -358,6 +358,7 @@ def write_run_config(
     )
     (run_dir / "noah.toml").write_text(
         f'model = "eval-fixture"\nlightweight_model = "eval-fixture"\nmax_iterations = 12\n'
+        f"auto_approve = false\n"
         f"enabled_skills = {skills_toml}\n"
         '[efficiency]\ndeterministic_titles = true\nmemory_distillation = "off"\nlazy_mcp = true\ncontext_token_budget = 32000\n'
         f"[budget]\nmax_seconds = {seconds}\nmax_tokens = 100000\n"

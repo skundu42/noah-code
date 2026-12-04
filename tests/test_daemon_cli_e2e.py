@@ -361,6 +361,9 @@ print(json.dumps({{"code": code, "stdout": out.getvalue(), "stderr": err.getvalu
         # Warm host stays alive with 0 attached clients after thin client exits!
         assert service.sessions[sid1].closed is False
         assert len(service.sessions[sid1].attached_clients) == 0
+        # Default `noah run` starts in auto mode (auto_approve=True, yolo=False).
+        assert service.sessions[sid1].host.config.auto_approve is True
+        assert service.sessions[sid1].host.config.yolo is False
 
         # Second `noah run` reuses the EXACT same warm session!
         proc2 = await asyncio.to_thread(
@@ -420,9 +423,9 @@ print(json.dumps({{"code": code, "stdout": out.getvalue(), "stderr": err.getvalu
         assert yolo_sid != sid1
         assert "yolo=True" in outer3["stderr"]
 
-        # CRITICAL SECURITY: Subsequent NORMAL `noah run` after idle `--yolo` MUST NOT
-        # silently reattach to the yolo session — it must evict and run with yolo=False!
-        normal_after_yolo_script = script.replace("first warm prompt", "normal after yolo")
+        # CRITICAL SECURITY: Subsequent default `noah run` after idle `--yolo` MUST NOT
+        # silently reattach to the yolo session — it must evict and run in auto with yolo=False!
+        normal_after_yolo_script = script.replace("first warm prompt", "default after yolo")
         proc4 = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, "-c", normal_after_yolo_script],
@@ -438,6 +441,28 @@ print(json.dumps({{"code": code, "stdout": out.getvalue(), "stderr": err.getvalu
         assert result4["session_id"] != yolo_sid
         assert "yolo=False" in outer4["stderr"]
         assert service.sessions[result4["session_id"]].host.config.yolo is False
+        assert service.sessions[result4["session_id"]].host.config.auto_approve is True
+
+        # Explicit `--permissions normal` evicts idle default-auto session and runs in normal mode!
+        explicit_normal_script = script.replace(
+            '["run", "--json", "first warm prompt"',
+            '["run", "--json", "--permissions", "normal", "explicit normal prompt"',
+        )
+        proc5 = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", explicit_normal_script],
+            capture_output=True,
+            text=True,
+            env=sub_env,
+            check=False,
+        )
+        assert proc5.returncode == 0, proc5.stderr
+        outer5 = json.loads(proc5.stdout)
+        result5 = json.loads(outer5["stdout"])
+        assert result5["status"] == "completed"
+        assert result5["session_id"] != result4["session_id"]
+        assert service.sessions[result5["session_id"]].host.config.auto_approve is False
+        assert service.sessions[result5["session_id"]].host.config.yolo is False
     finally:
         await endpoint.close()
         alive_lock.release()
@@ -895,3 +920,91 @@ def test_stop_daemon_waits_for_pid_exit_and_immediate_stop_leaves_no_lingering_p
         if sleeper.poll() is None:
             sleeper.kill()
             sleeper.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "expected"),
+    [
+        (None, "auto"),
+        ("", "auto"),
+        ('model = "openai/gpt-5"\n', "auto"),
+        ("auto_approve = true\n", "auto"),
+        ("auto_approve = false\n", "normal"),
+        ("auto_approve = false\nyolo = false\n", "normal"),
+        ("yolo = false\n", "auto"),
+        ("yolo = true\n", "yolo"),
+        ("auto_approve = false\nyolo = true\n", "yolo"),
+    ],
+)
+def test_stdlib_permission_mode_resolution_defaults_to_auto_and_honors_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml_text: str | None,
+    expected: str,
+) -> None:
+    import io
+
+    from noah_code.daemon_client import (
+        _build_run_overrides,
+        _resolve_user_permission_mode_stdlib,
+    )
+
+    cfg_path = tmp_path / "user-config.toml"
+    if toml_text is not None:
+        cfg_path.write_text(toml_text, encoding="utf-8")
+    monkeypatch.setenv("NOAH_CODE_CONFIG", str(cfg_path))
+    monkeypatch.delenv("NOAH_CODE_AUTO", raising=False)
+    monkeypatch.delenv("NOAH_CODE_MODEL", raising=False)
+    monkeypatch.delenv("NOAH_CODE_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("NOAH_CODE_MODE", raising=False)
+    monkeypatch.delenv("NOAH_CODE_UNSAFE_INPROCESS", raising=False)
+
+    assert _resolve_user_permission_mode_stdlib() == expected
+
+    overrides, is_auto, is_yolo = _build_run_overrides(
+        workspace_root=tmp_path,
+        model=None,
+        reasoning_effort=None,
+        auto=False,
+        yolo=False,
+        permissions=None,
+        mode=None,
+        max_iterations=None,
+        unsafe_inprocess_code_execution=False,
+        err_stream=io.StringIO(),
+    )
+    assert overrides["permission_mode"] == expected
+    assert is_auto is (expected == "auto")
+    assert is_yolo is (expected == "yolo")
+
+    # Explicit `--permissions normal` and `NOAH_CODE_AUTO=0` ALWAYS force normal mode.
+    norm_ov, norm_auto, norm_yolo = _build_run_overrides(
+        workspace_root=tmp_path,
+        model=None,
+        reasoning_effort=None,
+        auto=False,
+        yolo=False,
+        permissions="normal",
+        mode=None,
+        max_iterations=None,
+        unsafe_inprocess_code_execution=False,
+        err_stream=io.StringIO(),
+    )
+    assert norm_ov["permission_mode"] == "normal"
+    assert norm_auto is False and norm_yolo is False
+
+    monkeypatch.setenv("NOAH_CODE_AUTO", "0")
+    env_ov, env_auto, env_yolo = _build_run_overrides(
+        workspace_root=tmp_path,
+        model=None,
+        reasoning_effort=None,
+        auto=False,
+        yolo=False,
+        permissions=None,
+        mode=None,
+        max_iterations=None,
+        unsafe_inprocess_code_execution=False,
+        err_stream=io.StringIO(),
+    )
+    assert env_ov["permission_mode"] == "normal"
+    assert env_auto is False and env_yolo is False
