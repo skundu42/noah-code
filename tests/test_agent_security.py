@@ -63,6 +63,8 @@ def test_sandbox_broker_exposes_only_permission_gated_capabilities() -> None:
     assert _PermissionSandboxedExecutor._path_allowed(("ws", "apply_patch"))
     assert _PermissionSandboxedExecutor._path_allowed(("ws", "apply_unified_diff"))
     assert _PermissionSandboxedExecutor._path_allowed(("lsp", "definition"))
+    assert _PermissionSandboxedExecutor._path_allowed(("lsp", "call_hierarchy"))
+    assert _PermissionSandboxedExecutor._path_allowed(("lsp", "rename_apply"))
     assert _PermissionSandboxedExecutor._path_allowed(("processes", "start"))
     assert _PermissionSandboxedExecutor._path_allowed(("processes", "open_terminal"))
     assert _PermissionSandboxedExecutor._path_allowed(("processes", "terminal_run"))
@@ -71,6 +73,12 @@ def test_sandbox_broker_exposes_only_permission_gated_capabilities() -> None:
     assert _PermissionSandboxedExecutor._path_allowed(("web", "fetch"))
     assert _PermissionSandboxedExecutor._path_allowed(("web", "search"))
     assert _PermissionSandboxedExecutor._path_allowed(("ask", "question"))
+    assert _PermissionSandboxedExecutor._path_allowed(("ask", "questions"))
+    assert _PermissionSandboxedExecutor._path_allowed(("todos", "activate"))
+    assert _PermissionSandboxedExecutor._path_allowed(("todos", "deactivate"))
+    assert _PermissionSandboxedExecutor._path_allowed(("todos", "active"))
+    assert _PermissionSandboxedExecutor._path_allowed(("todos", "complete"))
+    assert _PermissionSandboxedExecutor._path_allowed(("todos", "clear_done"))
     assert _PermissionSandboxedExecutor._path_allowed(("task", "run"))
     assert _PermissionSandboxedExecutor._path_allowed(("task", "run_many"))
     assert _PermissionSandboxedExecutor._path_allowed(("task", "collaborate"))
@@ -92,6 +100,7 @@ async def test_readonly_subagent_broker_rejects_notes_and_mode_mutations() -> No
         _sandbox_approved_roots={"plan", "memory"},
     )
     for path in (
+        ["lsp", "rename_apply"],
         ["plan", "write"], ["plan", "exit_to_build"],
         ["memory", "save"], ["memory", "forget"],
     ):

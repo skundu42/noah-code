@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import inspect
 import multiprocessing as mp
+import os
 import platform
 import site
 import sys
@@ -18,7 +20,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from nooa import Agent, Context, hidden, strategy
+from nooa import Agent, Context, Skill, hidden, strategy
 from nooa.agentdoc import spec
 from nooa.config import CodeActConfig, LoopGuardConfig, PredictConfig
 from nooa.context_blocks import ToolCallEvent
@@ -27,14 +29,17 @@ from nooa.errors.hints import RUN_COMMAND, register_hint
 from nooa.interactive import Done, InteractiveAgent, NeedInput, Waiting
 from nooa.runtime.channels import Channel
 from nooa.runtime.restrictions import RESTRICTED_MODULES, RestrictionsConfig
-from nooa.runtime.sandbox import wire
+from nooa.runtime.sandbox import wire, worker
 from nooa.runtime.sandbox.config import FileRule, SandboxConfig, resolve_spec
 from nooa.runtime.sandbox.executor import SandboxedExecutor
 from nooa.runtime.sandbox.serialization import effective_error_limit
 from nooa.storage.markers import nosnapshot
 from nooa.strategies import CodeActStrategy
+from nooa.strategies.current_call import CurrentCall
 from nooa.tools import TodoManager
+from nooa.tools._results import StreamDone, StreamEvent
 from nooa.tools.shell_tools import ShellTools
+from nooa.tools.todo import Todo, TodoComment
 
 from noah_code import nooa_compat
 from noah_code.approvals import ApprovalBroker
@@ -53,23 +58,54 @@ from noah_code.tools.memory_tools import MemoryTools
 from noah_code.tools.plan_tools import PlanTools
 from noah_code.tools.process_tools import ProcessTools
 from noah_code.tools.question_tools import QuestionTools
-from noah_code.tools.task_tools import TaskTools
+from noah_code.tools.task_tools import TaskActivity, TaskResult, TaskTools
 from noah_code.tools.web_tools import WebTools
 from noah_code.tools.workspace_tools import WorkspaceMutationCoordinator, WorkspaceTools
 from noah_code.workspace import Workspace
 
 nooa_compat.install_cell_literal_preservation()
+nooa_compat.install_sandbox_boundary_compat()
 
 
 def _interpreter_read_rules() -> tuple[FileRule, ...]:
     """Paths needed by the sandboxed interpreter, excluding host data such as /etc."""
-    candidates: list[str] = [sys.prefix, sys.base_prefix, sys.exec_prefix]
+    candidates: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        os.path.dirname(sys.executable),
+        os.path.dirname(os.path.realpath(sys.executable)),
+    ]
     for key in ("stdlib", "platstdlib", "purelib", "platlib"):
         value = sysconfig.get_path(key)
         if value:
             candidates.append(value)
     with suppress(AttributeError):  # pragma: no cover - implementation-specific Python
         candidates.extend(site.getsitepackages())
+    if getattr(site, "ENABLE_USER_SITE", False):
+        with suppress(AttributeError):  # pragma: no cover - implementation-specific Python
+            user_site = site.getusersitepackages()
+            if user_site:
+                candidates.append(user_site)
+    if Path("/usr/share/zoneinfo").exists():
+        candidates.append("/usr/share/zoneinfo")
+
+    sys_name = platform.system()
+    if sys_name == "Linux":
+        for lib_dir in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"):
+            if Path(lib_dir).exists():
+                candidates.append(lib_dir)
+    elif sys_name == "Darwin":
+        exec_roots = (
+            str(Path(sys.base_prefix).expanduser().resolve()),
+            os.path.realpath(sys.executable),
+        )
+        for prefix in ("/opt/homebrew", "/usr/local"):
+            if any(root == prefix or root.startswith(prefix + "/") for root in exec_roots):
+                for subdir in ("lib", "opt"):
+                    candidate = f"{prefix}/{subdir}"
+                    if Path(candidate).exists():
+                        candidates.append(candidate)
 
     seen: set[str] = set()
     rules: list[FileRule] = []
@@ -200,7 +236,21 @@ SANDBOX_ENV_ALLOWLIST: tuple[str, ...] = (
 
 def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
     unsafe = config.unsafe_inprocess_code_execution
-    restricted_imports = RESTRICTED_MODULES | frozenset({"nooa", "nooa_cli", "noah_code"})
+    restricted_imports = (
+        (RESTRICTED_MODULES - frozenset({"urllib", "http"}))
+        | frozenset(
+            {
+                "urllib.request",
+                "urllib.robotparser",
+                "http.client",
+                "http.server",
+                "http.cookiejar",
+                "nooa",
+                "nooa_cli",
+                "noah_code",
+            }
+        )
+    )
     small_or_local = _is_small_or_local_model(config, llm)
     loop_guard = (
         LoopGuardConfig(repeat_threshold=4, window=12, max_outcome_chars=400)
@@ -231,115 +281,128 @@ def _codeact_config(config: NoahCodeConfig, llm: Any = None) -> CodeActConfig:
     )
 
 
+_SANDBOX_EXACT_PATHS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("git", "diff"),
+        ("git", "log"),
+        ("git", "status"),
+        ("github", "list"),
+        ("github", "view"),
+        ("github", "create"),
+        ("github", "push"),
+        ("github", "checkout"),
+        ("github", "comment"),
+        ("plan", "read"),
+        ("plan", "write"),
+        ("plan", "enter"),
+        ("plan", "exit_to_build"),
+        ("memory", "list"),
+        ("memory", "save"),
+        ("memory", "forget"),
+        ("message",),
+        ("mode",),
+        ("workspace_root",),
+        ("tools", "list"),
+        ("tools", "help"),
+        ("ws", "edit"),
+        ("ws", "inspect"),
+        ("ws", "checks"),
+        ("ws", "apply_patch"),
+        ("ws", "apply_unified_diff"),
+        ("ws", "list"),
+        ("ws", "list_files"),
+        ("ws", "read"),
+        ("ws", "read_output"),
+        ("ws", "replace"),
+        ("ws", "run"),
+        ("ws", "search"),
+        ("ws", "write"),
+        ("ws", "write_file"),
+        ("lsp", "call_hierarchy"),
+        ("lsp", "changed_symbols"),
+        ("lsp", "definition"),
+        ("lsp", "diagnostics"),
+        ("lsp", "document_symbols"),
+        ("lsp", "hover"),
+        ("lsp", "implementation"),
+        ("lsp", "references"),
+        ("lsp", "rename_apply"),
+        ("lsp", "rename_preview"),
+        ("lsp", "repository_map"),
+        ("lsp", "workspace_symbols"),
+        ("media", "consume"),
+        ("media", "pending"),
+        ("ask", "question"),
+        ("ask", "questions"),
+        ("web", "fetch"),
+        ("web", "search"),
+        ("task", "list"),
+        ("task", "run"),
+        ("task", "run_many"),
+        ("task", "collaborate"),
+        ("task", "orchestrate"),
+        ("task", "team"),
+        ("task", "start"),
+        ("task", "follow_up"),
+        ("task", "status"),
+        ("task", "wait"),
+        ("task", "cancel"),
+        ("task", "diff"),
+        ("task", "apply"),
+        ("task", "cleanup"),
+        ("skills", "list_skills"),
+        ("skills", "activate"),
+        ("processes", "input"),
+        ("processes", "open_terminal"),
+        ("processes", "terminal_run"),
+        ("processes", "terminal_status"),
+        ("processes", "close_terminal"),
+        ("processes", "logs"),
+        ("processes", "start"),
+        ("processes", "status"),
+        ("processes", "stop"),
+        *(
+            ("todos", name)
+            for name in (
+                "add",
+                "get",
+                "done",
+                "complete",
+                "reopen",
+                "remove",
+                "clear",
+                "clear_done",
+                "update",
+                "activate",
+                "deactivate",
+                "active",
+                "add_dep",
+                "remove_dep",
+                "set_var",
+                "del_var",
+                "get_var",
+                "comment",
+                "comments",
+                "list_todos",
+                "status",
+                "to_dict",
+                "from_dict",
+            )
+        ),
+    }
+)
+_SANDBOX_VALUE_PATHS: frozenset[tuple[str, ...]] = frozenset({("mode",), ("workspace_root",)})
+
+
 class _PermissionSandboxedExecutor(SandboxedExecutor):
     """Broker only permission-gated agent capabilities back into the parent."""
 
     _max_media: int = 100
 
-    _EXACT_PATHS = frozenset(
-        {
-            ("git", "diff"),
-            ("git", "log"),
-            ("git", "status"),
-            ("github", "list"),
-            ("github", "view"),
-            ("github", "create"),
-            ("github", "push"),
-            ("github", "checkout"),
-            ("github", "comment"),
-            ("plan", "read"),
-            ("plan", "write"),
-            ("plan", "enter"),
-            ("plan", "exit_to_build"),
-            ("memory", "list"),
-            ("memory", "save"),
-            ("memory", "forget"),
-            ("message",),
-            ("mode",),
-            ("workspace_root",),
-            ("tools", "list"),
-            ("tools", "help"),
-            ("ws", "edit"),
-            ("ws", "inspect"),
-            ("ws", "checks"),
-            ("ws", "apply_patch"),
-            ("ws", "apply_unified_diff"),
-            ("ws", "list"),
-            ("ws", "list_files"),
-            ("ws", "read"),
-            ("ws", "read_output"),
-            ("ws", "replace"),
-            ("ws", "run"),
-            ("ws", "search"),
-            ("ws", "write"),
-            ("ws", "write_file"),
-            ("lsp", "changed_symbols"),
-            ("lsp", "definition"),
-            ("lsp", "diagnostics"),
-            ("lsp", "document_symbols"),
-            ("lsp", "hover"),
-            ("lsp", "implementation"),
-            ("lsp", "references"),
-            ("lsp", "rename_preview"),
-            ("lsp", "repository_map"),
-            ("lsp", "workspace_symbols"),
-            ("media", "consume"),
-            ("media", "pending"),
-            ("ask", "question"),
-            ("web", "fetch"),
-            ("web", "search"),
-            ("task", "list"),
-            ("task", "run"),
-            ("task", "run_many"),
-            ("task", "collaborate"),
-            ("task", "orchestrate"),
-            ("task", "team"),
-            ("task", "start"),
-            ("task", "follow_up"),
-            ("task", "status"),
-            ("task", "wait"),
-            ("task", "cancel"),
-            ("task", "diff"),
-            ("task", "apply"),
-            ("task", "cleanup"),
-            ("skills", "list_skills"),
-            ("skills", "activate"),
-            ("processes", "input"),
-            ("processes", "open_terminal"),
-            ("processes", "terminal_run"),
-            ("processes", "terminal_status"),
-            ("processes", "close_terminal"),
-            ("processes", "logs"),
-            ("processes", "start"),
-            ("processes", "status"),
-            ("processes", "stop"),
-            *(
-                ("todos", name)
-                for name in (
-                    "add",
-                    "get",
-                    "done",
-                    "reopen",
-                    "remove",
-                    "clear",
-                    "update",
-                    "add_dep",
-                    "remove_dep",
-                    "set_var",
-                    "del_var",
-                    "get_var",
-                    "comment",
-                    "comments",
-                    "list_todos",
-                    "status",
-                    "to_dict",
-                    "from_dict",
-                )
-            ),
-        }
-    )
-    _VALUE_PATHS = frozenset({("mode",), ("workspace_root",)})
+    _EXACT_PATHS = _SANDBOX_EXACT_PATHS
+    _VALUE_PATHS = _SANDBOX_VALUE_PATHS
     _READONLY_BLOCKED_PATHS = frozenset({
+        ("lsp", "rename_apply"),
         ("plan", "write"),
         ("plan", "exit_to_build"),
         ("memory", "save"),
@@ -347,6 +410,120 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
         ("task", "apply"),
         ("task", "cleanup"),
     })
+
+    def __init__(
+        self,
+        agent: Any,
+        config: SandboxConfig,
+        *,
+        cell_timeout: float | None,
+        framework_builtins: dict[str, Any] | None = None,
+        restrictions: Any = None,
+        max_error: int | None = None,
+        error_tail: int | None = None,
+        max_media_attachments: int | None = None,
+    ) -> None:
+        super().__init__(
+            agent,
+            config,
+            cell_timeout=cell_timeout,
+            framework_builtins=framework_builtins,
+            restrictions=restrictions,
+            max_error=max_error,
+            error_tail=error_tail,
+            max_media_attachments=max_media_attachments,
+        )
+        self._codec = wire.Codec(_sandbox_codec_types(agent))
+        self._inflight_task: asyncio.Task[Any] | None = None
+        self._recv_generation: int = 0
+        self._recv_active_lock = threading.Lock()
+        self._recv_active_event: threading.Event | None = None
+        self._req_generations: dict[int, int] = {}
+
+    def _next_id(self) -> int:
+        with suppress(RuntimeError):
+            self._inflight_task = asyncio.current_task()
+        req_id = super()._next_id()
+        lock = getattr(self, "_recv_active_lock", None)
+        if lock is not None:
+            with lock:
+                self._req_generations[req_id] = self._recv_generation
+        return req_id
+
+    def _recv_until_result(
+        self, req_id: int, deadline: float | None, loop: asyncio.AbstractEventLoop
+    ) -> dict[str, Any]:
+        from nooa.runtime.sandbox.errors import WorkerDiedError
+
+        lock = getattr(self, "_recv_active_lock", None)
+        if lock is None:
+            return super()._recv_until_result(req_id, deadline, loop)
+        done = threading.Event()
+        with lock:
+            expected_gen = self._req_generations.pop(req_id, self._recv_generation)
+            if expected_gen != self._recv_generation:
+                raise WorkerDiedError("sandbox cell was cancelled")
+            self._recv_active_event = done
+        try:
+            return super()._recv_until_result(req_id, deadline, loop)
+        finally:
+            done.set()
+            with lock:
+                if self._recv_active_event is done:
+                    self._recv_active_event = None
+
+    def _start_worker(self) -> None:
+        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+        init = {
+            "agent": self._agent,
+            "framework_builtins": self._framework_builtins,
+            "restrictions": self._restrictions,
+            "spec": self._spec,
+            "max_error": self._max_error,
+            "error_tail": self._error_tail,
+            "max_media": self._max_media,
+            "allowed_type_keys": frozenset(self._codec.types.keys()),
+        }
+        proc = self._ctx.Process(
+            target=worker.worker_main,
+            args=(child_conn, init),
+            daemon=True,
+            name="nooa-sandbox-worker",
+        )
+        proc.start()
+        child_conn.close()
+        self._conn = parent_conn
+        self._proc = proc
+
+    async def _cancel_active_worker(self) -> None:
+        async with self._lock:
+            active_done: threading.Event | None = None
+            lock = getattr(self, "_recv_active_lock", None)
+            if lock is not None:
+                with lock:
+                    self._recv_generation += 1
+                    self._req_generations.clear()
+                    active_done = self._recv_active_event
+            proc = self._proc
+            if proc is not None and proc.is_alive():
+                with suppress(Exception):
+                    proc.terminate()
+            await self._aterminate_worker()
+            if active_done is not None:
+                await asyncio.to_thread(active_done.wait, 2.0)
+
+    async def run_cell(self, code: str, *, execution_count: int = 1) -> Any:
+        current = asyncio.current_task()
+        try:
+            return await super().run_cell(code, execution_count=execution_count)
+        except asyncio.CancelledError:
+            if getattr(self, "_inflight_task", None) is current:
+                self._inflight_task = None
+                await asyncio.shield(self._cancel_active_worker())
+            raise
+        finally:
+            if getattr(self, "_inflight_task", None) is current:
+                self._inflight_task = None
 
     @classmethod
     def _path_allowed(cls, path: tuple[str, ...]) -> bool:
@@ -460,19 +637,74 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
         return response
 
 
+_CORE_SANDBOX_DATA_TYPES: tuple[type, ...] = (
+    Todo,
+    TodoComment,
+    Done,
+    NeedInput,
+    Waiting,
+    TaskResult,
+    TaskActivity,
+    StreamEvent,
+    StreamDone,
+)
+
+
+def _sandbox_codec_types(agent: Any) -> dict[str, type]:
+    """Build the declared data-type allowlist for worker->parent msgpack decoding."""
+    allowed_roots = {path[0] for path in _SANDBOX_EXACT_PATHS}
+    approved_roots = set(getattr(agent, "_sandbox_approved_roots", set()) or ())
+    attached_skills: list[Any] = []
+    for root in sorted(allowed_roots | approved_roots):
+        try:
+            attr = getattr(agent, root)
+        except Exception:
+            continue
+        if isinstance(attr, (Skill, TodoManager)):
+            attached_skills.append(attr)
+    return nooa_compat.collect_sandbox_data_types(
+        agent,
+        extra_types=_CORE_SANDBOX_DATA_TYPES,
+        extra_objects=attached_skills,
+    )
+
+
 def _spawn_safe_local_agent(agent: Any) -> Any:
     """Empty instance of ``type(agent)`` for the spawned worker's local ``self``.
 
     The worker only needs the class (module globals and callable classification).
     Pickling the live agent into ``multiprocessing`` spawn copies Textual, MCP,
     and shell file descriptors into CPython's ``fds_to_keep`` list, which 3.12
-    rejects as ``ValueError: bad value(s) in fds_to_keep``.
+    rejects as ``ValueError: bad value(s) in fds_to_keep``. Empty class stubs
+    for attached skills restore async callable classification and ``doc(self)``
+    parity without carrying any live instance state or FDs.
     """
     cls: Any = type(agent)
     try:
-        return object.__new__(cls)
+        stub = object.__new__(cls)
     except TypeError:
-        return cls.__new__(cls)
+        stub = cls.__new__(cls)
+    allowed_roots = {path[0] for path in _SANDBOX_EXACT_PATHS}
+    approved_roots = set(getattr(agent, "_sandbox_approved_roots", set()) or ())
+    value_roots = {path[0] for path in _SANDBOX_VALUE_PATHS}
+    for root in sorted(allowed_roots | approved_roots):
+        if root in value_roots or root == "v":
+            continue
+        try:
+            attr = getattr(agent, root)
+        except Exception:
+            continue
+        if not isinstance(attr, (Skill, TodoManager, ToolContracts)):
+            continue
+        attr_cls: Any = type(attr)
+        try:
+            attr_stub = object.__new__(attr_cls)
+        except TypeError:
+            continue
+        if _pipe_picklable(attr_stub):
+            with suppress(Exception):
+                object.__setattr__(stub, root, attr_stub)
+    return stub
 
 
 _OMIT = object()
@@ -495,6 +727,25 @@ def _spawn_safe_value(value: Any) -> Any:
 
     if isinstance(value, types.ModuleType):
         return _OMIT
+    if isinstance(value, CurrentCall):
+        safe_kwargs = _spawn_safe_value(value.kwargs) if isinstance(value.kwargs, dict) else {}
+        safe_param_specs = (
+            _spawn_safe_value(value.param_specs) if isinstance(value.param_specs, dict) else {}
+        )
+        safe_return_type = value.return_type if _pipe_picklable(value.return_type) else None
+        stripped = dataclasses.replace(
+            value,
+            args=(),
+            kwargs=safe_kwargs if isinstance(safe_kwargs, dict) else {},
+            return_type=safe_return_type,
+            session_locals={},
+            execution_locals={},
+            param_specs=safe_param_specs if isinstance(safe_param_specs, dict) else {},
+            execution_namespace=None,
+            seeded_locals={},
+            namespace_before={},
+        )
+        return stripped if _pipe_picklable(stripped) else _OMIT
     if isinstance(value, dict):
         return {
             key: item
@@ -589,7 +840,12 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
         self._error_tail = error_tail
         self._max_media = max_media_attachments if max_media_attachments is not None else 100
         self._spec = resolve_spec(worker_config)
-        self._codec = wire.Codec(wire.agent_types(agent))
+        self._codec = wire.Codec(_sandbox_codec_types(agent))
+        self._inflight_task: asyncio.Task[Any] | None = None
+        self._recv_generation: int = 0
+        self._recv_active_lock = threading.Lock()
+        self._recv_active_event: threading.Event | None = None
+        self._req_generations: dict[int, int] = {}
         self._degraded: list[str] = []
         # Forking a multithreaded Textual process can deadlock in inherited
         # locks and is deprecated on macOS/Python 3.12. This custom executor's
@@ -636,6 +892,7 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
                     "max_error": self._max_error,
                     "error_tail": self._error_tail,
                     "max_media": self._max_media,
+                    "allowed_type_keys": frozenset(self._codec.types.keys()),
                 }
             )
         except Exception:
@@ -744,8 +1001,9 @@ Do not commit, push, publish, or create external resources unless asked.
 Do not read secrets or expose sensitive values. `--yolo` applies only when the
 host was explicitly launched for a throwaway workspace.
 
-Sandboxed cells forbid host/system imports (`os`, `sys`, `subprocess`, `shutil`,
-`nooa`, `noah_code`), dynamic execution, `input`, and attaching callables to `self`.
+Sandboxed cells forbid host/system imports (`os`, `glob`, `pathlib`, `sys`, `subprocess`,
+`shutil`, `nooa`, `noah_code` — use `self.ws.*` instead), dynamic execution, `input`, and
+attaching callables to `self`.
 
 End with Done, NeedInput, or Waiting (`Waiting` requires a running job and `on=[...]`).
 Call `return_result(Done(explanation="..."))`; never pass a bare string, which has
@@ -768,7 +1026,7 @@ to finish (never pass a bare string). Every `self.ws.*` call is async (`await` i
 ### Rules
 Follow `# Repo Instructions` and any `[Scoped directory instructions]`. Edit narrowly,
 verify edits before `Done`, never claim unobserved passes, never read secrets, and do not
-commit/push unless asked. Sandboxed cells forbid `os`/`sys`/`subprocess`/`nooa`/`noah_code`.
+commit/push unless asked. Sandboxed cells forbid `os`/`glob`/`pathlib`/`sys`/`subprocess`/`nooa`/`noah_code` (use `self.ws.*`).
 """
 
 _NOAH_EXECUTION_CONTEXT = """Inside `execute_python`, parameters and `self` are in scope and state persists
@@ -1002,7 +1260,8 @@ class _PermissionCodeActStrategy(CodeActStrategy):
             f"{self.config.cell_timeout:g}s wall-clock, "
             f"{sandbox.max_cpu_seconds:g}s CPU, {sandbox.max_memory_mb} MB memory. "
             "Direct workspace filesystem access and network sockets are unavailable; "
-            "use `self.*` tools. Returned values must be picklable. "
+            "use `self.*` tools. Tool outputs and JSON-like values cross the sandbox cleanly; "
+            "keep heavy live objects in cell variables. "
             "Treat `self.<attr>` values as copies: persist changes through methods or reassignment. "
             "Keep live objects in cell state and return compact summaries."
         )

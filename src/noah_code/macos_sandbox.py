@@ -28,6 +28,95 @@ def _profile_path(path: str) -> str:
     return json.dumps(os.path.abspath(os.path.expanduser(path)), ensure_ascii=False)
 
 
+def _expand_path_variants(path: str | Path, *, require_exists: bool = False) -> set[str]:
+    raw = os.fspath(path)
+    if not raw:
+        return set()
+    absolute = os.path.abspath(os.path.expanduser(raw))
+    resolved = os.path.realpath(absolute)
+    if require_exists and not os.path.exists(resolved):
+        return set()
+    candidates: set[str] = {absolute, resolved}
+    current = absolute
+    for _ in range(16):
+        if not os.path.islink(current):
+            break
+        try:
+            target = os.readlink(current)
+        except OSError:
+            break
+        next_path = os.path.abspath(
+            target if os.path.isabs(target) else os.path.join(os.path.dirname(current), target)
+        )
+        if next_path in candidates:
+            break
+        candidates.add(next_path)
+        current = next_path
+    variants: set[str] = set()
+    for candidate in candidates:
+        variants.update(
+            {
+                candidate,
+                unicodedata.normalize("NFC", candidate),
+                unicodedata.normalize("NFD", candidate),
+            }
+        )
+    return variants
+
+
+def _git_worktree_dirs(workspace_root: Path | str) -> list[Path]:
+    """Return gitdir and commondir paths when ``workspace_root`` is a linked git worktree."""
+    root = Path(workspace_root).expanduser().absolute()
+    dot_git = root / ".git"
+    if not dot_git.is_file() or dot_git.is_symlink():
+        return []
+    try:
+        content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return []
+    if not content.startswith("gitdir:"):
+        return []
+    raw_gitdir = content[len("gitdir:") :].strip()
+    if not raw_gitdir:
+        return []
+    gitdir_abs = Path(raw_gitdir)
+    if not gitdir_abs.is_absolute():
+        gitdir_abs = root / gitdir_abs
+    gitdir = gitdir_abs.resolve()
+    home_resolved = Path.home().resolve()
+    if (
+        not gitdir.is_dir()
+        or gitdir in {Path("/"), home_resolved}
+        or not ((gitdir / "HEAD").is_file() or (gitdir / "commondir").is_file())
+    ):
+        return []
+    dirs: list[Path] = [gitdir_abs]
+    if gitdir != gitdir_abs:
+        dirs.append(gitdir)
+
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file() and not commondir_file.is_symlink():
+        try:
+            raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_common = ""
+        if raw_common:
+            common_abs = Path(raw_common)
+            if not common_abs.is_absolute():
+                common_abs = gitdir / common_abs
+            common = common_abs.resolve()
+            if (
+                common.is_dir()
+                and common not in {Path("/"), home_resolved}
+                and ((common / "HEAD").is_file() or (common / "objects").is_dir())
+            ):
+                if common_abs not in dirs:
+                    dirs.append(common_abs)
+                if common not in dirs:
+                    dirs.append(common)
+    return dirs
+
+
 def build_macos_profile(read_paths: Iterable[str]) -> str:
     """Build a deny-by-default profile with read-only interpreter access.
 
@@ -40,29 +129,15 @@ def build_macos_profile(read_paths: Iterable[str]) -> str:
     for path in read_paths:
         if not path:
             continue
-        absolute = os.path.abspath(os.path.expanduser(path))
-        resolved = os.path.realpath(absolute)
-        if os.path.exists(resolved):
-            # macOS sandbox profiles match the path used by the operation, not
-            # only its canonical target. Keep both symlink aliases and NFC/NFD
-            # Unicode forms used on HFS+/APFS.
-            for variant in (absolute, resolved):
-                roots.update(
-                    {
-                        variant,
-                        unicodedata.normalize("NFC", variant),
-                        unicodedata.normalize("NFD", variant),
-                    }
-                )
-    roots.update(
-        path
-        for path in (
-            "/System/Library",
-            "/usr/lib",
-            "/private/var/db/dyld",
-        )
-        if os.path.exists(path)
-    )
+        roots.update(_expand_path_variants(path, require_exists=True))
+    for system_path in (
+        "/System/Library",
+        "/usr/lib",
+        "/private/var/db/dyld",
+        "/usr/share/zoneinfo",
+        "/var/db/timezone",
+    ):
+        roots.update(_expand_path_variants(system_path, require_exists=True))
     ancestors: set[str] = {"/"}
     for root in roots:
         parent = os.path.dirname(root)
@@ -92,26 +167,6 @@ def build_macos_profile(read_paths: Iterable[str]) -> str:
 """
 
 
-def _expand_path_variants(path: str | Path, *, require_exists: bool = False) -> set[str]:
-    raw = os.fspath(path)
-    if not raw:
-        return set()
-    absolute = os.path.abspath(os.path.expanduser(raw))
-    resolved = os.path.realpath(absolute)
-    if require_exists and not os.path.exists(resolved):
-        return set()
-    variants: set[str] = set()
-    for candidate in (absolute, resolved):
-        variants.update(
-            {
-                candidate,
-                unicodedata.normalize("NFC", candidate),
-                unicodedata.normalize("NFD", candidate),
-            }
-        )
-    return variants
-
-
 def build_macos_workspace_command_profile(workspace_root: Path | str) -> str:
     """Build a Seatbelt profile for workspace shell commands.
 
@@ -122,6 +177,8 @@ def build_macos_workspace_command_profile(workspace_root: Path | str) -> str:
 
     write_roots: set[str] = set()
     write_roots.update(_expand_path_variants(workspace_root, require_exists=False))
+    for worktree_dir in _git_worktree_dirs(workspace_root):
+        write_roots.update(_expand_path_variants(worktree_dir, require_exists=True))
     for tmp_candidate in ("/tmp", "/private/tmp"):
         write_roots.update(_expand_path_variants(tmp_candidate, require_exists=False))
     write_roots.update(_expand_path_variants(tempfile.gettempdir(), require_exists=True))
@@ -259,6 +316,7 @@ def _ensure_return_result(init: dict[str, Any]) -> None:
         return
     call = builtins.get("_call")
     from nooa.strategies.codeact import _ReturnResultSignal
+    from nooa.strategies.codeact_errors import positional_result
 
     def return_result(*args: Any, **kwargs: Any) -> None:
         if args:
@@ -274,7 +332,8 @@ def _ensure_return_result(init: dict[str, Any]) -> None:
                 result["kind"] = args[0]
                 raise _ReturnResultSignal(result=result)
             raise _ReturnResultSignal(result={"result": args[0]})
-        raise _ReturnResultSignal(result=kwargs)
+        positional = positional_result(kwargs, getattr(call, "return_type", None))
+        raise _ReturnResultSignal(result=positional if positional is not None else kwargs)
 
     builtins["return_result"] = return_result
 
@@ -302,9 +361,15 @@ def macos_worker_main(
         init = conn.recv()
         if not isinstance(init, dict):
             raise TypeError(f"sandbox worker init must be a dict, got {type(init).__name__}")
-        from noah_code.nooa_compat import install_cell_literal_preservation
+        from noah_code.nooa_compat import (
+            install_cell_literal_preservation,
+            install_sandbox_boundary_compat,
+            set_sandbox_allowed_type_keys,
+        )
 
         install_cell_literal_preservation()
+        install_sandbox_boundary_compat()
+        set_sandbox_allowed_type_keys(init.get("allowed_type_keys"))
         _ensure_return_result(init)
         _apply_resource_limits(
             max_memory_mb=max_memory_mb,
