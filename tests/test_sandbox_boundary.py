@@ -89,6 +89,10 @@ class _CustomBytes(bytes):
     pass
 
 
+class _CustomList(list):
+    pass
+
+
 @dataclasses.dataclass
 class _UndeclaredDataclass:
     name: str
@@ -169,6 +173,63 @@ def test_codec_round_trips_all_noah_tool_types_and_value_types(tmp_path: Path) -
         "+a\n",
         "a = 1\n",
     )
+
+    # FileWrite / Match / ShellResult carrying primitive or list subclasses in their fields
+    fw_wt = FileWrite(
+        _CustomStr("copy.txt"),
+        _CustomStr("Wrote copy.txt"),
+        diff=WorkspaceText("+hello\n"),
+        new_text=WorkspaceText("hello\nworld"),
+    )
+    fw_wt_out = codec.loads(codec.dumps(fw_wt))
+    assert type(fw_wt_out) is FileWrite
+    assert type(fw_wt_out.new_text) is str and fw_wt_out.new_text == "hello\nworld"
+    assert type(fw_wt_out.diff) is str and fw_wt_out.diff == "+hello\n"
+
+    fw_sh = FileWrite(
+        "sh.txt",
+        "Wrote sh.txt",
+        diff="",
+        new_text=ShellResult("shell-out\n"),
+    )
+    fw_sh_out = codec.loads(codec.dumps(fw_sh))
+    assert type(fw_sh_out) is FileWrite
+    assert type(fw_sh_out.new_text) is str and fw_sh_out.new_text == "shell-out\n"
+
+    sub_match = Match(
+        _CustomStr("demo.py"),
+        _CustomInt(1),
+        _CustomInt(2),
+        WorkspaceText("a\nb\n"),
+        resolved_path=_CustomStr(resolved_file),
+    )
+    sub_match_out = codec.loads(codec.dumps(sub_match))
+    assert type(sub_match_out) is Match
+    assert (sub_match_out.path, sub_match_out.start, sub_match_out.end, sub_match_out.text) == (
+        "demo.py",
+        1,
+        2,
+        "a\nb\n",
+    )
+
+    sub_sr = ShellResult(
+        WorkspaceText("sub-out\n"),
+        _CustomStr("sub-err\n"),
+        returncode=_CustomInt(0),
+        matches=_CustomList([sub_match]),
+        timed_out=False,
+        timeout_seconds=_CustomFloat(3.5),
+    )
+    sub_sr_out = codec.loads(codec.dumps(sub_sr))
+    assert type(sub_sr_out) is ShellResult
+    assert (sub_sr_out.stdout, sub_sr_out.stderr, sub_sr_out.returncode) == (
+        "sub-out\n",
+        "sub-err\n",
+        0,
+    )
+    assert sub_sr_out.timeout_seconds == 3.5
+    assert sub_sr_out.matches is not None and len(sub_sr_out.matches) == 1
+    assert type(sub_sr_out.matches[0]) is Match
 
     # WorkspaceMatch & sliced Match
     wm = WorkspaceMatch("demo.py", 1, 3, "line1\nline2\nline3\n", resolved_path=resolved_file)
@@ -659,18 +720,38 @@ async def test_real_sandbox_worker_end_to_end_tool_returns_edits_todos_and_fallb
         assert "line2 = 'BETA'" in (tmp_path / "app.py").read_text()
 
         # 3. Passing WorkspaceText / ShellResult into ws.write(...) and self.v.*
-        r_roundtrip = await executor.run_cell(
+        r_write_wt = await executor.run_cell(
             "txt = await self.ws.inspect(files=['g1.txt'])\n"
+            "await self.ws.write('from_wt.txt', txt)"
+        )
+        assert r_write_wt.error is None, r_write_wt.error
+        assert isinstance(r_write_wt.returned_value, FileWrite)
+        assert type(r_write_wt.returned_value.new_text) is str
+        assert "one" in (tmp_path / "from_wt.txt").read_text()
+
+        r_write_sh = await executor.run_cell(
             "sh = await self.ws.run('echo from-shell')\n"
-            "await self.ws.write('from_wt.txt', txt)\n"
-            "await self.ws.write('from_sh.txt', sh.stdout)\n"
+            "await self.ws.write('from_sh.txt', sh)"
+        )
+        assert r_write_sh.error is None, r_write_sh.error
+        assert isinstance(r_write_sh.returned_value, FileWrite)
+        assert type(r_write_sh.returned_value.new_text) is str
+        assert "from-shell" in (tmp_path / "from_sh.txt").read_text()
+
+        r_explicit_fw = await executor.run_cell(
+            "return await self.ws.write('from_wt_explicit.txt', txt)"
+        )
+        assert r_explicit_fw.error is None, r_explicit_fw.error
+        assert r_explicit_fw.explicit_return is True
+        assert isinstance(r_explicit_fw.returned_value, FileWrite)
+        assert type(r_explicit_fw.returned_value.new_text) is str
+
+        r_roundtrip = await executor.run_cell(
             "self.v.last_txt = txt\n"
             "self.v.last_sh = sh\n"
             "(self.v.last_txt, self.v.last_sh)"
         )
         assert r_roundtrip.error is None, r_roundtrip.error
-        assert "one" in (tmp_path / "from_wt.txt").read_text()
-        assert "from-shell" in (tmp_path / "from_sh.txt").read_text()
         assert isinstance(r_roundtrip.returned_value[0], WorkspaceText)
         assert isinstance(r_roundtrip.returned_value[1], ShellResult)
 

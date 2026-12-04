@@ -231,6 +231,28 @@ def install_sandbox_boundary_compat() -> None:
         }
         typed_ext_codes = frozenset({wire._ENUM, wire._MODEL, wire._DATACLASS, wire._NAMEDTUPLE})
 
+        def _plain_str(value: Any) -> Any:
+            return str.__str__(value) if isinstance(value, str) else value
+
+        def _plain_int(value: Any) -> Any:
+            return (
+                int.__int__(value)
+                if isinstance(value, int) and not isinstance(value, bool)
+                else value
+            )
+
+        def _plain_num(value: Any) -> Any:
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, int):
+                return int.__int__(value)
+            if isinstance(value, float):
+                return float.__float__(value)
+            return value
+
+        def _plain_list(value: Any) -> Any:
+            return list(value) if isinstance(value, list) else value
+
         @wraps(orig_encode)
         def _patched_encode(self: Any, obj: Any) -> Any:
             if isinstance(obj, Match):
@@ -241,12 +263,24 @@ def install_sandbox_boundary_compat() -> None:
                 )
                 return self._ext(
                     _NOAH_MATCH,
-                    [cls_key, obj.path, obj.start, obj.end, obj.text, obj.resolved_path],
+                    [
+                        cls_key,
+                        _plain_str(obj.path),
+                        _plain_int(obj.start),
+                        _plain_int(obj.end),
+                        _plain_str(obj.text),
+                        _plain_str(obj.resolved_path),
+                    ],
                 )
             if isinstance(obj, FileWrite):
                 return self._ext(
                     _NOAH_FILE_WRITE,
-                    [obj.path, obj.message, obj.diff, obj.new_text],
+                    [
+                        _plain_str(obj.path),
+                        _plain_str(obj.message),
+                        _plain_str(obj.diff),
+                        _plain_str(obj.new_text),
+                    ],
                 )
             if isinstance(obj, ShellResult):
                 cls_key = (
@@ -258,12 +292,14 @@ def install_sandbox_boundary_compat() -> None:
                     _NOAH_SHELL_RESULT,
                     [
                         cls_key,
-                        obj.stdout,
-                        obj.stderr,
-                        obj.returncode,
-                        obj.matches,
+                        _plain_str(obj.stdout),
+                        _plain_str(obj.stderr),
+                        _plain_int(obj.returncode),
+                        None if obj.matches is None else _plain_list(obj.matches),
                         obj.timed_out,
-                        obj.timeout_seconds,
+                        None
+                        if obj.timeout_seconds is None
+                        else _plain_num(obj.timeout_seconds),
                     ],
                 )
             if isinstance(obj, WorkspaceText):
