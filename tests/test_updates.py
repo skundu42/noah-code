@@ -659,3 +659,111 @@ def test_upgrade_gives_install_method_hints_and_restarts_daemon(
         [str(uv), "tool", "upgrade", "--no-build", "noah-code"],
         [str(fake_noah), "daemon", "restart", "--if-running"],
     ]
+
+
+def test_dismiss_update_version_persists_and_survives_periodic_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(updates, "__version__", "3.0.0")
+    state_file = tmp_path / "state" / "noah-code" / "update.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(
+        json.dumps({"checked_at": 1.0, "auto_checked_at": 2.0, "latest": "3.1.0"}) + "\n"
+    )
+
+    assert updates.is_update_dismissed("3.1.0") is False
+    assert updates.is_update_dismissed("") is False
+
+    updates.dismiss_update_version("3.1.0")
+    assert updates.is_update_dismissed("3.1.0") is True
+    assert updates.is_update_dismissed("v3.1.0") is True
+    assert updates.is_update_dismissed("3.2.0") is False
+
+    persisted = json.loads(state_file.read_text())
+    assert persisted["dismissed_version"] == "3.1.0"
+    assert persisted["checked_at"] == 1.0
+    assert persisted["auto_checked_at"] == 2.0
+    assert persisted["latest"] == "3.1.0"
+
+    # Refreshing via maybe_check_for_update (success path) must preserve dismissed_version.
+    monkeypatch.setattr(
+        updates,
+        "check_for_update",
+        lambda **_kwargs: updates.UpdateStatus(current="3.0.0", latest="3.1.0"),
+    )
+    status = updates.maybe_check_for_update(interval_hours=24, timeout=1.0)
+    assert status == updates.UpdateStatus(current="3.0.0", latest="3.1.0")
+    assert updates.is_update_dismissed("3.1.0") is True
+    assert json.loads(state_file.read_text())["dismissed_version"] == "3.1.0"
+
+    # Refreshing via maybe_check_for_update (error path) must also preserve dismissed_version.
+    state_file.write_text(
+        json.dumps({"checked_at": 1.0, "dismissed_version": "3.1.0"}) + "\n"
+    )
+    monkeypatch.setattr(
+        updates,
+        "check_for_update",
+        lambda **_kwargs: (_ for _ in ()).throw(updates.UpdateError("offline")),
+    )
+    assert updates.maybe_check_for_update(interval_hours=24, timeout=1.0) is None
+    after_err = json.loads(state_file.read_text())
+    assert after_err["error"] == "offline"
+    assert after_err["dismissed_version"] == "3.1.0"
+
+    # Refreshing via maybe_auto_update must also preserve dismissed_version.
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\n")
+    uv.chmod(0o700)
+    monkeypatch.setattr(updates, "find_uv", lambda: uv)
+    monkeypatch.setattr(updates, "is_uv_tool_install", lambda _uv: True)
+    monkeypatch.setattr(
+        updates,
+        "check_for_update",
+        lambda **_kwargs: updates.UpdateStatus(current="3.0.0", latest="3.0.0"),
+    )
+    assert updates.maybe_auto_update(interval_hours=24, timeout=1.0) is None
+    assert json.loads(state_file.read_text())["dismissed_version"] == "3.1.0"
+
+
+def test_describe_upgrade_plan_covers_all_install_methods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\n")
+    uv.chmod(0o700)
+
+    # 1. uv tool with uv present -> self-upgrade enabled.
+    monkeypatch.setattr(updates, "find_uv", lambda: uv)
+    monkeypatch.setattr(updates, "detect_install_method", lambda _uv: "uv tool")
+    plan_uv = updates.describe_upgrade_plan()
+    assert plan_uv == updates.UpgradePlan(
+        method="uv tool",
+        can_self_upgrade=True,
+        command="uv tool upgrade --no-build noah-code",
+    )
+
+    # 2. uv tool detected via UV_TOOL_DIR but uv binary missing -> cannot self-upgrade.
+    monkeypatch.setattr(updates, "find_uv", lambda: None)
+    monkeypatch.setattr(updates, "detect_install_method", lambda _uv: "uv tool")
+    plan_no_uv = updates.describe_upgrade_plan()
+    assert plan_no_uv == updates.UpgradePlan(
+        method="uv tool",
+        can_self_upgrade=False,
+        command="uv tool upgrade --no-build noah-code",
+    )
+
+    # 3. pipx, editable, pip -> cannot self-upgrade, exact manual hint.
+    monkeypatch.setattr(updates, "find_uv", lambda: uv)
+    for method, expected_cmd in (
+        ("pipx", "pipx upgrade noah-code"),
+        ("editable", "git pull && uv sync"),
+        ("pip", "pip install -U noah-code"),
+    ):
+        monkeypatch.setattr(updates, "detect_install_method", lambda _uv, m=method: m)
+        plan = updates.describe_upgrade_plan()
+        assert plan == updates.UpgradePlan(
+            method=method,
+            can_self_upgrade=False,
+            command=expected_cmd,
+        )

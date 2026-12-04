@@ -124,8 +124,14 @@ BUILTIN_COMMANDS: list[CommandSpec] = [
         "detach",
         "Detach from the background daemon session without cancelling active work",
     ),
+    CommandSpec("update", "Check for and install Noah Code updates (alias: /upgrade)"),
     CommandSpec("exit", "Exit Noah Code"),
 ]
+
+
+COMMAND_ALIASES: dict[str, str] = {
+    "upgrade": "update",
+}
 
 
 _COMMAND_CATEGORIES = {
@@ -172,6 +178,7 @@ _COMMAND_CATEGORIES = {
     "export": "Session",
     "stash": "Project",
     "detach": "Session",
+    "update": "General",
     "exit": "General",
 }
 
@@ -331,7 +338,7 @@ def all_command_suggestions(
         for command in BUILTIN_COMMANDS
     ]
     if custom:
-        reserved = {command.name for command in BUILTIN_COMMANDS}
+        reserved = {command.name for command in BUILTIN_COMMANDS} | set(COMMAND_ALIASES)
         suggestions.extend(
             CommandSuggestion(f"/{name} [ARGS]", command.description, "Custom")
             for name, command in sorted(custom.items())
@@ -354,7 +361,7 @@ def help_text(custom: dict[str, CustomCommand] | None = None) -> str:
     lines = ["Noah Code commands:", ""]
     lines.extend(f"  {cmd.invocation:<38} {cmd.description}" for cmd in BUILTIN_COMMANDS)
     if custom:
-        reserved = {command.name for command in BUILTIN_COMMANDS}
+        reserved = {command.name for command in BUILTIN_COMMANDS} | set(COMMAND_ALIASES)
         visible_custom = [
             (name, command)
             for name, command in sorted(custom.items())

@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from rich.console import Group
 from rich.padding import Padding
@@ -148,6 +148,9 @@ from noah_code.ui.modals import (
     QueueScreen as QueueScreen,
 )
 from noah_code.ui.modals import (
+    UpdateAvailableModal as UpdateAvailableModal,
+)
+from noah_code.ui.modals import (
     UpdateScreen as UpdateScreen,
 )
 from noah_code.ui.modals import (
@@ -181,12 +184,28 @@ from noah_code.ui.transcript import (
     highlight_search_matches as highlight_search_matches,
 )
 from noah_code.updates import (
+    UpdateError,
     UpdateStatus,
+    UpgradePlan,
+    check_for_update,
     check_update_in_background,
+    describe_upgrade_plan,
+    dismiss_update_version,
+    is_update_dismissed,
     maybe_check_for_update,
+    upgrade,
+    upgrade_command_hint,
 )
 from noah_code.verification import CheckLedger
 from noah_code.workspace import parse_porcelain_z
+
+_ORIGINAL_UPDATES_FUNCS: dict[str, Any] = {
+    "check_for_update": check_for_update,
+    "describe_upgrade_plan": describe_upgrade_plan,
+    "dismiss_update_version": dismiss_update_version,
+    "is_update_dismissed": is_update_dismissed,
+    "upgrade": upgrade,
+}
 
 if TYPE_CHECKING:
     from noah_code.host import AgentHost
@@ -1358,6 +1377,9 @@ class NoahCodeApp(App[None]):
         self._native_clipboard_task: asyncio.Task[None] | None = None
         self._pending_native_clipboard: str | None = None
         self._available_update: UpdateStatus | None = None
+        self._update_dialog_shown = False
+        self._pending_update_modal: UpdateStatus | None = None
+        self.restart_requested = False
         self._stream_fragments: list[tuple[str, str]] = []
         self._model_preview = ""
         self._model_reasoning_preview = ""
@@ -1517,6 +1539,7 @@ class NoahCodeApp(App[None]):
             pause=not self._working_state_visible(),
         )
         self.update_chrome(force=True)
+        self.screen_change_signal.subscribe(self, self._on_screen_changed)
         self._refresh_repository_snapshot()
         self._check_update_notice()
         if self._permission_setup_required:
@@ -1699,6 +1722,40 @@ class NoahCodeApp(App[None]):
         self._activity_title_signature = None
         self.update_chrome(force=True)
 
+    def _updates_fn(self, name: str) -> Any:
+        local = globals().get(name)
+        if local is not None and local is not _ORIGINAL_UPDATES_FUNCS.get(name):
+            return local
+        return getattr(_updates_module, name)
+
+    def _is_busy_for_update_modal(self) -> bool:
+        return bool(
+            self.ui.busy
+            or self._host_is_busy()
+            or getattr(self, "_busy", False)
+            or (self._turn_task is not None and not self._turn_task.done())
+        )
+
+    def _can_prompt_update_modal_now(self) -> bool:
+        if not self._app_mounted:
+            return False
+        if isinstance(self.screen, ModalScreen):
+            return False
+        if self._onboarding_required or self._permission_setup_required:
+            return False
+        if getattr(self.host, "_open_resume_on_start", False) is True:
+            return False
+        return not self._is_busy_for_update_modal()
+
+    def _on_screen_changed(self, _screen: Any) -> None:
+        self._flush_pending_update_modal()
+
+    def _focus_composer_safely(self) -> None:
+        if not self._app_mounted:
+            return
+        with contextlib.suppress(Exception):
+            self.query_one("#composer", ComposerTextArea).focus()
+
     def _apply_update_status(self, status: UpdateStatus) -> None:
         if not self._app_mounted:
             return
@@ -1715,6 +1772,179 @@ class NoahCodeApp(App[None]):
             ),
         )
         self.update_chrome(force=True)
+        self._maybe_prompt_update_dialog(status)
+
+    def _maybe_prompt_update_dialog(self, status: UpdateStatus) -> None:
+        if not self._app_mounted or self._update_dialog_shown:
+            return
+        try:
+            if not status.available:
+                return
+        except UpdateError:
+            return
+        if self._updates_fn("is_update_dismissed")(status.latest):
+            return
+        if not self._can_prompt_update_modal_now():
+            self._pending_update_modal = status
+            return
+        self._pending_update_modal = None
+        self._update_dialog_shown = True
+        self._open_update_modal(status, auto_prompt=True)
+
+    def _flush_pending_update_modal(self) -> None:
+        status = self._pending_update_modal
+        if status is None:
+            return
+        if not self._app_mounted or self._update_dialog_shown:
+            self._pending_update_modal = None
+            return
+        if not self._can_prompt_update_modal_now():
+            return
+        if self._updates_fn("is_update_dismissed")(status.latest):
+            self._pending_update_modal = None
+            return
+        self._pending_update_modal = None
+        self._update_dialog_shown = True
+        self._open_update_modal(status, auto_prompt=True)
+
+    async def _present_update_modal(
+        self,
+        status: UpdateStatus,
+        *,
+        auto_prompt: bool = False,
+    ) -> None:
+        if not self._app_mounted:
+            return
+        describe_plan = self._updates_fn("describe_upgrade_plan")
+        try:
+            plan = await asyncio.to_thread(describe_plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            plan = UpgradePlan(
+                method="pip",
+                can_self_upgrade=False,
+                command=upgrade_command_hint("pip"),
+            )
+        if not self._app_mounted:
+            return
+        if auto_prompt and not self._can_prompt_update_modal_now():
+            self._update_dialog_shown = False
+            self._pending_update_modal = status
+            return
+        if not auto_prompt and isinstance(self.screen, ModalScreen):
+            return
+        upgrade_fn = self._updates_fn("upgrade")
+        modal = UpdateAvailableModal(
+            status,
+            plan,
+            upgrade_runner=upgrade_fn,
+        )
+        self.push_screen(
+            modal,
+            callback=lambda result: self._handle_update_modal_result(status, result),
+        )
+
+    @work(exclusive=True, group="update-modal")
+    async def _open_update_modal(
+        self,
+        status: UpdateStatus,
+        *,
+        auto_prompt: bool = False,
+    ) -> None:
+        await self._present_update_modal(status, auto_prompt=auto_prompt)
+
+    def _handle_update_modal_result(self, status: UpdateStatus, result: str | None) -> None:
+        if not self._app_mounted:
+            return
+        if result == "skip":
+            with contextlib.suppress(OSError):
+                self._updates_fn("dismiss_update_version")(status.latest)
+            self._hide_notice()
+            self._show_notice(
+                f"Skipped v{status.latest} · run /update anytime",
+                temporary=True,
+            )
+            self._focus_composer_safely()
+            return
+        if result == "restart":
+            self._available_update = None
+            self.restart_requested = True
+            with contextlib.suppress(Exception):
+                host_any: Any = self.host
+                host_any._restart_after_exit = True
+            if self._is_remote_host():
+                self._detach_and_exit(return_code=0)
+                return
+            self.exit(return_code=0)
+            return
+        if result == "upgraded":
+            self._available_update = None
+            self._show_notice(
+                f"Upgraded to v{status.latest} · restart Noah Code to load the new version",
+                kind="info",
+                temporary=False,
+            )
+            self.update_chrome(force=True)
+            self._focus_composer_safely()
+            return
+        self._focus_composer_safely()
+
+    @work(exclusive=True, group="update-check")
+    async def action_update_noah(self) -> None:
+        """Open the upgrade dialog if an update is known, or check for updates on demand."""
+
+        if not self._app_mounted or isinstance(self.screen, ModalScreen):
+            return
+        if self._available_update is not None:
+            self._pending_update_modal = None
+            self._update_dialog_shown = True
+            await self._present_update_modal(self._available_update, auto_prompt=False)
+            return
+        self._show_notice("Checking for Noah Code updates…", temporary=True)
+        check_fn = self._updates_fn("check_for_update")
+        timeout = float(getattr(self.host.config.updates, "check_timeout_seconds", 5.0) or 5.0)
+
+        def _invoke_check() -> UpdateStatus:
+            try:
+                return cast(UpdateStatus, check_fn(timeout=timeout))
+            except TypeError:
+                return cast(UpdateStatus, check_fn())
+
+        try:
+            status = await asyncio.to_thread(_invoke_check)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._show_notice(f"Update check failed: {exc}", kind="error", temporary=True)
+            return
+        if not self._app_mounted:
+            return
+        try:
+            is_available = status.available
+        except UpdateError as exc:
+            self._show_notice(f"Update check failed: {exc}", kind="error", temporary=True)
+            return
+        if is_available:
+            self._available_update = status
+            self._pending_update_modal = None
+            self._update_dialog_shown = True
+            self._show_notice(
+                f"Update available  {status.current} → {status.latest}  ·  run noah update, then restart",
+                kind="update",
+                temporary=True,
+                detail=(
+                    f"Noah Code {status.latest} is available (current: {status.current}).\n\n"
+                    "Recommended: run `noah update`, then restart Noah Code.\n"
+                    "If this copy was installed with another package manager, upgrade the "
+                    "`noah-code` package with that manager instead."
+                ),
+            )
+            self.update_chrome(force=True)
+            await self._present_update_modal(status, auto_prompt=False)
+            return
+        current_version = status.current or _updates_module.__version__
+        self._show_notice(f"Noah Code v{current_version} is up to date", temporary=True)
 
     def _check_update_notice(self) -> None:
         def _on_update(status: UpdateStatus) -> None:
@@ -1933,6 +2163,7 @@ class NoahCodeApp(App[None]):
             if not self._host_is_busy():
                 self.ui.set_busy(False)
             self.update_chrome(force=True)
+            self.call_after_refresh(self._flush_pending_update_modal)
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_layout(event.size.width, event.size.height)
@@ -3270,6 +3501,8 @@ class NoahCodeApp(App[None]):
         self._sync_status_timers()
         self._rail_dirty = True
         self.update_chrome()
+        if not self.ui.busy:
+            self.call_after_refresh(self._flush_pending_update_modal)
 
     def _clear_model_stream_preview(self) -> None:
         if self._model_preview_timer is not None:
@@ -4829,6 +5062,14 @@ class NoahCodeApp(App[None]):
                 keywords=("/team", "team", "agents"),
                 action_kind="ui_action",
             ),
+            PaletteItem(
+                id="__ui_action__:update_noah",
+                label="Update Noah Code",
+                category="Actions",
+                detail="Check for a newer Noah Code release or install an available update",
+                keywords=("/update", "/upgrade", "update", "upgrade", "version", "release"),
+                action_kind="ui_action",
+            ),
         ]
 
         # Domain quick-jump entries: Sessions, Models, Themes, Agents, Tools.
@@ -6271,6 +6512,7 @@ class NoahCodeApp(App[None]):
         if self._agent_ready or any(
             worker.group == "startup" and not worker.is_finished for worker in self.workers
         ):
+            self.call_after_refresh(self._flush_pending_update_modal)
             return
         self._set_agent_state(AgentDisplayState.STARTING)
         self.ui.set_busy(True)
@@ -7142,7 +7384,7 @@ class NoahCodeApp(App[None]):
         self._update_activity_title()
         self.update_chrome(force=True)
 
-    def _detach_and_exit(self, *, notify: bool = False) -> None:
+    def _detach_and_exit(self, *, notify: bool = False, return_code: int = 0) -> None:
         """Detach from a remote daemon session without cancelling active turns, then exit."""
 
         if notify:
@@ -7163,7 +7405,7 @@ class NoahCodeApp(App[None]):
                     except Exception:  # noqa: BLE001
                         pass
                     finally:
-                        self.exit()
+                        self.exit(return_code=return_code)
 
                 try:
                     loop = asyncio.get_running_loop()
@@ -7174,7 +7416,7 @@ class NoahCodeApp(App[None]):
 
                 loop.create_task(_finish_detach(result))
                 return
-        self.exit()
+        self.exit(return_code=return_code)
 
     def action_detach(self) -> None:
         """Detach from a remote daemon session while leaving active turns running."""
@@ -7946,6 +8188,11 @@ class NoahCodeApp(App[None]):
             self.close_suggestions()
             self.action_confirm_undo()
             return
+        if slash is not None and slash[0] in {"update", "upgrade"}:
+            composer.text = ""
+            self.close_suggestions()
+            self.action_update_noah()
+            return
         if slash is not None and slash[0] == "detach":
             composer.text = ""
             self.close_suggestions()
@@ -8176,3 +8423,4 @@ class NoahCodeApp(App[None]):
                 self.query_one("#composer", ComposerTextArea).focus()
                 if is_agent_turn and outcome == "complete":
                     self.call_after_refresh(self._resume_waiting_queue)
+                self.call_after_refresh(self._flush_pending_update_modal)

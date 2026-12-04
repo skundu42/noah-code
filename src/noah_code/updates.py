@@ -60,6 +60,13 @@ class UpdateStatus:
             raise UpdateError(f"invalid package version returned by index: {exc}") from exc
 
 
+@dataclass(frozen=True)
+class UpgradePlan:
+    method: InstallMethod
+    can_self_upgrade: bool
+    command: str
+
+
 def _state_path() -> Path:
     root = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(root).expanduser() / "noah-code" / "update.json"
@@ -90,6 +97,53 @@ def _write_state(state: dict[str, object]) -> None:
     finally:
         with contextlib.suppress(FileNotFoundError):
             Path(temporary).unlink()
+
+
+def is_update_dismissed(version: str) -> bool:
+    """Return True when the user explicitly skipped prompts for ``version``."""
+
+    target = version.strip()
+    if not target:
+        return False
+    dismissed = _read_state().get("dismissed_version")
+    if not isinstance(dismissed, str):
+        return False
+    cleaned = dismissed.strip()
+    if not cleaned:
+        return False
+    if cleaned == target:
+        return True
+    try:
+        return Version(cleaned) == Version(target)
+    except InvalidVersion:
+        return False
+
+
+def dismiss_update_version(version: str) -> None:
+    """Persist ``dismissed_version`` in update.json while preserving all other state keys."""
+
+    target = version.strip()
+    if not target:
+        return
+    state = _read_state()
+    state["dismissed_version"] = target
+    _write_state(state)
+
+
+def _preserve_dismissed_version(
+    next_state: dict[str, object],
+    prior_state: dict[str, object],
+) -> None:
+    """Keep any persisted ``dismissed_version`` across periodic update-state refreshes."""
+
+    current = _read_state().get("dismissed_version")
+    dismissed = (
+        current
+        if isinstance(current, str) and current.strip()
+        else prior_state.get("dismissed_version")
+    )
+    if isinstance(dismissed, str) and dismissed.strip():
+        next_state["dismissed_version"] = dismissed.strip()
 
 
 def _lock_path() -> Path:
@@ -286,6 +340,24 @@ def upgrade_command_hint(method: InstallMethod) -> str:
     return _UPGRADE_HINTS[method]
 
 
+def describe_upgrade_plan() -> UpgradePlan:
+    """Inspect how noah-code is installed and whether it can self-upgrade via uv.
+
+    Note: may invoke ``uv tool dir`` when ``UV_TOOL_DIR`` is unset, so callers
+    on an interactive UI loop should run this off the main thread.
+    """
+
+    uv = find_uv()
+    method = detect_install_method(uv)
+    can_self_upgrade = method == "uv tool" and uv is not None
+    command = upgrade_command_hint(method)
+    return UpgradePlan(
+        method=method,
+        can_self_upgrade=can_self_upgrade,
+        command=command,
+    )
+
+
 def _daemon_meta_exists() -> bool:
     try:
         daemon_paths: Any = importlib.import_module("noah_code.daemon_paths")
@@ -441,10 +513,12 @@ def maybe_auto_update(
             status = check_for_update(timeout=timeout)
             next_state["latest"] = status.latest
             if not status.available:
+                _preserve_dismissed_version(next_state, state)
                 _write_state(next_state)
                 return None
             output = upgrade(uv=uv)
             next_state["updated_to"] = status.latest
+            _preserve_dismissed_version(next_state, state)
             _write_state(next_state)
             return (
                 f"noah-code {status.current} was updated to {status.latest}; "
@@ -452,6 +526,7 @@ def maybe_auto_update(
             )
         except UpdateError as exc:
             next_state["error"] = str(exc)
+            _preserve_dismissed_version(next_state, state)
             _write_state(next_state)
             return None
     finally:
@@ -504,10 +579,12 @@ def maybe_check_for_update(
     try:
         status = check_for_update(timeout=timeout)
         next_state["latest"] = status.latest
+        _preserve_dismissed_version(next_state, state)
         _write_state(next_state)
         return status if status.available else None
     except UpdateError as exc:
         next_state["error"] = str(exc)
+        _preserve_dismissed_version(next_state, state)
         _write_state(next_state)
         return None
 

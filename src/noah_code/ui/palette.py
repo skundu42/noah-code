@@ -69,6 +69,9 @@ _UI_ACTION_TO_COMMAND: dict[str, str] = {
     "new": "new",
     "undo": "undo",
     "export": "export",
+    "update_noah": "update",
+    "update": "update",
+    "upgrade": "update",
 }
 
 _COMMAND_TO_LEADER_ACTION: dict[str, str] = {

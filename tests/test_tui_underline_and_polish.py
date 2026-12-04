@@ -560,6 +560,7 @@ async def test_update_check_uses_daemon_thread_helper_and_honors_disable_env(
 ) -> None:
     from noah_code import updates as updates_module
 
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     # Restore unpatched reference so _check_update_notice delegates to check_update_in_background.
     monkeypatch.setattr(tui, "maybe_check_for_update", updates_module.maybe_check_for_update)
 

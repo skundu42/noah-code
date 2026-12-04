@@ -1651,6 +1651,7 @@ async def test_available_update_uses_temporary_banner_and_persistent_details(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(
         "noah_code.ui.textual_app.maybe_check_for_update",
         lambda **_kwargs: UpdateStatus(current="0.2.1", latest="0.3.0"),

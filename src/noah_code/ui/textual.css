@@ -472,6 +472,7 @@ KeyboardHelpScreen,
 TextPromptModal,
 ConfirmationModal,
 NoticeDetailsScreen,
+UpdateAvailableModal,
 QueueManagerScreen,
 ContextVisibilityScreen,
 ActivityHistoryScreen,
@@ -836,6 +837,85 @@ DiffReviewScreen {
     height: 1;
     margin-top: 1;
     color: $nc-muted;
+}
+
+#update-dialog {
+    width: 74;
+    max-width: 94%;
+    height: auto;
+    max-height: 90%;
+    padding: 1 2;
+    background: $nc-surface;
+    color: $nc-text;
+    border: round $nc-accent;
+}
+
+#update-title {
+    height: 1;
+    color: $nc-accent;
+    text-style: bold;
+}
+
+#update-version {
+    height: auto;
+    margin-top: 1;
+    color: $nc-text;
+    text-style: none;
+}
+
+#update-summary {
+    height: auto;
+    margin-top: 1;
+    color: $nc-muted;
+    text-style: none;
+}
+
+#update-command {
+    height: auto;
+    margin-top: 1;
+    padding: 0 2;
+    background: $nc-raised;
+    color: $nc-text;
+    border-left: thick $nc-accent;
+    text-style: none;
+}
+
+#update-status {
+    height: auto;
+    margin-top: 1;
+    color: $nc-text;
+    text-style: none;
+}
+
+#update-buttons {
+    height: auto;
+    min-height: 1;
+    margin-top: 1;
+    align: left middle;
+}
+
+#update-buttons Button {
+    margin-right: 1;
+    text-style: bold;
+}
+
+#update-buttons Button:hover,
+#update-buttons Button:focus {
+    text-style: bold;
+}
+
+#update-hint {
+    height: 1;
+    margin-top: 1;
+    color: $nc-muted;
+    text-style: none;
+}
+
+.narrow #update-dialog,
+UpdateAvailableModal.narrow #update-dialog {
+    width: 94%;
+    max-width: 96%;
+    padding: 1 1;
 }
 
 #approval-dialog {

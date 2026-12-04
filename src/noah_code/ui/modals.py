@@ -10,6 +10,7 @@ import re
 import sys
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,12 +32,14 @@ from textual.strip import Strip
 from textual.widgets import Button, Input, Label, Link, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
+from noah_code import updates
 from noah_code.approvals import ApprovalChoice, ApprovalRequest
 from noah_code.event_bridge import _describe_code_activity
 from noah_code.permission_modes import PERMISSION_MODES
 from noah_code.sessions import SessionEventRecord
 from noah_code.themes import THEMES, ThemePalette
 from noah_code.tools.question_tools import QuestionAnswer, QuestionPrompt
+from noah_code.updates import UpdateError, UpdateStatus, UpgradePlan
 
 if TYPE_CHECKING:
     from noah_code.host import AgentHost
@@ -1689,6 +1692,339 @@ class NoticeDetailsScreen(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+def _sanitize_update_error(exc: BaseException) -> str:
+    """Return a concise, control-char-free summary of an upgrade failure."""
+
+    raw = str(exc) or exc.__class__.__name__
+    cleaned = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return "upgrade failed"
+    if len(cleaned) > 220:
+        return cleaned[:219].rstrip() + "…"
+    return cleaned
+
+
+class UpdateAvailableModal(ModalScreen[str | None]):
+    """Sleek, zero-underline modal for upgrading Noah Code or copying the upgrade command."""
+
+    BINDINGS = [
+        Binding("u", "upgrade_now", "Upgrade now", show=False),
+        Binding("r", "restart_now", "Restart now", show=False),
+        Binding("c", "copy_command", "Copy command", show=False),
+        Binding("l", "later", "Later", show=False),
+        Binding("s", "skip_version", "Skip version", show=False),
+        Binding("escape", "escape_action", "Close", show=False),
+    ]
+
+    def __init__(
+        self,
+        status: UpdateStatus,
+        plan: UpgradePlan,
+        upgrade_runner: Callable[[], str] | None = None,
+        copy_command: Callable[[str], bool] | None = None,
+    ) -> None:
+        super().__init__()
+        self.status = status
+        self.plan = plan
+        self._upgrade_runner = upgrade_runner
+        self._copy_command = copy_command
+        self._upgrading = False
+        self._state = "idle"  # "idle" | "upgrading" | "upgraded" | "failed"
+
+    def _palette(self) -> ThemePalette:
+        palette = getattr(self.app, "theme_palette", None)
+        return palette if isinstance(palette, ThemePalette) else THEMES["atom-one-dark"]
+
+    def compose(self) -> ComposeResult:
+        palette = self._palette()
+        version_line = Text()
+        version_line.append(
+            "Noah Code ",
+            style=Style(color=palette.text, bold=True, underline=False),
+        )
+        version_line.append(
+            f"v{self.status.current}",
+            style=Style(color=palette.muted, underline=False),
+        )
+        version_line.append(" → ", style=Style(color=palette.muted, underline=False))
+        version_line.append(
+            f"v{self.status.latest}",
+            style=Style(color=palette.accent, bold=True, underline=False),
+        )
+        version_line.append(
+            f"  ·  {self.plan.method}",
+            style=Style(color=palette.muted, underline=False),
+        )
+
+        if self.plan.can_self_upgrade:
+            explanation = (
+                "A newer release of Noah Code is ready. "
+                "Upgrade in place now, or run the command below later."
+            )
+            hint = "U upgrade now · L/Esc later · S skip this version"
+        else:
+            explanation = (
+                f"A newer release of Noah Code is ready. "
+                f"This copy is a {self.plan.method} install — copy the command below to update."
+            )
+            hint = "C copy command · L/Esc later · S skip this version"
+
+        command_preview = Text()
+        command_preview.append("$ ", style=Style(color=palette.accent, bold=True, underline=False))
+        command_preview.append(
+            self.plan.command,
+            style=Style(color=palette.text, bold=True, underline=False),
+        )
+
+        with Vertical(id="update-dialog"):
+            yield Label("UPDATE AVAILABLE", id="update-title", markup=False)
+            yield Static(version_line, id="update-version")
+            yield Static(explanation, id="update-summary", markup=False)
+            yield Static(command_preview, id="update-command")
+            yield Static("", id="update-status", markup=False)
+            with Horizontal(id="update-buttons"):
+                yield Button("Upgrade now", id="update-upgrade", variant="primary")
+                yield Button("Copy command", id="update-copy", variant="primary")
+                yield Button("Restart now", id="update-restart", variant="primary")
+                yield Button("Keep working", id="update-keep-working")
+                yield Button("Later", id="update-later")
+                yield Button(
+                    escape_markup(f"Skip v{self.status.latest}"),
+                    id="update-skip",
+                )
+                yield Button("Close", id="update-close")
+            yield Static(hint, id="update-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self.set_class(self.app.size.width < 100, "narrow")
+        self.query_one("#update-status", Static).display = False
+        self._sync_buttons(focus_primary=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 100, "narrow")
+
+    def _set_status(self, message: Text | str) -> None:
+        widget = self.query_one("#update-status", Static)
+        widget.update(message)
+        widget.display = True
+
+    def _sync_buttons(self, *, focus_primary: bool = False) -> None:
+        if self._state == "idle":
+            visible_ids = (
+                {"update-upgrade", "update-later", "update-skip"}
+                if self.plan.can_self_upgrade
+                else {"update-copy", "update-later", "update-skip"}
+            )
+            primary_id = "update-upgrade" if self.plan.can_self_upgrade else "update-copy"
+            disabled = False
+        elif self._state == "upgrading":
+            visible_ids = {"update-upgrade", "update-later", "update-skip"}
+            primary_id = None
+            disabled = True
+        elif self._state == "upgraded":
+            visible_ids = {"update-restart", "update-keep-working"}
+            primary_id = "update-restart"
+            disabled = False
+        else:  # "failed"
+            visible_ids = {"update-copy", "update-close"}
+            primary_id = "update-copy"
+            disabled = False
+
+        for button in self.query("#update-buttons Button"):
+            assert isinstance(button, Button)
+            is_visible = button.id in visible_ids
+            button.display = is_visible
+            button.disabled = disabled or not is_visible
+
+        if focus_primary and primary_id is not None:
+            with contextlib.suppress(Exception):
+                self.query_one(f"#{primary_id}", Button).focus()
+
+    def _warn_upgrading(self) -> None:
+        palette = self._palette()
+        self._set_status(
+            Text(
+                f"Upgrade to v{self.status.latest} is in progress — please wait…",
+                style=Style(color=palette.warning, bold=True, underline=False),
+            )
+        )
+
+    def _copy_upgrade_command(self) -> None:
+        palette = self._palette()
+        copied = False
+        if self._copy_command is not None:
+            try:
+                copied = bool(self._copy_command(self.plan.command))
+            except Exception:  # noqa: BLE001
+                copied = False
+        else:
+            try:
+                self.app.copy_to_clipboard(self.plan.command)
+                copied = True
+            except Exception:  # noqa: BLE001
+                copied = False
+        if copied:
+            self._set_status(
+                Text(
+                    f"Copied to clipboard: {self.plan.command}",
+                    style=Style(color=palette.success, bold=True, underline=False),
+                )
+            )
+        else:
+            self._set_status(
+                Text(
+                    f"Copy manually: {self.plan.command}",
+                    style=Style(color=palette.warning, underline=False),
+                )
+            )
+
+    @work(exclusive=True, group="update-upgrade")
+    async def _perform_upgrade(self) -> None:
+        palette = self._palette()
+        self._upgrading = True
+        self._state = "upgrading"
+        self._sync_buttons()
+        self._set_status(
+            Text(
+                f"Upgrading Noah Code to v{self.status.latest}…",
+                style=Style(color=palette.warning, bold=True, underline=False),
+            )
+        )
+        self.query_one("#update-hint", Static).update("Upgrading in background… please wait")
+        runner = self._upgrade_runner if self._upgrade_runner is not None else updates.upgrade
+        try:
+            await asyncio.to_thread(runner)
+        except asyncio.CancelledError:
+            self._upgrading = False
+            raise
+        except (UpdateError, Exception) as exc:  # noqa: BLE001
+            self._upgrading = False
+            self._state = "failed"
+            if not self.is_mounted:
+                return
+            reason = _sanitize_update_error(exc)
+            error_text = Text()
+            error_text.append(
+                "Upgrade failed: ",
+                style=Style(color=palette.error, bold=True, underline=False),
+            )
+            error_text.append(
+                reason,
+                style=Style(color=palette.error, underline=False),
+            )
+            error_text.append(
+                "\nManual upgrade: ",
+                style=Style(color=palette.muted, underline=False),
+            )
+            error_text.append(
+                self.plan.command,
+                style=Style(color=palette.text, bold=True, underline=False),
+            )
+            self._set_status(error_text)
+            self.query_one("#update-hint", Static).update("C copy command · Esc close")
+            self._sync_buttons(focus_primary=True)
+            return
+
+        self._upgrading = False
+        self._state = "upgraded"
+        if not self.is_mounted:
+            return
+        self._set_status(
+            Text(
+                f"Upgraded to v{self.status.latest}. Restart Noah Code to load the new version.",
+                style=Style(color=palette.success, bold=True, underline=False),
+            )
+        )
+        self.query_one("#update-hint", Static).update("R/Enter restart now · Esc keep working")
+        self._sync_buttons(focus_primary=True)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in {"left", "right"} and not self._upgrading:
+            visible = [
+                btn
+                for btn in self.query("#update-buttons Button")
+                if isinstance(btn, Button) and btn.display and not btn.disabled
+            ]
+            if len(visible) > 1:
+                step = 1 if event.key == "right" else -1
+                if self.focused in visible:
+                    idx = visible.index(self.focused)
+                    visible[(idx + step) % len(visible)].focus()
+                else:
+                    visible[0].focus()
+                event.prevent_default()
+                event.stop()
+
+    def action_upgrade_now(self) -> None:
+        if self._upgrading or self._state != "idle" or not self.plan.can_self_upgrade:
+            return
+        self._perform_upgrade()
+
+    def action_restart_now(self) -> None:
+        if self._upgrading or self._state != "upgraded":
+            return
+        self.dismiss("restart")
+
+    def action_copy_command(self) -> None:
+        if self._upgrading or self._state not in {"idle", "failed"}:
+            return
+        self._copy_upgrade_command()
+
+    def action_later(self) -> None:
+        if self._upgrading:
+            self._warn_upgrading()
+            return
+        if self._state in {"idle", "failed"}:
+            self.dismiss("later")
+
+    def action_skip_version(self) -> None:
+        if self._upgrading:
+            self._warn_upgrading()
+            return
+        if self._state == "idle":
+            self.dismiss("skip")
+
+    def action_escape_action(self) -> None:
+        if self._upgrading:
+            self._warn_upgrading()
+            return
+        if self._state == "upgraded":
+            self.dismiss("upgraded")
+            return
+        self.dismiss("later")
+
+    @on(Button.Pressed, "#update-upgrade")
+    def _pressed_upgrade(self) -> None:
+        self.action_upgrade_now()
+
+    @on(Button.Pressed, "#update-copy")
+    def _pressed_copy(self) -> None:
+        self.action_copy_command()
+
+    @on(Button.Pressed, "#update-restart")
+    def _pressed_restart(self) -> None:
+        self.action_restart_now()
+
+    @on(Button.Pressed, "#update-keep-working")
+    def _pressed_keep_working(self) -> None:
+        if not self._upgrading:
+            self.dismiss("upgraded")
+
+    @on(Button.Pressed, "#update-later")
+    def _pressed_later(self) -> None:
+        self.action_later()
+
+    @on(Button.Pressed, "#update-skip")
+    def _pressed_skip(self) -> None:
+        self.action_skip_version()
+
+    @on(Button.Pressed, "#update-close")
+    def _pressed_close(self) -> None:
+        self.action_later()
 
 
 class QueueManagerScreen(ModalScreen[None]):
