@@ -36,11 +36,16 @@ CLI choices take precedence over the environment. To change the saved preference
 set both top-level booleans in your user config (`false`/`false` for Normal, `true`/`false` for Auto,
 `false`/`true` for YOLO).
 
-The TUI then opens the guided provider → account sign-in or API key → model → reasoning flow when model setup is
-needed. Noah Code saves the selected model as the top-level `model` in
-`~/.config/noah-code/config.toml`, making it the default for every repository, and stores provider
-credentials separately in its private auth file. The classic `--console` frontend retains a
-line-oriented model prompt for environments that cannot open the TUI.
+If no default model is saved yet, Noah first checks whether a supported provider API key is already
+exported in the environment (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or stored in `~/.local/share/noah-code/auth.json`. When a
+ready provider is found, Noah auto-selects a sensible coding default for that launch without opening
+a setup modal (override anytime with `--model`, `/model`, or `Ctrl+L`). Otherwise, the TUI opens the
+1-step Quick Model Picker directly with **Codex / ChatGPT account**, local **Ollama**, popular
+coding models, and **+ Configure provider / API key wizard…**. Selecting a model saves it as the
+top-level `model` in `~/.config/noah-code/config.toml` and stores provider credentials separately in
+Noah's private auth file. The classic `--console` frontend retains a line-oriented model prompt for
+environments that cannot open the TUI.
 
 An explicit `noah --model MODEL` on the first launch is saved without prompting. Project config,
 `NOAH_CODE_MODEL`, and later `--model` flags still override the user default according to the
@@ -277,10 +282,20 @@ max_attribute_length = 4096
 metric_export_interval_millis = 30000
 export_timeout_millis = 5000
 
+[daemon]
+enabled = true                 # auto-start and attach to the local AF_UNIX daemon
+idle_timeout_seconds = 1200    # auto-shutdown after idle seconds (0 disables idle shutdown)
+max_sessions = 16              # maximum concurrent open sessions in the daemon (1..64)
+history_limit = 4096           # in-memory SSE replay buffer per open session (1..10000)
+
 [updates]
+check_enabled = true           # false disables background PyPI version checks
 auto_install = false
 interval_hours = 24
 ```
+
+The background daemon pre-warms agent and LLM modules off the event loop when it starts (pass
+`--no-prewarm` when invoking `python -m noah_code.daemon` directly to disable prewarming).
 
 Supported environment overrides include:
 
@@ -293,7 +308,11 @@ Supported environment overrides include:
 - `NOAH_CODE_EFFICIENCY`
 - `NOAH_CODE_MAX_ITERATIONS`
 - `NOAH_CODE_UNSAFE_INPROCESS`
+- `NOAH_LOCAL` (or `NOAH_CODE_LOCAL`) — bypass the background daemon and run in-process (same as `--local`)
+- `NOAH_DAEMON_IDLE_TIMEOUT` (or `NOAH_CODE_DAEMON_IDLE_TIMEOUT`) — override `daemon.idle_timeout_seconds` (`0` disables idle shutdown)
+- `NOAH_DAEMON_DIR` — override the daemon runtime directory
 - `NOAH_CODE_AUTO_UPDATE`
+- `NOAH_CODE_NO_UPDATE_CHECK` — disable background PyPI update checks (same as `updates.check_enabled = false`)
 - `NOAH_TERMINAL_THEME` (`dark` or `light` hint when `ui.theme = "auto"`)
 - `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, and `NOAH_SEARCH_PROVIDER` (optional web search API providers)
 
@@ -304,9 +323,10 @@ supported by the OTLP exporters; keep authentication headers in the environment 
 secret store rather than TOML.
 
 Repository-controlled configuration cannot weaken the host trust boundary. Project config is
-ignored for `auto_approve`, `yolo`, `budget`, `checkpoints`, `efficiency`, `enabled_skills`, `hooks`,
-`keybinds`, `ui.keybinds`, `lsp`, `mcp`, `permission_rules`, `processes`, `reliability`,
-`session_dir`, `tracing`, `updates`, and `unsafe_inprocess_code_execution`. Put those settings in
+ignored for `auto_approve`, `yolo`, `budget`, `checkpoints`, `daemon`, `efficiency`,
+`enabled_skills`, `hooks`, `keybinds`, `ui.keybinds`, `lsp`, `mcp`, `permission_rules`,
+`processes`, `reliability`, `session_dir`, `tracing`, `updates`, and
+`unsafe_inprocess_code_execution`. Put those settings in
 trusted user config, the environment, or an explicit CLI flag. Language-server overrides and hooks
 are user-only because they launch local executables; keybind overrides are user-only so a
 repository cannot hijack keyboard shortcuts; reliability, budget, and checkpoint settings are
@@ -531,19 +551,29 @@ same installer with:
 
 ```bash
 sh install.sh
+sh install.sh --help
+sh install.sh --version 3.0.0
+sh install.sh --uninstall
 ```
 
-Installs created by the one-line command check PyPI at most once every 24 hours. If a release is
-available, a new TUI session shows a temporary banner with `F6` opening its details.
-Run `noah update` when ready. When an update is installed, Noah exits before starting the task so
-it cannot mix old and new runtime modules. Rerun the command to continue on the new version.
+On Intel macOS (`x86_64`), the installer defaults to `NOAH_CODE_EXTRAS=tracing` (omitting `mcp`,
+which lacks a prebuilt `cryptography` wheel on Intel macOS; set `NOAH_CODE_EXTRAS=mcp,tracing` to
+override). `--uninstall` stops any running Noah daemon before removing the tool.
+
+Installs check PyPI in a non-blocking background thread at most once every 24 hours. Disable
+background checks with `NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`. If a
+release is available, a new TUI session shows a temporary banner with `F6` opening its details. Run
+`noah update` (or its alias `noah upgrade`) when ready; after upgrading, Noah restarts an idle
+background daemon automatically. When an unattended update is installed, Noah exits before starting
+the task so it cannot mix old and new runtime modules. Rerun the command to continue on the new
+version.
 
 ```bash
 # Check without changing the installation
-noah update --check
+noah update --check     # alias: noah upgrade --check
 
-# Update immediately
-noah update
+# Update immediately (add --force to reinstall even if current)
+noah update             # alias: noah upgrade
 ```
 
 Updates are notification-only by default. Enable unattended installation from trusted user
@@ -551,10 +581,13 @@ configuration or the environment only when that behavior is desired:
 
 ```toml
 [updates]
+check_enabled = true
 auto_install = true
 interval_hours = 24
 ```
 
 ```bash
 export NOAH_CODE_AUTO_UPDATE=1
+# Or silence background checks entirely:
+export NOAH_CODE_NO_UPDATE_CHECK=1
 ```

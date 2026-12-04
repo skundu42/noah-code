@@ -1,8 +1,66 @@
-# Service API and editor integration
+# Background daemon, service API, and editor integration
 
-Noah's HTTP service and Agent Client Protocol adapter reuse `AgentHost`. Sessions retain the
-same tools, permission checks, workspace lease, persisted history, budgets, and crash recovery
-as terminal sessions. Configure a model/provider before starting either transport.
+Noah's local background daemon, HTTP service, and Agent Client Protocol adapter all reuse
+`AgentHost`. Sessions retain the same tools, permission checks, workspace lease, persisted history,
+budgets, and crash recovery as in-process sessions.
+
+## Background daemon (`noah daemon`)
+
+By default, `noah` and `noah run` connect to an on-demand local background daemon
+(`python -m noah_code.daemon`) over an `AF_UNIX` domain socket, eliminating cold Python/LLM module
+imports on subsequent launches and allowing long-running turns to continue when a terminal detaches.
+The daemon pre-warms agent and LLM modules off the event loop on startup and exits automatically
+after `daemon.idle_timeout_seconds` of inactivity (default `1200` seconds; `0` disables idle
+shutdown). Pass `--local` (or set `NOAH_LOCAL=1`, or `[daemon] enabled = false`) to run in-process
+without the daemon.
+
+### Security and isolation
+
+- **Owner-only runtime directory (`0700`):** Resolved in order from `NOAH_DAEMON_DIR`,
+  `XDG_RUNTIME_DIR/noah-code`, `/run/user/$UID/noah-code` (Linux), or
+  `~/.local/state/noah-code/run`, with a POSIX `sun_path` byte-length guard. Symlinks, wrong owners,
+  and group/world-accessible permissions are rejected.
+- **Socket (`0600`), bearer token (`0600`), and kernel peer-UID checks:** Every connection over the
+  `AF_UNIX` socket is verified against the daemon's own effective UID using `LOCAL_PEERCRED` (macOS)
+  or `SO_PEERCRED` (Linux) **and** authenticated with a per-instance random token stored in
+  `daemon.token` (`0600`).
+- **Single-instance locking & neutral config:** Non-inheritable `flock` locks (`spawn.lock`,
+  `alive.lock`) prevent duplicate daemons and detect stale metadata cleanly. The daemon initializes
+  with a neutral, non-elevated base configuration (`auto_approve = false`, `yolo = false`,
+  `unsafe_inprocess_code_execution = false`) so elevated flags from one workspace never leak into
+  another.
+
+### Managing the daemon
+
+```bash
+noah daemon status [--json]            # PID, version, socket, active sessions/turns/clients
+noah daemon start [--timeout 10]       # Ensure the daemon is running and healthy
+noah daemon stop [--force]             # Graceful shutdown (refuses active turns unless --force)
+noah daemon restart [--if-running]     # Recycle the daemon cleanly (also runs after `noah update`)
+noah daemon logs [-n 100]              # Tail the rotating daemon log
+```
+
+### Multi-client attach and detach
+
+Multiple TUI clients can attach to the same daemon session simultaneously:
+
+- **Detach without cancelling:** `/detach` or `Ctrl+Q` in the TUI calls
+  `POST /v1/sessions/ID/detach` and closes the client without stopping the active turn. Reopening
+  `noah .` reattaches to the workspace session, replays buffered SSE events from the event cursor,
+  and restores live streaming/activity state.
+- **Synchronized interactions:** Approval and question modals broadcast to all attached clients.
+  When one client responds, the daemon emits `interaction_closed` so other attached clients
+  auto-dismiss the stale modal cleanly.
+- **Explicit cancel:** Pressing `Ctrl+C` while attached (including after reattaching to an
+  already-busy session) calls `POST /v1/sessions/ID/cancel` to stop the remote turn.
+
+Daemon control endpoints (over the authenticated `AF_UNIX` socket):
+
+| Method/path | Body | Result |
+| --- | --- | --- |
+| `GET /v1/daemon/health` | — | PID, version, protocol version, idle timeout, open sessions, active turns, attached clients |
+| `POST /v1/daemon/shutdown` | `{"force":false}` | Gracefully stops the daemon (`409` if turns are active and `force` is false) |
+| `POST /v1/sessions/ID/detach` | `{"client_id":"…"}` | Detaches one client without cancelling active work |
 
 ## HTTP service
 

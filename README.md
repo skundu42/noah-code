@@ -37,12 +37,26 @@ cd your-project
 noah .
 ```
 
-Noah is compatible with macOS on Apple Silicon and Intel, plus Linux on arm64 and x86_64.
+Noah is compatible with macOS on Apple Silicon and Intel, plus Linux on arm64 and x86_64. On Intel
+macOS (`x86_64`), the installer automatically selects the `tracing` extra (omitting `mcp` where no
+prebuilt `cryptography` wheel is published; override with `NOAH_CODE_EXTRAS=mcp,tracing`). Common
+installer flags:
 
-On the first launch, choose Normal, Auto, or YOLO permissions, then a provider, model, and reasoning
-level. Choose **Codex / ChatGPT account** to sign in through your browser, or enter a provider API key. Keys are
-stored in Noah's private auth file with owner-only permissions; they are never written to project
-configuration or session history.
+```bash
+# Inspect options, install a pinned release, or stop any running daemon and uninstall
+curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh -s -- --help
+curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh -s -- --version 3.0.0
+curl -LsSf https://raw.githubusercontent.com/skundu42/noah-code/main/install.sh | sh -s -- --uninstall
+```
+
+On the first launch, choose Normal, Auto, or YOLO permissions. If a supported provider API key is
+already exported in your environment (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or saved in Noah's private auth file, Noah auto-detects a
+coding model immediately without interrupting you (override anytime with `--model`, `/model`, or
+`Ctrl+L`). Otherwise, Noah opens the 1-step Quick Model Picker directly with **Codex / ChatGPT
+account**, local **Ollama**, popular coding models, and the on-demand provider wizard. Keys are
+stored in Noah's private auth file with owner-only permissions (`0600`); they are never written to
+project configuration or session history.
 
 ## Why Noah
 
@@ -156,6 +170,24 @@ noah --session SESSION_ID .
 
 # Use the line-oriented interface
 noah --console .
+
+# Bypass the background daemon and run in-process (or set NOAH_LOCAL=1)
+noah --local .
+noah run --local "Summarize this repository" .
+```
+
+By default, `noah` and `noah run` connect to an on-demand local background daemon over an
+owner-only Unix domain socket so repeated launches stay warm and active turns survive terminal
+disconnects. Use `/detach` or `Ctrl+Q` in the TUI to detach while keeping a running turn alive in
+the background, then reopen `noah .` to reattach seamlessly. Pass `--local` (or set `NOAH_LOCAL=1`)
+to run entirely in-process. Manage the daemon directly with:
+
+```bash
+noah daemon status          # add --json for structured status
+noah daemon start
+noah daemon stop            # add --force to stop while turns are active
+noah daemon restart         # add --if-running to restart only if active
+noah daemon logs -n 50
 ```
 
 `run --json` reports `status` (`completed`, `needs_input`, `failed`, or `cancelled`),
@@ -165,13 +197,13 @@ but its status is `needs_input`. Check results are separate from task completion
 an empty list means no checks were recorded. Errors keep nonzero exit codes and
 Ctrl+C returns 130. Delegated agents also retain `needs_input` in the work ledger.
 
-Check the installation and resolved configuration with:
+Check the installation, environment diagnostics, and resolved configuration with:
 
 ```bash
 noah --version
-noah doctor .
+noah doctor .               # fast parallel check (<200ms); add --deep, --strict, or --json
 noah config show .
-noah update --check
+noah update --check         # alias: noah upgrade --check
 ```
 
 The package also installs `noah-code` alongside `noah` as an equivalent entry point.
@@ -228,6 +260,7 @@ Type `/` to search the full command and configuration reference. The most common
 | `Ctrl+B` | Switch between build and plan mode |
 | `Ctrl+D` | Review changes with line gutters, split/wrap toggles, and hunk staging/reverting |
 | `Ctrl+C` | Stop the current run and pause queued follow-ups |
+| `Ctrl+Q` | Detach from the daemon session without cancelling active turns (or quit in `--local` mode) |
 | `F2` | Open execution activity |
 | `F3` | Open paginated conversation history |
 | `F4` | Open the live agent, terminal, and job ledger |
@@ -255,6 +288,7 @@ Type `/` to search the full command and configuration reference. The most common
 | `/tokens` | Inspect tokens, cache usage, prefix stability, model wait, tool output, and NOOA `0.0.13` harness counters |
 | `/efficiency` | Switch between `fast`, `balanced`, and `deep` budgets |
 | `/team WORKFLOW OBJECTIVE` | Run a coordinated team, or queue it while another turn is active |
+| `/detach` | Detach the TUI from the background daemon while leaving active turns running |
 
 On wide terminals, the side rail prioritizes the active operation, delegated agents, named
 terminals, Git branch and change counts, session, model usage, update state, and plan. Git status is refreshed in the background at turn
@@ -360,13 +394,14 @@ See [browser tools](docs/browser.md). Trusted user configuration can also run
 
 ## Updates
 
-Noah checks PyPI for new versions at most once every 24 hours. New TUI sessions show a temporary
-banner when an update is available, with `F6` opening its details. Installation
-remains explicit by default:
+Noah checks PyPI in a non-blocking background thread at most once every 24 hours (disable with
+`NOAH_CODE_NO_UPDATE_CHECK=1` or `[updates] check_enabled = false`). New TUI sessions show a
+temporary banner when an update is available, with `F6` opening its details. Installation remains
+explicit by default, and upgrading automatically restarts an idle background daemon:
 
 ```bash
 noah update --check
-noah update
+noah update       # alias: noah upgrade
 ```
 
 ## Documentation

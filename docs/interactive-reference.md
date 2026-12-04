@@ -23,7 +23,7 @@
 | `Ctrl+D` | Review changed files with line gutters and hunk controls, including while work is running |
 | `Ctrl+N` | Start a new session |
 | `Ctrl+C` | Stop the active turn and pause queued follow-ups, keeping attachments; press twice while idle to quit |
-| `Ctrl+Q` | Quit |
+| `Ctrl+Q` | Detach from the daemon session without cancelling active turns (or quit in `--local` mode) |
 | `F1` or `?` | Show help |
 | `F2` | Search recent execution activity and inspect captured output |
 | `F3` | Search loaded conversation history; Ctrl+Home loads older messages |
@@ -112,11 +112,14 @@ Press `Ctrl+P` (or `Ctrl+K` when the composer is empty or unfocused, or `Ctrl+X 
 **Sessions**, **Models**, **Themes**, **Agents**, and **Tools** with matched-character highlights
 and live shortcut hints (`Ctrl+N`/`Ctrl+J` next, `Ctrl+P`/`Ctrl+K` previous).
 
-Press `Ctrl+L` (or `Ctrl+X m`, or bare `/model` once at least one provider is configured) to open
-the **1-step Quick Model Picker**, grouped into **Favorites**, **Recent**, **Popular Coding**, and
-**Configured/Local** sections with context-window and reasoning badges. Press `Ctrl+F` inside the
-picker to star/unstar a model (saved to `ui.favorite_models`), or select **+ Configure provider /
-API key wizard…** to add credentials, connect Codex, or configure Ollama/custom endpoints. Press
+Press `Ctrl+L` (or `Ctrl+X m`, or bare `/model`) to open the **1-step Quick Model Picker**, grouped
+into **Favorites**, **Recent**, **Popular Coding**, and **Configured/Local** sections (including
+**Codex / ChatGPT account**, local **Ollama**, and **+ Configure provider / API key wizard…**) with
+context-window and reasoning badges. On first launch, if a supported provider API key is already
+exported in the environment or saved in `auth.json`, Noah auto-selects a ready default without
+opening a setup splash; otherwise it opens the Quick Model Picker directly. Press `Ctrl+F` inside
+the picker to star/unstar a model (saved to `ui.favorite_models`), or select **+ Configure provider
+/ API key wizard…** to add credentials, connect Codex, or configure Ollama/custom endpoints. Press
 `Alt+V` (or `Ctrl+X v`, or `/reasoning cycle`) to cycle reasoning effort directly across the
 active model's supported levels without opening a dialog.
 
@@ -219,9 +222,12 @@ These slash commands still run while a turn is in progress: `/status`, `/tokens`
 file for the next queued follow-up.
 `/team WORKFLOW OBJECTIVE` queues a team request as a normal follow-up, including pending
 attachments. A paused queue stays paused; use F5 to review and resume it.
-`/exit` stops the turn and leaves with queued input preserved. Mutating commands wait until the turn
-finishes, including `/undo`, `/redo`, `/mode`, `/model`, `/new`, `/sessions`, `/worktree`,
-`/pr`, `/plan`, `/memory`, `/fork`, `/checkpoints restore`, and `/compact`.
+`/detach` and `Ctrl+Q` detach the TUI from the background daemon while leaving any active turn
+running; reopening `noah .` reattaches to the live session and replays buffered events. In
+`--local` mode (`NOAH_LOCAL=1`), `Ctrl+Q` and `/exit` cancel any active turn and quit (leaving
+queued follow-ups preserved), and `/detach` reports that daemon mode is required. Mutating commands
+wait until the turn finishes, including `/undo`, `/redo`, `/mode`, `/model`, `/new`, `/sessions`,
+`/worktree`, `/pr`, `/plan`, `/memory`, `/fork`, `/checkpoints restore`, and `/compact`.
 
 Tool and shell output is batched into a live execution panel instead of forcing one full-screen
 redraw for every chunk. While a turn is running, a traveling four-waypoint Noah path names the
@@ -333,7 +339,8 @@ output, while `/timeline` (`Ctrl+X l`) navigates conversation turns.
 | `/skills [add PATH]` | Search compatible Codex/Claude skills (with `SkillRegistry` conflict and notice badges) or import a skill folder |
 | `/mcp [presets\|preset NAME\|import\|connect\|add\|remove]` | Browse 1-click MCP presets, import Claude/Cursor MCPs, inspect per-server `tool_errors` vs. `transport_errors` health, and connect, add, or remove servers |
 | `/trace` | Show the active tracing destination, resolved OTLP endpoint (noting HTTPS upgrade if applicable), and NOOA `0.0.13` harness telemetry counters |
-| `/exit` | End the session |
+| `/detach` | Detach the TUI from the background daemon without cancelling active turns (daemon mode only) |
+| `/exit` | Detach in daemon mode, or stop the active turn and end the session in `--local` mode |
 
 Examples:
 
