@@ -9,14 +9,12 @@ import json
 import os
 import resource
 import sys
-import tempfile
+import types
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
-
-from noah_code.credentials import auth_file_path
 
 
 class MacOSSandboxUnavailable(RuntimeError):
@@ -174,6 +172,10 @@ def build_macos_workspace_command_profile(workspace_root: Path | str) -> str:
     and ``/tmp``, while explicitly denying access to ``~/.ssh``, ``~/.aws``,
     ``~/.gnupg``, and Noah's ``auth.json``.
     """
+
+    import tempfile
+
+    from noah_code.credentials import auth_file_path
 
     write_roots: set[str] = set()
     write_roots.update(_expand_path_variants(workspace_root, require_exists=False))
@@ -350,40 +352,135 @@ def _apply_env_allowlist(init: dict[str, Any]) -> None:
     apply_env_allowlist(tuple(env_allowlist))
 
 
+class _WorkerBootstrapStub(types.ModuleType):
+    """Minimal import-time placeholder for network/LLM libraries banned in the worker.
+
+    ``nooa.strategies.codeact`` and ``nooa.decisions`` import ``litellm`` and
+    ``httpx`` at module load time, even though the sandboxed worker has no
+    network access and blocks those modules from cell code. Installing a
+    temporary stub during worker bootstrap avoids importing ~1.2s of unused
+    SDKs, and the stub is removed from ``sys.modules`` before Seatbelt or any
+    cell code runs.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return type(name, (), {})
+
+
+@contextlib.contextmanager
+def _lean_worker_bootstrap() -> Iterator[None]:
+    """Skip loading banned heavy network/LLM SDKs while bootstrapping the worker."""
+
+    installed: list[str] = []
+    if "litellm" not in sys.modules:
+        stub = _WorkerBootstrapStub("litellm")
+        stub.modify_params = True  # type: ignore[attr-defined]
+        stub.disable_aiohttp_transport = True  # type: ignore[attr-defined]
+        sys.modules["litellm"] = stub
+        installed.append("litellm")
+    if "httpx" not in sys.modules:
+        sys.modules["httpx"] = _WorkerBootstrapStub("httpx")
+        installed.append("httpx")
+    try:
+        yield
+    finally:
+        for name in installed:
+            if isinstance(sys.modules.get(name), _WorkerBootstrapStub):
+                sys.modules.pop(name, None)
+
+
+def _preimport_worker_runtime() -> Any:
+    """Import NOOA's worker and namespace dependencies before Seatbelt activates."""
+
+    import nooa.agentdoc  # noqa: F401
+    import nooa.agentdoc.introspect  # noqa: F401
+    import nooa.agentdoc.visibility  # noqa: F401
+    import nooa.runtime.actor  # noqa: F401
+    import nooa.runtime.restrictions  # noqa: F401
+    import nooa.runtime.sandbox.guards  # noqa: F401
+    import nooa.runtime.sandbox.readonly  # noqa: F401
+    import nooa.strategies.codeact  # noqa: F401
+    import nooa.strategies.codeact_errors  # noqa: F401
+    import nooa.strategies.current_call  # noqa: F401
+    from nooa.runtime.namespace_providers import cell_namespace_names
+    from nooa.runtime.sandbox.worker import worker_main
+
+    # Warm any lazy namespace provider loaders before the filesystem locks down.
+    with contextlib.suppress(Exception):
+        cell_namespace_names()
+    return worker_main
+
+
 def macos_worker_main(
     conn: Connection,
     profile: str,
     max_memory_mb: int,
     max_cpu_seconds: int,
 ) -> None:  # pragma: no cover - executed in a spawned worker
-    """Recv init after spawn, install irreversible guards, then enter NOOA's loop."""
-    try:
-        init = conn.recv()
-        if not isinstance(init, dict):
-            raise TypeError(f"sandbox worker init must be a dict, got {type(init).__name__}")
-        from noah_code.nooa_compat import (
-            install_cell_literal_preservation,
-            install_sandbox_boundary_compat,
-            set_sandbox_allowed_type_keys,
-        )
+    """Recv init after spawn, install irreversible guards, then enter NOOA's loop.
 
-        install_cell_literal_preservation()
-        install_sandbox_boundary_compat()
-        set_sandbox_allowed_type_keys(init.get("allowed_type_keys"))
-        _ensure_return_result(init)
+    Supports both cold startup (single ``init`` payload) and two-phase
+    pre-warming (``init["prewarm"] = True``): in pre-warm mode, all imports,
+    resource limits, Seatbelt confinement, and ``SANDBOX_ENV_ALLOWLIST``
+    scrubbing run eagerly, the child signals ``{"type": "ready"}`` over
+    msgpack, and then parks on ``conn.recv()`` waiting for either a turn-scoped
+    ``{"op": "bind", ...}`` message or ``{"op": "shutdown"}``.
+    """
+    try:
+        with _lean_worker_bootstrap():
+            init = conn.recv()
+            if not isinstance(init, dict):
+                raise TypeError(f"sandbox worker init must be a dict, got {type(init).__name__}")
+            from noah_code.nooa_compat import (
+                install_cell_literal_preservation,
+                install_sandbox_boundary_compat,
+                set_sandbox_allowed_type_keys,
+            )
+
+            install_cell_literal_preservation()
+            install_sandbox_boundary_compat()
+            set_sandbox_allowed_type_keys(init.get("allowed_type_keys"))
+            if not init.get("prewarm"):
+                _ensure_return_result(init)
+            worker_main = _preimport_worker_runtime()
         _apply_resource_limits(
             max_memory_mb=max_memory_mb,
             max_cpu_seconds=max_cpu_seconds,
         )
         _install_native_sandbox(profile)
         _apply_env_allowlist(init)
+        if init.get("prewarm"):
+            from nooa.runtime.sandbox import wire
+
+            wire.send(conn, {"type": "ready"})
+            try:
+                bind = conn.recv()
+            except (EOFError, OSError):
+                return
+            if not isinstance(bind, dict) or bind.get("op") == "shutdown":
+                return
+            if bind.get("op") != "bind":
+                raise ValueError(f"unexpected prewarm op: {bind.get('op')!r}")
+            bound_builtins = bind.get("framework_builtins")
+            if isinstance(bound_builtins, dict):
+                init["framework_builtins"] = dict(bound_builtins)
+            if "allowed_type_keys" in bind:
+                init["allowed_type_keys"] = bind["allowed_type_keys"]
+                set_sandbox_allowed_type_keys(bind["allowed_type_keys"])
+            if "max_error" in bind:
+                init["max_error"] = bind["max_error"]
+            if "error_tail" in bind:
+                init["error_tail"] = bind["error_tail"]
+            if "max_media" in bind:
+                init["max_media"] = bind["max_media"]
+            _ensure_return_result(init)
     except BaseException as exc:  # noqa: BLE001 - child must fail closed
         with contextlib.suppress(Exception):
             from nooa.runtime.sandbox import wire
 
             wire.send(conn, {"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
         os._exit(3)
-
-    from nooa.runtime.sandbox.worker import worker_main
 
     worker_main(conn, init)

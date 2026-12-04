@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import dataclasses
 import hashlib
 import inspect
+import json
 import multiprocessing as mp
 import os
 import platform
@@ -15,16 +17,15 @@ import sysconfig
 import threading
 import time
 import types
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from nooa import Agent, Context, Skill, hidden, strategy
 from nooa.agentdoc import spec
-from nooa.config import CodeActConfig, LoopGuardConfig, PredictConfig
-from nooa.context_blocks import ToolCallEvent
-from nooa.context_blocks.formatter import MarkdownBlockFormatter
+from nooa.config import CodeActConfig, LoopGuardConfig
 from nooa.errors.hints import RUN_COMMAND, register_hint
 from nooa.interactive import Done, InteractiveAgent, NeedInput, Waiting
 from nooa.runtime.channels import Channel
@@ -36,32 +37,20 @@ from nooa.runtime.sandbox.serialization import effective_error_limit
 from nooa.storage.markers import nosnapshot
 from nooa.strategies import CodeActStrategy
 from nooa.strategies.current_call import CurrentCall
-from nooa.tools import TodoManager
-from nooa.tools._results import StreamDone, StreamEvent
-from nooa.tools.shell_tools import ShellTools
-from nooa.tools.todo import Todo, TodoComment
 
 from noah_code import nooa_compat
-from noah_code.approvals import ApprovalBroker
 from noah_code.config import NoahCodeConfig
-from noah_code.instructions import load_repo_instructions
 from noah_code.macos_sandbox import build_macos_profile, macos_worker_main
-from noah_code.permissions import PermissionEngine
-from noah_code.predict import ISOLATED_PREDICT_CONTEXT, LeanPredictStrategy
-from noah_code.snapshots import SnapshotJournal
 from noah_code.tool_contracts import ToolContracts
-from noah_code.tools.git_tools import GitTools
-from noah_code.tools.github_tools import GithubTools
-from noah_code.tools.lsp_tools import LSPTools
-from noah_code.tools.media_tools import MediaTools
-from noah_code.tools.memory_tools import MemoryTools
-from noah_code.tools.plan_tools import PlanTools
-from noah_code.tools.process_tools import ProcessTools
-from noah_code.tools.question_tools import QuestionTools
-from noah_code.tools.task_tools import TaskActivity, TaskResult, TaskTools
-from noah_code.tools.web_tools import WebTools
-from noah_code.tools.workspace_tools import WorkspaceMutationCoordinator, WorkspaceTools
-from noah_code.workspace import Workspace
+
+if TYPE_CHECKING:
+    from nooa.tools.shell_tools import ShellTools
+
+    from noah_code.approvals import ApprovalBroker
+    from noah_code.permissions import PermissionEngine
+    from noah_code.snapshots import SnapshotJournal
+    from noah_code.tools.workspace_tools import WorkspaceMutationCoordinator
+    from noah_code.workspace import Workspace
 
 nooa_compat.install_cell_literal_preservation()
 nooa_compat.install_sandbox_boundary_compat()
@@ -439,6 +428,96 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
         self._recv_active_lock = threading.Lock()
         self._recv_active_event: threading.Event | None = None
         self._req_generations: dict[int, int] = {}
+        self._pending_prewarmed: _PrewarmedWorker | None = None
+        self._return_prewarmed_cb: Callable[[_PrewarmedWorker], bool] | None = None
+        self._adopted_prewarmed_worker: bool = False
+
+    def _attach_prewarmed_worker(
+        self,
+        prewarmed: _PrewarmedWorker,
+        *,
+        return_callback: Callable[[_PrewarmedWorker], bool] | None = None,
+    ) -> None:
+        self._pending_prewarmed = prewarmed
+        self._return_prewarmed_cb = return_callback
+
+    def _build_bind_payload(self) -> dict[str, Any]:
+        return {
+            "op": "bind",
+            "framework_builtins": _spawn_safe_framework_builtins(self._framework_builtins),
+            "allowed_type_keys": frozenset(self._codec.types.keys()),
+            "max_error": self._max_error,
+            "error_tail": self._error_tail,
+            "max_media": self._max_media,
+        }
+
+    async def _adopt_prewarmed_worker(self, prewarmed: _PrewarmedWorker) -> bool:
+        if not prewarmed.ready_event.is_set():
+            try:
+                ready = await asyncio.to_thread(prewarmed.wait_ready, _PREWARM_READY_TIMEOUT_S)
+            except BaseException:
+                prewarmed.request_cancel()
+                await asyncio.shield(prewarmed.aclose())
+                raise
+            if not ready:
+                await prewarmed.aclose()
+                return False
+        owned = prewarmed.take_ownership()
+        if owned is None:
+            await prewarmed.aclose()
+            return False
+        proc, conn = owned
+        try:
+            conn.send(self._build_bind_payload())
+        except Exception:
+            with suppress(Exception):
+                conn.close()
+            await asyncio.to_thread(_terminate_and_join_proc, proc)
+            return False
+        self._conn = conn
+        self._proc = proc
+        self._adopted_prewarmed_worker = True
+        return True
+
+    async def _ensure_worker(self) -> None:
+        from nooa.runtime.sandbox.errors import WorkerDiedError
+
+        if self._disabled:
+            raise WorkerDiedError(
+                "sandbox worker was killed and recovery='disabled'; no further cells can run"
+            )
+        if self._proc is not None and self._proc.is_alive():
+            return
+        prewarmed = getattr(self, "_pending_prewarmed", None)
+        if prewarmed is not None:
+            self._pending_prewarmed = None
+            self._return_prewarmed_cb = None
+            if await self._adopt_prewarmed_worker(prewarmed):
+                return
+        await self._aterminate_worker()
+        self._start_worker()
+
+    async def aclose(self) -> None:
+        pending = getattr(self, "_pending_prewarmed", None)
+        return_cb = getattr(self, "_return_prewarmed_cb", None)
+        self._pending_prewarmed = None
+        self._return_prewarmed_cb = None
+        if pending is not None:
+            returned = False
+            if callable(return_cb):
+                with suppress(Exception):
+                    returned = bool(return_cb(pending))
+            if not returned:
+                await pending.aclose()
+        await super().aclose()
+
+    def close_sync(self) -> None:
+        pending = getattr(self, "_pending_prewarmed", None)
+        self._pending_prewarmed = None
+        self._return_prewarmed_cb = None
+        if pending is not None:
+            pending.close_sync()
+        super().close_sync()
 
     def _next_id(self) -> int:
         with suppress(RuntimeError):
@@ -497,6 +576,12 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
 
     async def _cancel_active_worker(self) -> None:
         async with self._lock:
+            pending = getattr(self, "_pending_prewarmed", None)
+            self._pending_prewarmed = None
+            self._return_prewarmed_cb = None
+            if pending is not None:
+                pending.request_cancel()
+                await pending.aclose()
             active_done: threading.Event | None = None
             lock = getattr(self, "_recv_active_lock", None)
             if lock is not None:
@@ -623,6 +708,9 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
                         attr = nooa_compat.skill_attribute(skills, str(skill_name))
                         if attr:
                             approved.add(attr)
+                invalidate = getattr(self._agent, "invalidate_sandbox_prewarm", None)
+                if callable(invalidate):
+                    invalidate()
                 emit_deltas = getattr(self._agent, "_emit_mutable_context_deltas", None)
                 if callable(emit_deltas):
                     emit_deltas()
@@ -637,21 +725,35 @@ class _PermissionSandboxedExecutor(SandboxedExecutor):
         return response
 
 
-_CORE_SANDBOX_DATA_TYPES: tuple[type, ...] = (
-    Todo,
-    TodoComment,
-    Done,
-    NeedInput,
-    Waiting,
-    TaskResult,
-    TaskActivity,
-    StreamEvent,
-    StreamDone,
-)
+_CORE_SANDBOX_DATA_TYPES_CACHE: tuple[type, ...] | None = None
+
+
+def _core_sandbox_data_types() -> tuple[type, ...]:
+    global _CORE_SANDBOX_DATA_TYPES_CACHE
+    if _CORE_SANDBOX_DATA_TYPES_CACHE is None:
+        from nooa.tools._results import StreamDone, StreamEvent
+        from nooa.tools.todo import Todo, TodoComment
+
+        from noah_code.tools.task_tools import TaskActivity, TaskResult
+
+        _CORE_SANDBOX_DATA_TYPES_CACHE = (
+            Todo,
+            TodoComment,
+            Done,
+            NeedInput,
+            Waiting,
+            TaskResult,
+            TaskActivity,
+            StreamEvent,
+            StreamDone,
+        )
+    return _CORE_SANDBOX_DATA_TYPES_CACHE
 
 
 def _sandbox_codec_types(agent: Any) -> dict[str, type]:
     """Build the declared data-type allowlist for worker->parent msgpack decoding."""
+    from nooa.tools import TodoManager
+
     allowed_roots = {path[0] for path in _SANDBOX_EXACT_PATHS}
     approved_roots = set(getattr(agent, "_sandbox_approved_roots", set()) or ())
     attached_skills: list[Any] = []
@@ -664,7 +766,7 @@ def _sandbox_codec_types(agent: Any) -> dict[str, type]:
             attached_skills.append(attr)
     return nooa_compat.collect_sandbox_data_types(
         agent,
-        extra_types=_CORE_SANDBOX_DATA_TYPES,
+        extra_types=_core_sandbox_data_types(),
         extra_objects=attached_skills,
     )
 
@@ -679,6 +781,8 @@ def _spawn_safe_local_agent(agent: Any) -> Any:
     for attached skills restore async callable classification and ``doc(self)``
     parity without carrying any live instance state or FDs.
     """
+    from nooa.tools import TodoManager
+
     cls: Any = type(agent)
     try:
         stub = object.__new__(cls)
@@ -846,6 +950,9 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
         self._recv_active_lock = threading.Lock()
         self._recv_active_event: threading.Event | None = None
         self._req_generations: dict[int, int] = {}
+        self._pending_prewarmed: _PrewarmedWorker | None = None
+        self._return_prewarmed_cb: Callable[[_PrewarmedWorker], bool] | None = None
+        self._adopted_prewarmed_worker: bool = False
         self._degraded: list[str] = []
         # Forking a multithreaded Textual process can deadlock in inherited
         # locks and is deprecated on macOS/Python 3.12. This custom executor's
@@ -898,6 +1005,846 @@ class _MacOSPermissionSandboxedExecutor(_PermissionSandboxedExecutor):
         except Exception:
             self._terminate_worker()
             raise
+
+
+_PREWARM_READY_TIMEOUT_S = 15.0
+_LIVE_PREWARM_POOLS_LOCK = threading.Lock()
+_LIVE_PREWARM_POOLS: weakref.WeakSet[_SandboxPrewarmPool] = weakref.WeakSet()
+
+
+def _cleanup_all_prewarm_pools() -> None:
+    with _LIVE_PREWARM_POOLS_LOCK:
+        pools = list(_LIVE_PREWARM_POOLS)
+    for pool in pools:
+        with suppress(Exception):
+            pool.close_sync()
+
+
+atexit.register(_cleanup_all_prewarm_pools)
+
+
+def _terminate_and_join_proc(
+    proc: mp.process.BaseProcess | None,
+    *,
+    graceful_join_s: float = 0.0,
+) -> None:
+    if proc is None:
+        return
+    if graceful_join_s > 0.0:
+        with suppress(Exception):
+            proc.join(timeout=graceful_join_s)
+    if proc.is_alive():
+        with suppress(Exception):
+            proc.terminate()
+        with suppress(Exception):
+            proc.join(timeout=0.5)
+    if proc.is_alive():
+        with suppress(Exception):
+            proc.kill()
+        with suppress(Exception):
+            proc.join(timeout=0.5)
+    if not proc.is_alive():
+        with suppress(Exception):
+            proc.join(timeout=0.05)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SandboxPrewarmFingerprint:
+    """Identity key for adopting a standby sandbox worker safely."""
+
+    platform_name: str
+    agent_type: type
+    workspace_root: str
+    mode: str
+    readonly: bool
+    approved_roots: frozenset[str]
+    permission_posture: tuple[Any, ...]
+    sandbox_config_key: tuple[Any, ...]
+    restrictions_key: tuple[Any, ...]
+    allowed_type_keys: frozenset[str]
+    env_allowlist_values: tuple[tuple[str, str | None], ...]
+    max_error: int
+    error_tail: int | None
+    max_media: int
+
+
+def _permission_posture(agent: Any) -> tuple[Any, ...]:
+    engine = getattr(agent, "_engine", None) or getattr(agent, "engine", None)
+    config = getattr(agent, "_config", None)
+    config_rules = ""
+    if config is not None:
+        raw_rules = getattr(config, "permission_rules", None)
+        if raw_rules is not None:
+            with suppress(Exception):
+                config_rules = json.dumps(
+                    [
+                        r.model_dump() if hasattr(r, "model_dump") else str(r)
+                        for r in raw_rules
+                    ],
+                    sort_keys=True,
+                    default=str,
+                )
+    if engine is None:
+        return (config_rules,)
+    session_rules = ""
+    snap = getattr(engine, "snapshot_session_rules", None)
+    if callable(snap):
+        with suppress(Exception):
+            session_rules = json.dumps(snap(), sort_keys=True, default=str)
+    return (
+        str(getattr(engine, "mode", "")),
+        bool(getattr(engine, "auto_approve", False)),
+        bool(getattr(engine, "yolo", False)),
+        session_rules,
+        config_rules,
+    )
+
+
+def _build_sandbox_fingerprint(
+    agent: Any,
+    sandbox_config: SandboxConfig,
+    *,
+    restrictions: Any,
+    allowed_type_keys: Iterable[str],
+    max_error: int | None,
+    error_tail: int | None,
+    max_media: int | None,
+) -> _SandboxPrewarmFingerprint:
+    env_allowlist = (
+        tuple(sandbox_config.env_allowlist) if sandbox_config.env_allowlist is not None else None
+    )
+    sandbox_key: tuple[Any, ...] = (
+        bool(sandbox_config.filesystem),
+        sandbox_config.workspace,
+        tuple((rule.path, rule.access) for rule in sandbox_config.allow),
+        bool(sandbox_config.system_paths),
+        bool(sandbox_config.network),
+        env_allowlist,
+        int(sandbox_config.max_memory_mb),
+        int(sandbox_config.max_cpu_seconds),
+        bool(sandbox_config.require),
+        str(sandbox_config.start_method),
+        str(sandbox_config.recovery),
+        float(sandbox_config.timeout_grace_s),
+        (
+            float(sandbox_config.broker_timeout_s)
+            if sandbox_config.broker_timeout_s is not None
+            else None
+        ),
+    )
+    restrictions_key: tuple[Any, ...] = (
+        frozenset(getattr(restrictions, "restricted_imports", ()) or ()),
+        frozenset(getattr(restrictions, "blocked_modules", ()) or ()),
+    )
+    env_values = tuple((key, os.environ.get(key)) for key in (env_allowlist or ()))
+    return _SandboxPrewarmFingerprint(
+        platform_name=platform.system(),
+        agent_type=type(agent),
+        workspace_root=str(getattr(agent, "workspace_root", "") or ""),
+        mode=str(getattr(agent, "mode", "") or ""),
+        readonly=bool(getattr(agent, "_readonly", False)),
+        approved_roots=frozenset(
+            str(root) for root in (getattr(agent, "_sandbox_approved_roots", ()) or ())
+        ),
+        permission_posture=_permission_posture(agent),
+        sandbox_config_key=sandbox_key,
+        restrictions_key=restrictions_key,
+        allowed_type_keys=frozenset(str(k) for k in allowed_type_keys),
+        env_allowlist_values=env_values,
+        max_error=effective_error_limit(max_error),
+        error_tail=error_tail,
+        max_media=max_media if max_media is not None else 100,
+    )
+
+
+def _linux_prewarm_worker_main(
+    conn: Any, init: dict[str, Any] | None = None
+) -> None:  # pragma: no cover - executed in a Linux child worker
+    """Pre-import runtime, apply Linux guards eagerly, signal ready, bind turn, then run NOOA's loop."""
+    from nooa.runtime.sandbox.config import ResolvedSpec
+
+    from noah_code.macos_sandbox import (
+        _ensure_return_result,
+        _lean_worker_bootstrap,
+        _preimport_worker_runtime,
+    )
+
+    try:
+        with _lean_worker_bootstrap():
+            if init is None:
+                init = conn.recv()
+            if not isinstance(init, dict):
+                raise TypeError(f"sandbox worker init must be a dict, got {type(init).__name__}")
+            nooa_compat.install_cell_literal_preservation()
+            nooa_compat.install_sandbox_boundary_compat()
+            nooa_compat.set_sandbox_allowed_type_keys(init.get("allowed_type_keys"))
+            worker_main = _preimport_worker_runtime()
+            from nooa.runtime.sandbox.guards import install_guards
+        install_guards(init["spec"])
+        wire.send(conn, {"type": "ready"})
+        try:
+            bind = conn.recv()
+        except (EOFError, OSError):
+            return
+        if not isinstance(bind, dict) or bind.get("op") == "shutdown":
+            return
+        if bind.get("op") != "bind":
+            raise ValueError(f"unexpected prewarm op: {bind.get('op')!r}")
+        bound_builtins = bind.get("framework_builtins")
+        if isinstance(bound_builtins, dict):
+            init["framework_builtins"] = dict(bound_builtins)
+        if "allowed_type_keys" in bind:
+            init["allowed_type_keys"] = bind["allowed_type_keys"]
+            nooa_compat.set_sandbox_allowed_type_keys(bind["allowed_type_keys"])
+        if "max_error" in bind:
+            init["max_error"] = bind["max_error"]
+        if "error_tail" in bind:
+            init["error_tail"] = bind["error_tail"]
+        if "max_media" in bind:
+            init["max_media"] = bind["max_media"]
+        _ensure_return_result(init)
+        init["spec"] = ResolvedSpec(
+            filesystem=False,
+            landlock_rules=(),
+            block_network=False,
+            env_allowlist=None,
+            max_memory_mb=0,
+            max_cpu_seconds=0,
+        )
+    except BaseException as exc:  # noqa: BLE001 - child must fail closed
+        with suppress(Exception):
+            wire.send(conn, {"type": "fatal", "error": f"{type(exc).__name__}: {exc}"})
+        os._exit(3)
+
+    worker_main(conn, init)
+
+
+class _PrewarmedWorker:
+    """Lifecycle wrapper for one pre-warmed, OS-confined standby sandbox worker."""
+
+    def __init__(self, fingerprint: _SandboxPrewarmFingerprint) -> None:
+        self.fingerprint = fingerprint
+        self.ready_event = threading.Event()
+        self.error: BaseException | None = None
+        self._lock = threading.Lock()
+        self._proc: mp.process.BaseProcess | None = None
+        self._conn: Any = None
+        self._ready = False
+        self._cancelled = False
+        self._boot_done = False
+        self._taken = False
+        self._closed = False
+        self._boot_thread: threading.Thread | None = None
+
+    @property
+    def pid(self) -> int | None:
+        with self._lock:
+            proc = self._proc
+        return getattr(proc, "pid", None) if proc is not None else None
+
+    def is_usable(self) -> bool:
+        with self._lock:
+            return (
+                self._ready
+                and not self._cancelled
+                and not self._taken
+                and not self._closed
+                and self.error is None
+                and self._proc is not None
+                and self._conn is not None
+                and self._proc.is_alive()
+            )
+
+    def is_inflight(self) -> bool:
+        with self._lock:
+            return not self._boot_done and not self._cancelled and not self._closed
+
+    def wait_ready(self, timeout: float | None = _PREWARM_READY_TIMEOUT_S) -> bool:
+        self.ready_event.wait(timeout=timeout)
+        return self.is_usable()
+
+    def request_cancel(self) -> None:
+        with self._lock:
+            if self._taken:
+                return
+            self._cancelled = True
+            proc = self._proc
+        if proc is not None and proc.is_alive():
+            with suppress(Exception):
+                proc.terminate()
+
+    def take_ownership(self) -> tuple[mp.process.BaseProcess, Any] | None:
+        with self._lock:
+            if (
+                not self._ready
+                or self._cancelled
+                or self._taken
+                or self._closed
+                or self.error is not None
+                or self._proc is None
+                or self._conn is None
+                or not self._proc.is_alive()
+            ):
+                return None
+            proc, conn = self._proc, self._conn
+            self._proc = None
+            self._conn = None
+            self._taken = True
+            return proc, conn
+
+    def start_macos(
+        self,
+        *,
+        agent_stub: Any,
+        sandbox_config: SandboxConfig,
+        restrictions: Any,
+        allowed_type_keys: frozenset[str],
+        max_error: int,
+        error_tail: int | None,
+        max_media: int,
+    ) -> None:
+        worker_config = sandbox_config.model_copy(
+            update={
+                "filesystem": False,
+                "network": True,
+                "env_allowlist": sandbox_config.env_allowlist,
+                "max_memory_mb": 0,
+                "max_cpu_seconds": 0,
+            }
+        )
+        spec_obj = resolve_spec(worker_config)
+        profile = build_macos_profile(rule.path for rule in sandbox_config.allow)
+        init_payload = {
+            "prewarm": True,
+            "agent": agent_stub,
+            "framework_builtins": {"Done": Done, "NeedInput": NeedInput, "Waiting": Waiting},
+            "restrictions": restrictions,
+            "spec": spec_obj,
+            "max_error": max_error,
+            "error_tail": error_tail,
+            "max_media": max_media,
+            "allowed_type_keys": allowed_type_keys,
+        }
+        thread = threading.Thread(
+            target=self._boot_macos,
+            args=(
+                profile,
+                sandbox_config.max_memory_mb,
+                sandbox_config.max_cpu_seconds,
+                init_payload,
+            ),
+            name="noah-sandbox-prewarm",
+            daemon=True,
+        )
+        with self._lock:
+            if self._cancelled:
+                self._boot_done = True
+                self._closed = True
+                self.ready_event.set()
+                return
+            self._boot_thread = thread
+        thread.start()
+
+    def start_linux(
+        self,
+        *,
+        agent: Any,
+        sandbox_config: SandboxConfig,
+        restrictions: Any,
+        allowed_type_keys: frozenset[str],
+        max_error: int,
+        error_tail: int | None,
+        max_media: int,
+    ) -> None:
+        from nooa.runtime.sandbox.executor import check_enforceable
+
+        missing = check_enforceable(sandbox_config)
+        if missing and sandbox_config.require:
+            with self._lock:
+                self._boot_done = True
+                self._closed = True
+            self.ready_event.set()
+            return
+        spec_obj = resolve_spec(sandbox_config)
+        is_fork = sandbox_config.start_method == "fork"
+        init_payload = {
+            "prewarm": True,
+            "agent": agent if is_fork else _spawn_safe_local_agent(agent),
+            "framework_builtins": {"Done": Done, "NeedInput": NeedInput, "Waiting": Waiting},
+            "restrictions": restrictions,
+            "spec": spec_obj,
+            "max_error": max_error,
+            "error_tail": error_tail,
+            "max_media": max_media,
+            "allowed_type_keys": allowed_type_keys,
+        }
+        ctx = mp.get_context(sandbox_config.start_method)
+        if is_fork:
+            # Fork on the caller thread (fork-from-thread is unsafe); wait for
+            # readiness on a lightweight monitor thread.
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            proc = ctx.Process(
+                target=_linux_prewarm_worker_main,
+                args=(child_conn, init_payload),
+                daemon=True,
+                name="nooa-sandbox-worker",
+            )
+            proc.start()
+            child_conn.close()
+            with self._lock:
+                cancelled = self._cancelled
+                if cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                else:
+                    self._proc = proc
+                    self._conn = parent_conn
+            if cancelled:
+                with suppress(Exception):
+                    parent_conn.close()
+                _terminate_and_join_proc(proc)
+                self.ready_event.set()
+                return
+            thread = threading.Thread(
+                target=self._wait_ready_loop,
+                args=(proc, parent_conn),
+                name="noah-sandbox-prewarm",
+                daemon=True,
+            )
+            with self._lock:
+                if self._cancelled:
+                    self._proc = None
+                    self._conn = None
+                    self._boot_done = True
+                    self._closed = True
+                    cancelled_late = True
+                else:
+                    self._boot_thread = thread
+                    cancelled_late = False
+            if cancelled_late:
+                with suppress(Exception):
+                    parent_conn.close()
+                _terminate_and_join_proc(proc)
+                self.ready_event.set()
+                return
+            thread.start()
+        else:
+            thread = threading.Thread(
+                target=self._boot_linux_spawn,
+                args=(ctx, init_payload),
+                name="noah-sandbox-prewarm",
+                daemon=True,
+            )
+            with self._lock:
+                if self._cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                    self.ready_event.set()
+                    return
+                self._boot_thread = thread
+            thread.start()
+
+    def _boot_macos(
+        self,
+        profile: str,
+        max_memory_mb: int,
+        max_cpu_seconds: int,
+        init_payload: dict[str, Any],
+    ) -> None:
+        proc: mp.process.BaseProcess | None = None
+        parent_conn: Any = None
+        child_conn: Any = None
+        try:
+            with self._lock:
+                if self._cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                    self.ready_event.set()
+                    return
+            ctx = mp.get_context("spawn")
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            proc = ctx.Process(
+                target=macos_worker_main,
+                args=(child_conn, profile, max_memory_mb, max_cpu_seconds),
+                daemon=True,
+                name="nooa-macos-sandbox-worker",
+            )
+            with _unique_spawn_passfds():
+                proc.start()
+            child_conn.close()
+            child_conn = None
+            with self._lock:
+                cancelled = self._cancelled
+                if cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                else:
+                    self._proc = proc
+                    self._conn = parent_conn
+            if cancelled:
+                with suppress(Exception):
+                    parent_conn.close()
+                _terminate_and_join_proc(proc)
+                self.ready_event.set()
+                return
+            parent_conn.send(init_payload)
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+            if child_conn is not None:
+                with suppress(Exception):
+                    child_conn.close()
+            self._abort_boot(proc, parent_conn)
+            return
+        self._wait_ready_loop(proc, parent_conn)
+
+    def _boot_linux_spawn(self, ctx: Any, init_payload: dict[str, Any]) -> None:
+        proc: mp.process.BaseProcess | None = None
+        parent_conn: Any = None
+        child_conn: Any = None
+        try:
+            with self._lock:
+                if self._cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                    self.ready_event.set()
+                    return
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            proc = ctx.Process(
+                target=_linux_prewarm_worker_main,
+                args=(child_conn, None),
+                daemon=True,
+                name="nooa-sandbox-worker",
+            )
+            with _unique_spawn_passfds():
+                proc.start()
+            child_conn.close()
+            child_conn = None
+            with self._lock:
+                cancelled = self._cancelled
+                if cancelled:
+                    self._boot_done = True
+                    self._closed = True
+                else:
+                    self._proc = proc
+                    self._conn = parent_conn
+            if cancelled:
+                with suppress(Exception):
+                    parent_conn.close()
+                _terminate_and_join_proc(proc)
+                self.ready_event.set()
+                return
+            parent_conn.send(init_payload)
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+            if child_conn is not None:
+                with suppress(Exception):
+                    child_conn.close()
+            self._abort_boot(proc, parent_conn)
+            return
+        self._wait_ready_loop(proc, parent_conn)
+
+    def _wait_ready_loop(self, proc: mp.process.BaseProcess, parent_conn: Any) -> None:
+        from nooa.runtime.sandbox.errors import WorkerDiedError
+
+        deadline = time.monotonic() + _PREWARM_READY_TIMEOUT_S
+        codec = wire.Codec()
+        try:
+            while True:
+                with self._lock:
+                    cancelled = self._cancelled
+                if cancelled:
+                    self._abort_boot(proc, parent_conn)
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.error = WorkerDiedError("prewarmed sandbox worker timed out starting")
+                    self._abort_boot(proc, parent_conn)
+                    return
+                if parent_conn.poll(min(0.02, max(0.005, remaining))):
+                    try:
+                        raw = parent_conn.recv_bytes()
+                    except (EOFError, OSError) as exc:
+                        self.error = WorkerDiedError(f"prewarmed sandbox pipe closed: {exc}")
+                        self._abort_boot(proc, parent_conn)
+                        return
+                    try:
+                        msg = codec.loads(raw)
+                    except Exception as exc:  # noqa: BLE001
+                        self.error = WorkerDiedError(f"malformed prewarm message: {exc}")
+                        self._abort_boot(proc, parent_conn)
+                        return
+                    if isinstance(msg, dict) and msg.get("type") == "ready":
+                        with self._lock:
+                            cancelled = self._cancelled
+                            if not cancelled:
+                                self._ready = True
+                                self._boot_done = True
+                        if cancelled:
+                            self._abort_boot(proc, parent_conn)
+                            return
+                        self.ready_event.set()
+                        return
+                    detail = msg.get("error") if isinstance(msg, dict) else repr(msg)
+                    self.error = WorkerDiedError(f"prewarmed sandbox worker failed: {detail}")
+                    self._abort_boot(proc, parent_conn)
+                    return
+                if not proc.is_alive():
+                    self.error = WorkerDiedError("prewarmed sandbox worker exited before ready")
+                    self._abort_boot(proc, parent_conn)
+                    return
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+            self._abort_boot(proc, parent_conn)
+
+    def _abort_boot(self, proc: mp.process.BaseProcess | None, conn: Any) -> None:
+        with self._lock:
+            p = proc or self._proc
+            c = conn or self._conn
+            self._proc = None
+            self._conn = None
+            self._ready = False
+            self._boot_done = True
+            self._closed = True
+        if c is not None:
+            with suppress(Exception):
+                c.close()
+        _terminate_and_join_proc(p)
+        self.ready_event.set()
+
+    def close_sync(self) -> None:
+        with self._lock:
+            if self._taken:
+                return
+            self._cancelled = True
+            boot_thread = self._boot_thread
+            boot_done = self._boot_done
+            proc = self._proc
+        if not boot_done:
+            if proc is not None and proc.is_alive():
+                with suppress(Exception):
+                    proc.terminate()
+            if boot_thread is not None and threading.current_thread() is not boot_thread:
+                boot_thread.join(timeout=2.0)
+        with self._lock:
+            if self._taken:
+                return
+            proc = self._proc
+            conn = self._conn
+            self._proc = None
+            self._conn = None
+            self._ready = False
+            self._closed = True
+            self._boot_done = True
+        graceful = 0.0
+        if conn is not None:
+            if proc is not None and proc.is_alive():
+                with suppress(Exception):
+                    conn.send({"op": "shutdown"})
+                    graceful = 0.3
+            with suppress(Exception):
+                conn.close()
+        _terminate_and_join_proc(proc, graceful_join_s=graceful)
+        self.ready_event.set()
+
+    async def aclose(self) -> None:
+        self.request_cancel()
+        await asyncio.to_thread(self.close_sync)
+
+
+class _PrewarmHandle:
+    """Awaitable, fire-and-forget-safe handle returned by ``prewarm_sandbox_worker()``."""
+
+    def __init__(
+        self,
+        pool: _SandboxPrewarmPool | None,
+        worker_entry: _PrewarmedWorker | None,
+    ) -> None:
+        self._pool = pool
+        self._worker = worker_entry
+
+    def __bool__(self) -> bool:
+        return self._worker is not None
+
+    @property
+    def started(self) -> bool:
+        return self._worker is not None
+
+    @property
+    def ready(self) -> bool:
+        return self._worker is not None and self._worker.is_usable()
+
+    @property
+    def pid(self) -> int | None:
+        return self._worker.pid if self._worker is not None else None
+
+    def wait(self, timeout: float | None = _PREWARM_READY_TIMEOUT_S) -> bool:
+        if self._worker is None:
+            return False
+        return self._worker.wait_ready(timeout=timeout)
+
+    async def wait_async(self, timeout: float | None = _PREWARM_READY_TIMEOUT_S) -> bool:
+        if self._worker is None:
+            return False
+        try:
+            return await asyncio.to_thread(self._worker.wait_ready, timeout)
+        except asyncio.CancelledError:
+            if self._pool is not None:
+                await asyncio.shield(self._pool.acancel_worker(self._worker))
+            else:
+                self._worker.request_cancel()
+                await asyncio.shield(self._worker.aclose())
+            raise
+
+    def __await__(self) -> Any:
+        return self.wait_async().__await__()
+
+
+class _SandboxPrewarmPool:
+    """Single-slot standby sandbox worker pool owned by one ``CodingAgent``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._standby: _PrewarmedWorker | None = None
+        self._closed = False
+        self.spawn_count = 0
+        with _LIVE_PREWARM_POOLS_LOCK:
+            _LIVE_PREWARM_POOLS.add(self)
+
+    @property
+    def standby(self) -> _PrewarmedWorker | None:
+        with self._lock:
+            return self._standby
+
+    def prewarm(
+        self,
+        agent: Any,
+        *,
+        sandbox_config: SandboxConfig,
+        restrictions: Any,
+        allowed_type_keys: frozenset[str],
+        max_error: int | None,
+        error_tail: int | None,
+        max_media: int | None,
+    ) -> _PrewarmHandle:
+        sys_name = platform.system()
+        if sys_name not in {"Darwin", "Linux"}:
+            return _PrewarmHandle(None, None)
+        fingerprint = _build_sandbox_fingerprint(
+            agent,
+            sandbox_config,
+            restrictions=restrictions,
+            allowed_type_keys=allowed_type_keys,
+            max_error=max_error,
+            error_tail=error_tail,
+            max_media=max_media,
+        )
+        stale: _PrewarmedWorker | None = None
+        with self._lock:
+            if self._closed:
+                return _PrewarmHandle(None, None)
+            existing = self._standby
+            if (
+                existing is not None
+                and existing.fingerprint == fingerprint
+                and (existing.is_usable() or existing.is_inflight())
+            ):
+                return _PrewarmHandle(self, existing)
+            stale = existing
+            entry = _PrewarmedWorker(fingerprint)
+            self._standby = entry
+            self.spawn_count += 1
+        if stale is not None:
+            stale.close_sync()
+        eff_max_error = effective_error_limit(max_error)
+        eff_max_media = max_media if max_media is not None else 100
+        if sys_name == "Darwin":
+            entry.start_macos(
+                agent_stub=_spawn_safe_local_agent(agent),
+                sandbox_config=sandbox_config,
+                restrictions=restrictions,
+                allowed_type_keys=allowed_type_keys,
+                max_error=eff_max_error,
+                error_tail=error_tail,
+                max_media=eff_max_media,
+            )
+        else:
+            entry.start_linux(
+                agent=agent,
+                sandbox_config=sandbox_config,
+                restrictions=restrictions,
+                allowed_type_keys=allowed_type_keys,
+                max_error=eff_max_error,
+                error_tail=error_tail,
+                max_media=eff_max_media,
+            )
+        return _PrewarmHandle(self, entry)
+
+    def claim(self, fingerprint: _SandboxPrewarmFingerprint) -> _PrewarmedWorker | None:
+        stale: _PrewarmedWorker | None = None
+        claimed: _PrewarmedWorker | None = None
+        with self._lock:
+            existing = self._standby
+            if existing is None:
+                return None
+            self._standby = None
+            if (
+                not self._closed
+                and existing.fingerprint == fingerprint
+                and (existing.is_usable() or existing.is_inflight())
+            ):
+                claimed = existing
+            else:
+                stale = existing
+        if stale is not None:
+            stale.close_sync()
+        return claimed
+
+    def return_unused(
+        self,
+        entry: _PrewarmedWorker,
+        current_fingerprint: _SandboxPrewarmFingerprint,
+    ) -> bool:
+        with self._lock:
+            if (
+                not self._closed
+                and self._standby is None
+                and entry.fingerprint == current_fingerprint
+                and not entry._taken
+                and not entry._cancelled
+                and not entry._closed
+                and (entry.is_usable() or entry.is_inflight())
+            ):
+                self._standby = entry
+                return True
+        return False
+
+    def invalidate(self) -> None:
+        with self._lock:
+            stale, self._standby = self._standby, None
+        if stale is not None:
+            stale.close_sync()
+
+    async def acancel_worker(self, entry: _PrewarmedWorker) -> None:
+        with self._lock:
+            if self._standby is entry:
+                self._standby = None
+        entry.request_cancel()
+        await entry.aclose()
+
+    def close_sync(self) -> None:
+        with self._lock:
+            self._closed = True
+            stale, self._standby = self._standby, None
+        if stale is not None:
+            stale.close_sync()
+
+    async def aclose(self) -> None:
+        with self._lock:
+            self._closed = True
+            stale, self._standby = self._standby, None
+        if stale is not None:
+            stale.request_cancel()
+            await stale.aclose()
 
 
 def _cache_first_block_order(base: list[str] | None) -> list[str]:
@@ -1057,59 +2004,72 @@ def _forward_observability_events(source: Any, target: Any) -> list[Any]:
     return [source.on(event_type, forward) for event_type in _OBSERVABILITY_EVENT_TYPES]
 
 
-class _AuxiliaryPredictor(Agent):
-    """Stateless one-shot helpers for non-coding model work."""
+_AUXILIARY_PREDICTOR_CLASS: type[Any] | None = None
 
-    def __init__(self, llm: Any, *, cache_namespace: str) -> None:
-        super().__init__(llm=llm)
-        self._agent_id = cache_namespace
 
-    @strategy(
-        LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
-        context=ISOLATED_PREDICT_CONTEXT,
-    )
-    async def name_session(self, user_message: str) -> str:
-        """Create a specific 2-5 word coding-session title. Return only the title.
+def _auxiliary_predictor_class() -> type[Any]:
+    global _AUXILIARY_PREDICTOR_CLASS
+    if _AUXILIARY_PREDICTOR_CLASS is None:
+        from nooa.config import PredictConfig
 
-        Do not include quotes, punctuation, generic words like "task", or claims
-        beyond the user's request. Keep useful identifiers when present.
-        """
+        from noah_code.predict import ISOLATED_PREDICT_CONTEXT, LeanPredictStrategy
 
-        ...
+        class _AuxiliaryPredictor(Agent):
+            """Stateless one-shot helpers for non-coding model work."""
 
-    @strategy(
-        LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
-        context=ISOLATED_PREDICT_CONTEXT,
-    )
-    async def distill_result(self, transcript: str) -> str:
-        """Compress one subagent transcript into an evidence-preserving parent report.
+            def __init__(self, llm: Any, *, cache_namespace: str) -> None:
+                super().__init__(llm=llm)
+                self._agent_id = cache_namespace
 
-        Return only useful sections as short plain lines without markdown headers:
-        Findings - concrete answers with exact paths and symbols.
-        Changes - files edited and what changed.
-        Validation - commands and exact observed outcomes.
-        Open - unresolved problems or user questions.
+            @strategy(
+                LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
+                context=ISOLATED_PREDICT_CONTEXT,
+            )
+            async def name_session(self, user_message: str) -> str:
+                """Create a specific 2-5 word coding-session title. Return only the title.
 
-        Omit empty sections, chatter, raw output, and superseded attempts. Never
-        invent success. Preserve identifiers, commands, and numbers. Maximum 1200
-        characters.
-        """
+                Do not include quotes, punctuation, generic words like "task", or claims
+                beyond the user's request. Keep useful identifiers when present.
+                """
 
-        ...
+                ...
 
-    @strategy(
-        LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
-        context=ISOLATED_PREDICT_CONTEXT,
-    )
-    async def distill_memories(self, turn: str) -> str:
-        """Extract only standing project conventions that should persist across sessions.
+            @strategy(
+                LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
+                context=ISOLATED_PREDICT_CONTEXT,
+            )
+            async def distill_result(self, transcript: str) -> str:
+                """Compress one subagent transcript into an evidence-preserving parent report.
 
-        Return EMPTY when there is none; otherwise return at most eight `MEMORY:`
-        lines. Include conventions such as package managers, forbidden paths, or
-        PR-title style. Never include secrets, task status, or one-off bugs.
-        """
+                Return only useful sections as short plain lines without markdown headers:
+                Findings - concrete answers with exact paths and symbols.
+                Changes - files edited and what changed.
+                Validation - commands and exact observed outcomes.
+                Open - unresolved problems or user questions.
 
-        ...
+                Omit empty sections, chatter, raw output, and superseded attempts. Never
+                invent success. Preserve identifiers, commands, and numbers. Maximum 1200
+                characters.
+                """
+
+                ...
+
+            @strategy(
+                LeanPredictStrategy(PredictConfig(output_serialization="tool_call")),
+                context=ISOLATED_PREDICT_CONTEXT,
+            )
+            async def distill_memories(self, turn: str) -> str:
+                """Extract only standing project conventions that should persist across sessions.
+
+                Return EMPTY when there is none; otherwise return at most eight `MEMORY:`
+                lines. Include conventions such as package managers, forbidden paths, or
+                PR-title style. Never include secrets, task status, or one-off bugs.
+                """
+
+                ...
+
+        _AUXILIARY_PREDICTOR_CLASS = _AuxiliaryPredictor
+    return _AUXILIARY_PREDICTOR_CLASS
 
 
 class _PermissionCodeActStrategy(CodeActStrategy):
@@ -1118,6 +2078,14 @@ class _PermissionCodeActStrategy(CodeActStrategy):
         self._verification_since = time.time()
         self._verification_started_in_plan = runtime.agent.engine.mode == "plan"
         self._verification_revision = await ledger.revision() if ledger is not None else None
+        if self.config.execution_backend == "sandbox":
+            prewarm = getattr(runtime.agent, "prewarm_sandbox_worker", None)
+            if callable(prewarm):
+                prewarm(
+                    sandbox_config=self.config.sandbox,
+                    restrictions=self.config.restrictions,
+                    truncation_config=getattr(runtime, "truncation_config", None),
+                )
         return await super().execute(runtime, call)
 
     async def _process_tool_calls(
@@ -1153,7 +2121,7 @@ class _PermissionCodeActStrategy(CodeActStrategy):
             return result
         blockers = await ledger.completion_blockers(since=self._verification_since)
         if blockers:
-            from nooa.context_blocks import ResultStatus, ToolResult
+            from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
             from nooa.events import Feedback
 
             evidence = "\n".join(
@@ -1290,7 +2258,7 @@ class _PermissionCodeActStrategy(CodeActStrategy):
             if platform.system() == "Darwin"
             else _PermissionSandboxedExecutor
         )
-        return executor_type(
+        executor = executor_type(
             runtime.agent,
             self.config.sandbox,
             cell_timeout=self.config.cell_timeout,
@@ -1300,6 +2268,26 @@ class _PermissionCodeActStrategy(CodeActStrategy):
             error_tail=runtime.truncation_config.capture.tail,
             max_media_attachments=max_media,
         )
+        attach = getattr(executor, "_attach_prewarmed_worker", None)
+        claim = getattr(runtime.agent, "_claim_prewarmed_sandbox_worker", None)
+        if callable(attach) and callable(claim):
+            fingerprint = _build_sandbox_fingerprint(
+                runtime.agent,
+                self.config.sandbox,
+                restrictions=self.config.restrictions,
+                allowed_type_keys=executor._codec.types.keys(),
+                max_error=runtime.truncation_config.capture.max_error,
+                error_tail=runtime.truncation_config.capture.tail,
+                max_media=max_media,
+            )
+            claimed = claim(fingerprint)
+            if claimed is not None:
+                return_cb = getattr(runtime.agent, "_return_unused_prewarmed_worker", None)
+                attach(
+                    claimed,
+                    return_callback=return_cb if callable(return_cb) else None,
+                )
+        return executor
 
 
 class _LeanPermissionCodeActStrategy(_PermissionCodeActStrategy):
@@ -1310,6 +2298,8 @@ class _LeanPermissionCodeActStrategy(_PermissionCodeActStrategy):
         return "NOAH_LEAN_CODEACT"
 
     async def execute(self, runtime: Any, call: Any) -> Any:
+        from nooa.context_blocks.formatter import MarkdownBlockFormatter
+
         from noah_code import summarization as _summarization_mod
 
         formatter_cls = getattr(
@@ -1370,6 +2360,7 @@ class CodingAgent(InteractiveAgent):
     _observability_event_manager: Annotated[Any, hidden, nosnapshot]
     _observability_unsubs: Annotated[list[Any], hidden, nosnapshot]
     _sandbox_approved_roots: Annotated[set[str], hidden, nosnapshot]
+    _sandbox_prewarm_pool: Annotated[Any, hidden, nosnapshot]
     _aux_predictors: Annotated[dict[str, Any], hidden, nosnapshot]
     _repo_instructions_hash: Annotated[str, hidden, nosnapshot] = ""
     _agents_list_hash: Annotated[str, hidden, nosnapshot] = ""
@@ -1405,7 +2396,24 @@ class CodingAgent(InteractiveAgent):
         nested_prompt: str | None = None,
         **kwargs: Any,
     ) -> None:
+        from nooa.tools import TodoManager
+        from nooa.tools.shell_tools import ShellTools
+
+        from noah_code.approvals import ApprovalBroker
         from noah_code.llm_replies import wrap_conversational_replies
+        from noah_code.permissions import PermissionEngine
+        from noah_code.snapshots import SnapshotJournal
+        from noah_code.tools.git_tools import GitTools
+        from noah_code.tools.github_tools import GithubTools
+        from noah_code.tools.lsp_tools import LSPTools
+        from noah_code.tools.media_tools import MediaTools
+        from noah_code.tools.memory_tools import MemoryTools
+        from noah_code.tools.plan_tools import PlanTools
+        from noah_code.tools.process_tools import ProcessTools
+        from noah_code.tools.question_tools import QuestionTools
+        from noah_code.tools.task_tools import TaskTools
+        from noah_code.tools.web_tools import WebTools
+        from noah_code.tools.workspace_tools import WorkspaceMutationCoordinator, WorkspaceTools
 
         llm = wrap_conversational_replies(llm)
         super().__init__(llm=llm, storage=storage, **kwargs)
@@ -1532,6 +2540,8 @@ class CodingAgent(InteractiveAgent):
         )
         self.media = MediaTools()
         self._sandbox_approved_roots: set[str] = set()
+        self._sandbox_prewarm_pool = _SandboxPrewarmPool()
+        weakref.finalize(self, self._sandbox_prewarm_pool.close_sync)
         if not nested:
             self.task = TaskTools(
                 workspace,
@@ -1890,7 +2900,8 @@ class CodingAgent(InteractiveAgent):
             self._aux_predictors = predictors
         predictor = predictors.get(route)
         if predictor is None or predictor._llm is not self._lightweight_llm:
-            predictor = _AuxiliaryPredictor(
+            predictor_cls = _auxiliary_predictor_class()
+            predictor = predictor_cls(
                 self._lightweight_llm,
                 cache_namespace=f"{self.agent_id}:aux:{route}",
             )
@@ -1944,6 +2955,8 @@ class CodingAgent(InteractiveAgent):
     def _repo_instructions(
         self, *, seen_inodes: set[tuple[int, int]] | None = None
     ) -> str:
+        from noah_code.instructions import load_repo_instructions
+
         return load_repo_instructions(
             Path(self.workspace_root).resolve(),
             seen_inodes=seen_inodes,
@@ -2042,12 +3055,134 @@ class CodingAgent(InteractiveAgent):
         }
 
     @hidden
+    def _resolve_sandbox_prewarm_params(
+        self,
+        *,
+        sandbox_config: SandboxConfig | None = None,
+        restrictions: Any = None,
+        truncation_config: Any = None,
+    ) -> tuple[SandboxConfig, Any, int | None, int | None, int | None] | None:
+        config = getattr(self, "_config", None)
+        if config is None or config.unsafe_inprocess_code_execution:
+            return None
+        if sandbox_config is None or restrictions is None:
+            cfg = _codeact_config(config, llm=getattr(self, "_llm", None))
+            if cfg.execution_backend != "sandbox":
+                return None
+            sandbox_config = sandbox_config or cfg.sandbox
+            restrictions = restrictions or cfg.restrictions
+        tc = truncation_config or getattr(self, "truncation_config", None)
+        if tc is None:
+            from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
+
+            tc = DEFAULT_TRUNCATION_CONFIG
+        max_error = tc.capture.max_error
+        error_tail = tc.capture.tail
+        max_media = getattr(
+            getattr(tc, "media_capture", None),
+            "max_attachments_per_execution",
+            None,
+        )
+        return sandbox_config, restrictions, max_error, error_tail, max_media
+
+    @hidden
+    def prewarm_sandbox_worker(
+        self,
+        *,
+        sandbox_config: SandboxConfig | None = None,
+        restrictions: Any = None,
+        truncation_config: Any = None,
+    ) -> _PrewarmHandle:
+        """Start pre-warming a fresh OS-confined standby sandbox worker in the background.
+
+        Safe to call synchronously (fire-and-forget) or ``await`` for readiness.
+        No-op when in-process unsafe execution is enabled or the agent is closed.
+        """
+        pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+        if pool is None:
+            return _PrewarmHandle(None, None)
+        resolved = self._resolve_sandbox_prewarm_params(
+            sandbox_config=sandbox_config,
+            restrictions=restrictions,
+            truncation_config=truncation_config,
+        )
+        if resolved is None:
+            pool.invalidate()
+            return _PrewarmHandle(None, None)
+        sb_cfg, restr, max_error, error_tail, max_media = resolved
+        allowed_keys = frozenset(_sandbox_codec_types(self).keys())
+        return pool.prewarm(
+            self,
+            sandbox_config=sb_cfg,
+            restrictions=restr,
+            allowed_type_keys=allowed_keys,
+            max_error=max_error,
+            error_tail=error_tail,
+            max_media=max_media,
+        )
+
+    @hidden
+    def invalidate_sandbox_prewarm(self) -> None:
+        """Discard and immediately terminate any standby pre-warmed sandbox worker."""
+        pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+        if pool is not None:
+            pool.invalidate()
+
+    @hidden
+    def _claim_prewarmed_sandbox_worker(
+        self, fingerprint: _SandboxPrewarmFingerprint
+    ) -> _PrewarmedWorker | None:
+        pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+        if pool is None:
+            return None
+        return pool.claim(fingerprint)
+
+    @hidden
+    def _return_unused_prewarmed_worker(self, entry: _PrewarmedWorker) -> bool:
+        pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+        if pool is None:
+            return False
+        resolved = self._resolve_sandbox_prewarm_params()
+        if resolved is None:
+            return False
+        sb_cfg, restr, max_error, error_tail, max_media = resolved
+        current_fp = _build_sandbox_fingerprint(
+            self,
+            sb_cfg,
+            restrictions=restr,
+            allowed_type_keys=_sandbox_codec_types(self).keys(),
+            max_error=max_error,
+            error_tail=error_tail,
+            max_media=max_media,
+        )
+        return pool.return_unused(entry, current_fp)
+
+    @hidden
+    async def _aclose_sandbox_prewarm(self) -> None:
+        pool: _SandboxPrewarmPool | None = getattr(self, "_sandbox_prewarm_pool", None)
+        if pool is not None:
+            await pool.aclose()
+
+    @hidden
     def set_mode(self, mode: Literal["build", "plan"]) -> None:
         if self._readonly and mode != "plan":
             raise PermissionError("read-only subagents cannot switch to build mode")
+        changed = self.mode != mode or self._engine.mode != mode
         self.mode = mode
         self._engine.mode = mode
         self.v.mode = mode
+        if changed:
+            self.invalidate_sandbox_prewarm()
+
+    @hidden
+    async def aclose(self) -> None:
+        """Stop owned turns/jobs and reap any standby sandbox worker."""
+        if getattr(getattr(self, "turns", None), "in_turn", False):
+            raise RuntimeError("an executing turn cannot close its own agent")
+        try:
+            await self._aclose_sandbox_prewarm()
+        finally:
+            await super().aclose()
 
     @hidden
     @strategy(
@@ -2074,18 +3209,21 @@ class CodingAgent(InteractiveAgent):
                 await task_tools.close()
         finally:
             try:
-                for unsubscribe in self._observability_unsubs:
-                    unsubscribe()
-                self._observability_unsubs.clear()
+                await self._aclose_sandbox_prewarm()
             finally:
-                coros: list[Any] = [self.processes.close(), self.lsp.close(), self.ws.close()]
-                with suppress(ImportError):
-                    from noah_code import mcp_setup
+                try:
+                    for unsubscribe in self._observability_unsubs:
+                        unsubscribe()
+                    self._observability_unsubs.clear()
+                finally:
+                    coros: list[Any] = [self.processes.close(), self.lsp.close(), self.ws.close()]
+                    with suppress(ImportError):
+                        from noah_code import mcp_setup
 
-                    close_mcp = getattr(mcp_setup, "close_mcp_servers", None)
-                    if callable(close_mcp):
-                        coros.append(close_mcp(self))
-                await asyncio.gather(*coros, return_exceptions=True)
+                        close_mcp = getattr(mcp_setup, "close_mcp_servers", None)
+                        if callable(close_mcp):
+                            coros.append(close_mcp(self))
+                    await asyncio.gather(*coros, return_exceptions=True)
 
 
 register_hint(RUN_COMMAND, "use `await self.ws.run(cmd)`", owner=CodingAgent)

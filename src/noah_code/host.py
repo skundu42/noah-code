@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from noah_code import nooa_compat
-from noah_code.approvals import ApprovalChoice
 from noah_code.commands import config_text, help_text, parse_slash
 from noah_code.config import (
     REASONING_EFFORTS,
@@ -26,8 +25,6 @@ from noah_code.config import (
     save_user_theme,
     user_default_model,
 )
-from noah_code.custom_commands import CustomCommand, discover_custom_commands
-from noah_code.event_bridge import install_event_bridge
 from noah_code.events import HostEvent, HostEventKind, StatusNoticeKind
 from noah_code.host_commands import HostCommandsMixin, _command_output
 from noah_code.redaction import safe_error_message
@@ -39,16 +36,16 @@ from noah_code.steer import (
     SteerQueue,
     expansion_failed,
 )
-from noah_code.telemetry import AgentTelemetry, harness_metrics_snapshot, setup_agent_telemetry
 from noah_code.themes import THEME_NAMES, get_theme
-from noah_code.ui.console import ConsoleUI
-from noah_code.ui.protocol import HostUI
 from noah_code.usage import UsageSnapshot, UsageTracker
 from noah_code.workspace import Workspace, open_workspace
 
 if TYPE_CHECKING:
     from noah_code.agent import CodingAgent
+    from noah_code.custom_commands import CustomCommand
     from noah_code.runtime_state import RunRecord, RuntimeStateStore, WorkspaceLease
+    from noah_code.telemetry import AgentTelemetry
+    from noah_code.ui.protocol import HostUI
 
 __all__ = [
     "AgentHost",
@@ -412,7 +409,12 @@ class AgentHost(HostCommandsMixin):
     ) -> None:
         self.workspace = workspace
         self.config = config
-        self.ui: HostUI = ui or ConsoleUI(markdown=config.ui.markdown)
+        if ui is None:
+            from noah_code.ui.console import ConsoleUI
+
+            self.ui: HostUI = ConsoleUI(markdown=config.ui.markdown)
+        else:
+            self.ui = ui
         self.store = store or SessionStore(config.session_dir)
         self._llm = llm
         self._client_mcp_servers: dict[str, dict[str, Any]] = {
@@ -435,8 +437,10 @@ class AgentHost(HostCommandsMixin):
         self.last_checkpoint: dict[str, Any] | None = None
         self.last_result: HostResult | None = None
         self._post_hook_tasks: list[asyncio.Task[Any]] = []
+        from noah_code.telemetry import AgentTelemetry
+
         self._trace_info = "session jsonl"
-        self._telemetry = AgentTelemetry()
+        self._telemetry: AgentTelemetry = AgentTelemetry()
         self._active_turn: asyncio.Task[Any] | None = None
         self._session_lock = asyncio.Lock()
         self._last_live_state_sync = 0.0
@@ -458,7 +462,30 @@ class AgentHost(HostCommandsMixin):
         self._pending_worktree_name = ""
         self._last_agent_message = ""
         self._open_resume_on_start: bool = False
+        self._single_shot: bool = False
         self.on_session_changed: Any = None  # optional UI callback
+
+    def _maybe_prewarm_sandbox(self, agent: Any | None = None) -> None:
+        """Kick off non-blocking standby sandbox pre-warming when sandboxing is active."""
+
+        target = agent if agent is not None else self._agent
+        if target is None or self.config.unsafe_inprocess_code_execution:
+            return
+        prewarm = getattr(target, "prewarm_sandbox_worker", None)
+        if callable(prewarm):
+            with contextlib.suppress(Exception):
+                prewarm()
+
+    def _invalidate_sandbox_prewarm(self, agent: Any | None = None) -> None:
+        """Immediately discard any standby sandbox worker after capability/mode changes."""
+
+        target = agent if agent is not None else self._agent
+        if target is None:
+            return
+        invalidate = getattr(target, "invalidate_sandbox_prewarm", None)
+        if callable(invalidate):
+            with contextlib.suppress(Exception):
+                invalidate()
 
     @property
     def agent(self) -> CodingAgent:
@@ -479,6 +506,8 @@ class AgentHost(HostCommandsMixin):
         )
         if path is not None:
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        from noah_code.telemetry import setup_agent_telemetry
+
         model = self.meta.model if self.meta is not None else self.config.model
         self._telemetry = await asyncio.to_thread(
             setup_agent_telemetry,
@@ -856,6 +885,9 @@ class AgentHost(HostCommandsMixin):
                 await self._capture_checkpoint(label)
 
             agent.ws.set_mutation_checkpoint_handler(_checkpoint_shell)
+        from noah_code.custom_commands import discover_custom_commands
+        from noah_code.event_bridge import install_event_bridge
+
         self._teardown_event_bridge()
         self._event_unsubs = install_event_bridge(
             agent,
@@ -922,6 +954,8 @@ class AgentHost(HostCommandsMixin):
         skills_status = getattr(agent, "_skills_status", "")
         if skills_status:
             self.ui.render(HostEvent(HostEventKind.STATUS, skills_status))
+
+        self._maybe_prewarm_sandbox(agent)
 
         self.ui.render(
             HostEvent(
@@ -1999,6 +2033,7 @@ class AgentHost(HostCommandsMixin):
 
     def harness_metrics_snapshot(self) -> dict[str, Any]:
         """Return the NOOA 0.0.13 harness, MCP, media & OTLP telemetry snapshot."""
+        from noah_code.telemetry import harness_metrics_snapshot
 
         return harness_metrics_snapshot(
             telemetry=self._telemetry,
@@ -2192,6 +2227,7 @@ class AgentHost(HostCommandsMixin):
         )
         self._mcp_attached.add(name)
         self._mcp_errors.pop(name, None)
+        self._invalidate_sandbox_prewarm()
         return f"Connected MCP server {name} as self.{attr}"
 
     async def add_mcp_server(self, kind: str, name: str, target: str) -> str:
@@ -2328,6 +2364,7 @@ class AgentHost(HostCommandsMixin):
             if hasattr(self._agent, attr):
                 with contextlib.suppress(AttributeError):
                     delattr(self._agent, attr)
+            self._invalidate_sandbox_prewarm()
         return f"Removed MCP server {clean_name}"
 
     async def load_history_page(
@@ -2569,6 +2606,7 @@ class AgentHost(HostCommandsMixin):
         approved = getattr(self.agent, "_sandbox_approved_roots", None)
         if attr and isinstance(approved, set):
             approved.add(attr)
+            self._invalidate_sandbox_prewarm()
         return f"Use the ${info.name} skill instructions for this task:\n\n{task.strip()}"
 
     def _record_retry(self, payload: dict[str, Any]) -> None:
@@ -2884,6 +2922,9 @@ class AgentHost(HostCommandsMixin):
                 else:
                     self._start_title_task(text, background_origin)
 
+            # Overlap standby sandbox worker boot with Turn 1's LLM request.
+            self._maybe_prewarm_sandbox(agent)
+
             while True:
                 try:
                     wins = await agent.queue_manager.race()
@@ -3091,6 +3132,13 @@ class AgentHost(HostCommandsMixin):
                 if ledger is not None:
                     with contextlib.suppress(Exception):
                         turn_result.checks = await ledger.snapshot(since=0.0)
+                if (
+                    not self._single_shot
+                    and not self._exit_requested
+                    and exit_code != 130
+                    and self._agent is agent
+                ):
+                    self._maybe_prewarm_sandbox(agent)
         return turn_result
 
     def _background_task_origin(self, agent: Any) -> _BackgroundTaskOrigin:
@@ -3329,51 +3377,58 @@ class AgentHost(HostCommandsMixin):
             await self.close()
 
     async def run_once(self, prompt: str) -> HostResult:
-        await self.start()
-        ledger = getattr(self.agent.ws, "_verification", None)
+        from noah_code.approvals import ApprovalChoice
+
+        previous_single_shot = self._single_shot
+        self._single_shot = True
         try:
-            if self.config.auto_approve:
-
-                async def _auto(req):  # noqa: ANN001
-                    if req.decision.action == "deny":
-                        return ApprovalChoice.REJECT
-                    if req.decision.elevated_floor and not self.config.yolo:
-                        return ApprovalChoice.REJECT
-                    return ApprovalChoice.ONCE
-
-                self.agent.approvals.set_handler(_auto)
-            else:
-
-                async def _reject(req):  # noqa: ANN001
-                    return ApprovalChoice.REJECT
-
-                self.agent.approvals.set_handler(_reject)
-
-            await self.resume_interrupted_run()
-            continuable = (
-                await asyncio.to_thread(self._runtime.latest_incomplete_run)
-                if self._runtime
-                else None
-            )
-            run_id = (
-                continuable.run_id
-                if continuable and continuable.state == "waiting_user"
-                else None
-            )
-            async with self._session_lock:
-                self._active_turn = asyncio.current_task()
-                try:
-                    result = await self._run_user_turn(prompt, run_id=run_id)
-                finally:
-                    self._active_turn = None
-            return result
-        finally:
+            await self.start()
+            ledger = getattr(self.agent.ws, "_verification", None)
             try:
-                await self.close()
+                if self.config.auto_approve:
+
+                    async def _auto(req):  # noqa: ANN001
+                        if req.decision.action == "deny":
+                            return ApprovalChoice.REJECT
+                        if req.decision.elevated_floor and not self.config.yolo:
+                            return ApprovalChoice.REJECT
+                        return ApprovalChoice.ONCE
+
+                    self.agent.approvals.set_handler(_auto)
+                else:
+
+                    async def _reject(req):  # noqa: ANN001
+                        return ApprovalChoice.REJECT
+
+                    self.agent.approvals.set_handler(_reject)
+
+                await self.resume_interrupted_run()
+                continuable = (
+                    await asyncio.to_thread(self._runtime.latest_incomplete_run)
+                    if self._runtime
+                    else None
+                )
+                run_id = (
+                    continuable.run_id
+                    if continuable and continuable.state == "waiting_user"
+                    else None
+                )
+                async with self._session_lock:
+                    self._active_turn = asyncio.current_task()
+                    try:
+                        result = await self._run_user_turn(prompt, run_id=run_id)
+                    finally:
+                        self._active_turn = None
+                return result
             finally:
-                if self.last_result is not None and ledger is not None:
-                    with contextlib.suppress(Exception):
-                        self.last_result.checks = await ledger.snapshot(since=0.0)
+                try:
+                    await self.close()
+                finally:
+                    if self.last_result is not None and ledger is not None:
+                        with contextlib.suppress(Exception):
+                            self.last_result.checks = await ledger.snapshot(since=0.0)
+        finally:
+            self._single_shot = previous_single_shot
 
 
 def _clean_control_chars(value: Any) -> str:
