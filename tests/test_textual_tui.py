@@ -1574,15 +1574,23 @@ async def test_first_run_opens_model_setup_before_starting_agent(
     app = NoahCodeApp(host, TextualUI(), onboarding_required=True)
 
     async with app.run_test(size=(120, 30)) as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         for _ in range(20):
-            if isinstance(app.screen, OnboardingScreen):
+            if isinstance(app.screen, QuickModelPickerModal):
                 break
             await pilot.pause()
 
-        assert isinstance(app.screen, OnboardingScreen)
-        assert "Connect one model provider" in _rendered_text(
-            app.screen.query_one("#onboarding-lead").content
-        )
+        assert isinstance(app.screen, QuickModelPickerModal)
+        assert not isinstance(app.screen, OnboardingScreen)
+        assert "CHOOSE A MODEL" in app.screen.query_one("#model-picker-title").render().plain
+        host.start.assert_not_awaited()
+        if not queue_prompt:
+            assert app.query_one("#welcome").styles.display == "block"
+        rail = _rendered_text(app.query_one("#context-rail-content").content)
+        if not queue_prompt:
+            assert "Choose a model" in rail
+
         if queue_prompt:
             await pilot.press("escape")
             await pilot.pause()
@@ -1597,36 +1605,23 @@ async def test_first_run_opens_model_setup_before_starting_agent(
             composer.text = "/model"
             await pilot.pause()
             app.close_suggestions()
-        await pilot.press("enter")
-        for _ in range(20):
-            if isinstance(app.screen, FilteredPicker):
-                break
-            await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
-        assert "MODEL SETUP" in app.screen.query_one("#picker-title").render().plain
-        host.start.assert_not_awaited()
-        if not queue_prompt:
-            assert app.query_one("#welcome").styles.display == "block"
-        rail = _rendered_text(app.query_one("#context-rail-content").content)
-        if not queue_prompt:
-            assert "Choose a model" in rail
+            await pilot.press("enter")
+            for _ in range(20):
+                if isinstance(app.screen, QuickModelPickerModal):
+                    break
+                await pilot.pause()
+            assert isinstance(app.screen, QuickModelPickerModal)
 
-        await pilot.press("enter")
+        # Pick an OpenAI model in 1 step -> masked API key prompt -> starts with reasoning_effort="default".
+        app.screen.query_one("#model-picker-filter", Input).value = "openai gpt-5.3-codex"
         await pilot.pause()
-        app.screen.query_one("#prompt-input").value = "first-run-key"
         await pilot.press("enter")
         for _ in range(20):
-            if host.set_provider_api_key.await_count:
+            if isinstance(app.screen, TextPromptModal):
                 break
             await pilot.pause()
-        assert isinstance(app.screen, FilteredPicker)
-        app.screen.query_one("#picker-filter").value = "manually"
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        app.screen.query_one("#prompt-input").value = "example-model"
-        await pilot.press("enter")
-        await pilot.pause()
+        assert isinstance(app.screen, TextPromptModal)
+        app.screen.query_one("#prompt-input").value = "first-run-key"
         await pilot.press("enter")
 
         for _ in range(40):
@@ -1634,6 +1629,12 @@ async def test_first_run_opens_model_setup_before_starting_agent(
                 break
             await pilot.pause()
         assert app._agent_ready is True
+        host.set_provider_api_key.assert_awaited_once_with("openai", "first-run-key")
+        host.configure_provider.assert_awaited_once_with(
+            "openai",
+            "gpt-5.3-codex",
+            reasoning_effort="default",
+        )
         host.start.assert_awaited_once()
         app._retry_startup_after_setup()
         await pilot.pause()
@@ -2158,10 +2159,19 @@ async def test_exact_model_command_runs_masked_provider_key_model_setup(tmp_path
     app = NoahCodeApp(host, TextualUI())
 
     async with app.run_test() as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         composer = app.query_one("#composer")
         composer.text = "/model"
         await pilot.pause()
         app.close_suggestions()
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # /model opens the streamlined quick picker; jump into the on-demand provider wizard.
+        assert isinstance(app.screen, QuickModelPickerModal)
+        app.screen.query_one("#model-picker-filter", Input).value = "Configure provider"
+        await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
 
@@ -2324,6 +2334,8 @@ async def test_model_setup_recovers_a_missing_credential_startup_failure(
     app = NoahCodeApp(host, TextualUI())
 
     async with app.run_test() as pilot:
+        from noah_code.ui.model_picker import QuickModelPickerModal
+
         for _ in range(20):
             if app._agent_state == AgentDisplayState.ERROR:
                 break
@@ -2338,18 +2350,21 @@ async def test_model_setup_recovers_a_missing_credential_startup_failure(
         await pilot.pause()
         app.close_suggestions()
         await pilot.press("enter")
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        app.screen.query_one("#prompt-input").value = "replacement-key"
-        await pilot.press("enter")
         for _ in range(20):
-            if host.set_provider_api_key.await_count:
+            if isinstance(app.screen, QuickModelPickerModal):
                 break
             await pilot.pause()
-        app.screen.query_one("#prompt-input").value = "example-model"
-        await pilot.press("enter")
+        assert isinstance(app.screen, QuickModelPickerModal)
+
+        app.screen.query_one("#model-picker-filter", Input).value = "openai gpt-5.3-codex"
         await pilot.pause()
+        await pilot.press("enter")
+        for _ in range(20):
+            if isinstance(app.screen, TextPromptModal):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen, TextPromptModal)
+        app.screen.query_one("#prompt-input").value = "replacement-key"
         await pilot.press("enter")
 
         for _ in range(40):
@@ -2357,6 +2372,12 @@ async def test_model_setup_recovers_a_missing_credential_startup_failure(
                 break
             await pilot.pause()
         assert app._agent_ready is True
+        host.set_provider_api_key.assert_awaited_once_with("openai", "replacement-key")
+        host.configure_provider.assert_awaited_once_with(
+            "openai",
+            "gpt-5.3-codex",
+            reasoning_effort="default",
+        )
         assert host.start.await_count == 2
 
 

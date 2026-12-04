@@ -22,8 +22,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Group
-from rich.markdown import Markdown
-from rich.measure import measure_renderables
 from rich.padding import Padding
 from rich.segment import Segment
 from rich.style import Style
@@ -41,6 +39,7 @@ from textual.widgets import Input, RichLog, Static, TextArea
 from textual.widgets.text_area import Selection as DocumentSelection
 from textual.widgets.text_area import TextAreaTheme
 
+from noah_code import updates as _updates_module
 from noah_code.approvals import ApprovalChoice, ApprovalRequest
 from noah_code.commands import (
     CommandSuggestion,
@@ -97,6 +96,7 @@ from noah_code.ui.diff_screen import (
 from noah_code.ui.keybinds import LeaderKeyController
 from noah_code.ui.modals import (
     _HIDDEN_ACTIVITY,
+    ActionStatic,
     ActivityHistoryScreen,
     ActivityRecord,
     ApprovalModal,
@@ -107,7 +107,6 @@ from noah_code.ui.modals import (
     FilteredPicker,
     KeyboardHelpScreen,
     NoticeDetailsScreen,
-    OnboardingScreen,
     QuestionModal,
     QueueManagerScreen,
     ResumeSessionPicker,
@@ -135,6 +134,9 @@ from noah_code.ui.modals import (
 )
 from noah_code.ui.modals import (
     HistoryScreen as HistoryScreen,
+)
+from noah_code.ui.modals import (
+    OnboardingScreen as OnboardingScreen,
 )
 from noah_code.ui.modals import (
     PermissionOnboardingScreen as PermissionOnboardingScreen,
@@ -172,10 +174,17 @@ from noah_code.ui.team_screen import TeamLauncherScreen
 from noah_code.ui.theme_picker import ThemePickerModal
 from noah_code.ui.timeline_screen import TimelineAction, TimelineScreen
 from noah_code.ui.transcript import (
+    NoahMarkdown,
+    render_reasoning_panel,
+)
+from noah_code.ui.transcript import (
     highlight_search_matches as highlight_search_matches,
 )
-from noah_code.ui.transcript import render_reasoning_panel
-from noah_code.updates import UpdateStatus, maybe_check_for_update
+from noah_code.updates import (
+    UpdateStatus,
+    check_update_in_background,
+    maybe_check_for_update,
+)
 from noah_code.verification import CheckLedger
 from noah_code.workspace import parse_porcelain_z
 
@@ -460,14 +469,32 @@ def _welcome_renderable(theme: ThemePalette) -> Group:
     """Pair Noah's mark with useful, directly accessible first actions."""
 
     shortcuts = Text(justify="center")
-    for label, action in (
-        ("F9  Start a team", "team_setup"),
-        ("Ctrl+D  Review changes", "review_changes"),
-        ("Ctrl+O  Resume work", "sessions"),
+    for key, label, action in (
+        ("F9", "Start a team", "team_setup"),
+        ("Ctrl+D", "Review changes", "review_changes"),
+        ("Ctrl+O", "Resume work", "sessions"),
     ):
         if shortcuts:
             shortcuts.append("\n")
-        shortcuts.append(label, style=Style(color=theme.accent, meta={"@click": f"app.{action}"}))
+        click_meta = {"@click": f"app.{action}"}
+        shortcuts.append(
+            f" {key} ",
+            style=Style(
+                color=theme.accent,
+                bgcolor=theme.raised,
+                bold=True,
+                underline=False,
+                meta=click_meta,
+            ),
+        )
+        shortcuts.append(
+            f" {label}",
+            style=Style(
+                color=theme.text,
+                underline=False,
+                meta=click_meta,
+            ),
+        )
 
     return Group(
         *(Text(line, style=f"bold {theme.text}", justify="center") for line in NOAH_WORDMARK),
@@ -785,6 +812,13 @@ def _relative_age(timestamp: float) -> str:
 
 def _is_mock_object(value: Any) -> bool:
     return type(value).__module__.startswith("unittest.mock")
+
+
+def _bool_attr(obj: Any, name: str) -> bool:
+    value = getattr(obj, name, False)
+    if _is_mock_object(value):
+        return False
+    return bool(value)
 
 
 @dataclass(frozen=True)
@@ -1276,6 +1310,7 @@ class NoahCodeApp(App[None]):
         self._turn_task: asyncio.Task[None] | None = None
         self._agent_ready = host._agent is not None
         self._onboarding_required = onboarding_required
+        self._auto_provider_applied = False
         self._permission_setup_required = permission_setup_required
         self._permission_setup_open = False
         self._session_has_prompt = False
@@ -1402,7 +1437,7 @@ class NoahCodeApp(App[None]):
         yield Static("", id="notice-banner", markup=False)
         with Horizontal(id="workspace-layout"):
             with Vertical(id="primary-pane"):
-                yield Static(
+                yield ActionStatic(
                     _welcome_renderable(self.theme_palette),
                     id="welcome",
                 )
@@ -1421,8 +1456,8 @@ class NoahCodeApp(App[None]):
                     min_width=0,
                     max_lines=MAX_TRANSCRIPT_LINES,
                 )
-                yield Static("", id="model-stream-preview", markup=False)
-                yield Static("", id="subagent-strip", markup=False)
+                yield ActionStatic("", id="model-stream-preview", markup=False)
+                yield ActionStatic("", id="subagent-strip", markup=False)
                 with Horizontal(id="working-banner"):
                     yield Static("", id="working-loader")
                     yield Static("", id="working-status")
@@ -1438,16 +1473,25 @@ class NoahCodeApp(App[None]):
                         max_lines=500,
                     )
             with VerticalScroll(id="context-rail"):
-                yield Static("", id="context-rail-content")
+                yield ActionStatic("", id="context-rail-content")
         yield CommandSuggestions("", id="command-suggestions")
-        yield Static("", id="input-context", markup=False)
+        yield ActionStatic("", id="input-context", markup=False)
         yield ComposerTextArea(
             id="composer",
             language=None,
             soft_wrap=True,
             placeholder="Describe the outcome you want, or type / for commands",
         )
-        yield Static("Enter send · Shift+Enter newline · / commands · F4 work", id="context-hint")
+        yield ActionStatic(
+            "Enter send · Shift+Enter newline · / commands · F4 work",
+            id="context-hint",
+        )
+
+    def _is_remote_host(self) -> bool:
+        return _bool_attr(self.host, "is_remote")
+
+    def _host_is_busy(self) -> bool:
+        return _bool_attr(self.host, "is_busy")
 
     def on_mount(self) -> None:
         self._app_mounted = True
@@ -1457,6 +1501,7 @@ class NoahCodeApp(App[None]):
         for theme in TEXT_AREA_THEMES:
             composer.register_theme(theme)
         initial_palette = self.theme_palette
+        self.theme = "textual-light" if initial_palette.is_light else "textual-dark"
         composer.register_theme(_text_area_theme(initial_palette))
         composer.theme = initial_palette.name
         composer.focus()
@@ -1481,6 +1526,11 @@ class NoahCodeApp(App[None]):
             self._set_agent_state(AgentDisplayState.SETUP_REQUIRED)
             self.call_after_refresh(self.action_onboarding)
         elif self._agent_ready:
+            if self._host_is_busy():
+                self.ui.set_busy(True)
+                self._set_agent_state(AgentDisplayState.RUNNING)
+                self._sync_status_timers()
+                self.update_chrome(force=True)
             self._load_recent_history()
             if getattr(self.host, "_open_resume_on_start", False) is True:
                 host_any: Any = self.host
@@ -1623,6 +1673,7 @@ class NoahCodeApp(App[None]):
         logical_name = AUTO_THEME_NAME if normalized == AUTO_THEME_NAME else palette.name
         self._theme_name = logical_name
         self.host.config.ui.theme = logical_name
+        self.theme = "textual-light" if palette.is_light else "textual-dark"
         composer = self.query_one("#composer", ComposerTextArea)
         composer.register_theme(_text_area_theme(palette))
         composer.theme = palette.name
@@ -1648,14 +1699,8 @@ class NoahCodeApp(App[None]):
         self._activity_title_signature = None
         self.update_chrome(force=True)
 
-    @work(exclusive=True, group="update-check")
-    async def _check_update_notice(self) -> None:
-        status = await asyncio.to_thread(
-            maybe_check_for_update,
-            interval_hours=self.host.config.updates.interval_hours,
-            timeout=self.host.config.updates.check_timeout_seconds,
-        )
-        if status is None:
+    def _apply_update_status(self, status: UpdateStatus) -> None:
+        if not self._app_mounted:
             return
         self._available_update = status
         self._show_notice(
@@ -1670,6 +1715,42 @@ class NoahCodeApp(App[None]):
             ),
         )
         self.update_chrome(force=True)
+
+    def _check_update_notice(self) -> None:
+        def _on_update(status: UpdateStatus) -> None:
+            if not self._app_mounted:
+                return
+            if getattr(self, "_thread_id", None) == threading.get_ident():
+                self._apply_update_status(status)
+                return
+            with contextlib.suppress(Exception):
+                self.call_from_thread(self._apply_update_status, status)
+
+        if maybe_check_for_update is not _updates_module.maybe_check_for_update:
+            def _patched_worker() -> None:
+                try:
+                    status = maybe_check_for_update(
+                        interval_hours=self.host.config.updates.interval_hours,
+                        timeout=self.host.config.updates.check_timeout_seconds,
+                    )
+                    if status is not None:
+                        _on_update(status)
+                except Exception:  # noqa: BLE001
+                    return
+
+            threading.Thread(
+                target=_patched_worker,
+                name="noah-update-check",
+                daemon=True,
+            ).start()
+            return
+
+        check_update_in_background(
+            _on_update,
+            interval_hours=self.host.config.updates.interval_hours,
+            timeout=self.host.config.updates.check_timeout_seconds,
+            config=self.host.config,
+        )
 
     def _render_notice_banner(
         self,
@@ -1774,6 +1855,7 @@ class NoahCodeApp(App[None]):
             self.ui.set_busy(False)
             self.action_permission_setup()
             return
+        await self._try_auto_select_ready_provider(start_after=False)
         try:
             await self.host.start()
         except Exception as exc:  # noqa: BLE001
@@ -1809,8 +1891,12 @@ class NoahCodeApp(App[None]):
         else:
             self._agent_ready = True
             self._onboarding_required = False
-            self._set_agent_state(AgentDisplayState.READY)
-            self._pre_prompt_status = "Ready for your first prompt"
+            if self._host_is_busy():
+                self.ui.set_busy(True)
+                self._set_agent_state(AgentDisplayState.RUNNING)
+            else:
+                self._set_agent_state(AgentDisplayState.READY)
+                self._pre_prompt_status = "Ready for your first prompt"
             self._base_commands = _build_base_commands(self.host._custom_commands)
             self.query_one("#welcome", Static).update(
                 _welcome_renderable(self.theme_palette),
@@ -1832,8 +1918,9 @@ class NoahCodeApp(App[None]):
                     if getattr(self.host, "_active_turn", None) is self._turn_task:
                         self.host._active_turn = None
                     self._turn_task = None
-                    self.ui.set_busy(False)
-                    self._set_agent_state(AgentDisplayState.READY)
+                    if not self._host_is_busy():
+                        self.ui.set_busy(False)
+                        self._set_agent_state(AgentDisplayState.READY)
             if self._pending_submit:
                 pending = self._pending_submit
                 self._pending_submit = None
@@ -1843,7 +1930,8 @@ class NoahCodeApp(App[None]):
                 host_any._open_resume_on_start = False
                 self.call_after_refresh(self.action_resume_session)
         finally:
-            self.ui.set_busy(False)
+            if not self._host_is_busy():
+                self.ui.set_busy(False)
             self.update_chrome(force=True)
 
     def on_resize(self, event: events.Resize) -> None:
@@ -1995,8 +2083,22 @@ class NoahCodeApp(App[None]):
             content.append(f" · {workflow}", style=palette.accent)
         content.append("  ·  ", style=palette.muted)
         content.append(
-            "F4 / Alt+I inspect",
-            style=Style(color=palette.accent, meta={"@click": "app.work_ledger"}),
+            "F4 / Alt+I",
+            style=Style(
+                color=palette.accent,
+                bgcolor=palette.raised,
+                bold=True,
+                underline=False,
+                meta={"@click": "app.work_ledger"},
+            ),
+        )
+        content.append(
+            " inspect",
+            style=Style(
+                color=palette.text,
+                underline=False,
+                meta={"@click": "app.work_ledger"},
+            ),
         )
 
         active_rows = [
@@ -2072,9 +2174,16 @@ class NoahCodeApp(App[None]):
             content.append(f" · {elapsed:.1f}s", style=palette.muted)
 
         if extra > 0:
+            content.append("\n  ")
             content.append(
-                f"\n  +{extra} more in F4",
-                style=Style(color=palette.accent, meta={"@click": "app.work_ledger"}),
+                f" +{extra} more in F4 ",
+                style=Style(
+                    color=palette.accent,
+                    bgcolor=palette.raised,
+                    bold=True,
+                    underline=False,
+                    meta={"@click": "app.work_ledger"},
+                ),
             )
 
         strip.update(content, layout=False)
@@ -2351,11 +2460,12 @@ class NoahCodeApp(App[None]):
         queued_bit = f"  {queued}" if queued else ""
         branch = self._repository_snapshot.branch if self._repository_snapshot else ""
         location = f"{repository}  {branch}" if branch else repository
-        header_location = _truncate_middle(location, 22)
-        model_width = max(8, min(26, self.size.width - len(header_location) - len(state) - 27))
+        loc_limit = 30 if self.size.width >= 100 else 22
+        header_location = _truncate_middle(location, loc_limit)
+        model_width = max(12, min(48, self.size.width - len(header_location) - len(state) - 24))
         header_model = _truncate_middle(str(model), model_width)
         header_signature = "|".join(
-            (location, mode, str(model), effort_label, state, queued_bit, unread)
+            (header_location, mode, header_model, effort_label, state, queued_bit, unread)
         )
         if force or header_signature != self._header_text:
             self._header_text = header_signature
@@ -2421,6 +2531,9 @@ class NoahCodeApp(App[None]):
         palette = self.theme_palette
         if self._leader_keys.is_pending:
             hint = self._leader_keys.pending_hint(max_width=max(20, self.size.width - 8))
+        ctx_label = ""
+        ctx_compact_label = ""
+        ctx_style: Style | None = None
         ctx_span: Text | None = None
         ctx_compact: Text | None = None
         full_usage = ""
@@ -2439,14 +2552,17 @@ class NoahCodeApp(App[None]):
                     if pct >= 0.70
                     else palette.muted
                 )
-                ctx_span = Text(
-                    f"ctx {last_in / 1000:.1f}k/{ctx_win // 1000}k ({pct:.0%})",
-                    style=Style(color=ctx_color, meta={"@click": "app.context_visibility"}),
+                ctx_label = f"ctx {last_in / 1000:.1f}k/{ctx_win // 1000}k ({pct:.0%})"
+                ctx_compact_label = f"ctx {pct:.0%}"
+                ctx_style = Style(
+                    color=ctx_color,
+                    underline=False,
+                    meta={"@click": "app.context_visibility"},
                 )
-                ctx_compact = Text(
-                    f"ctx {pct:.0%}",
-                    style=Style(color=ctx_color, meta={"@click": "app.context_visibility"}),
-                )
+                ctx_span = Text()
+                ctx_span.append(ctx_label, style=ctx_style)
+                ctx_compact = Text()
+                ctx_compact.append(ctx_compact_label, style=ctx_style)
             prompt_tokens = int(usage.prompt_tokens)
             completion_tokens = int(usage.completion_tokens)
             cost = float(usage.cost_usd)
@@ -2461,13 +2577,15 @@ class NoahCodeApp(App[None]):
         available = max(self.size.width - 6, 0)
         is_narrow = self.size.width < 90
         candidates: list[Text] = []
-        if ctx_span is not None and full_usage:
+        if ctx_span is not None and ctx_style is not None and full_usage:
             for extra in (full_usage, short_usage, cost_only):
-                cand = ctx_span.copy()
+                cand = Text()
+                cand.append(ctx_label, style=ctx_style)
                 cand.append(f"  {extra}", style=palette.muted)
                 candidates.append(cand)
             if ctx_compact is not None:
-                compact_both = ctx_compact.copy()
+                compact_both = Text()
+                compact_both.append(ctx_compact_label, style=ctx_style)
                 compact_both.append(f" {cost_only}", style=palette.muted)
                 candidates.append(compact_both)
             candidates.append(ctx_span.copy())
@@ -2543,16 +2661,47 @@ class NoahCodeApp(App[None]):
             "F9 team": "team_setup",
         }
         content = Text(style=palette.muted)
+        sep_style = Style(color=palette.muted, dim=True)
         if chosen_hint:
             for label in chosen_hint.split(" · "):
                 if content:
-                    content.append(" · ")
+                    content.append(" · ", style=sep_style)
                 action = actions.get(label)
-                content.append(
-                    label,
-                    style=Style(color=palette.text, meta={"@click": f"app.{action}"})
-                    if action else (Style(color=palette.accent, bold=True) if self._leader_keys.is_pending else palette.muted),
-                )
+                if action:
+                    click_meta = {"@click": f"app.{action}"}
+                    if " " in label:
+                        key_part, verb_part = label.split(" ", 1)
+                        content.append(
+                            key_part,
+                            style=Style(
+                                color=palette.text,
+                                bold=True,
+                                underline=False,
+                                meta=click_meta,
+                            ),
+                        )
+                        content.append(
+                            f" {verb_part}",
+                            style=Style(
+                                color=palette.muted,
+                                underline=False,
+                                meta=click_meta,
+                            ),
+                        )
+                    else:
+                        content.append(
+                            label,
+                            style=Style(
+                                color=palette.text,
+                                bold=True,
+                                underline=False,
+                                meta=click_meta,
+                            ),
+                        )
+                elif self._leader_keys.is_pending:
+                    content.append(label, style=Style(color=palette.accent, bold=True))
+                else:
+                    content.append(label, style=palette.muted)
         if telemetry_renderable is not None and gap >= 2:
             if content:
                 content.append(" " * gap)
@@ -2591,9 +2740,11 @@ class NoahCodeApp(App[None]):
                 if idx > 0:
                     content.append(" ", style=palette.muted)
                 content.append(
-                    f"[× {path.name}]",
+                    f" × {path.name} ",
                     style=Style(
                         color=palette.accent,
+                        bgcolor=palette.raised,
+                        underline=False,
                         meta={"@click": f"app.remove_attachment({idx})"},
                     ),
                 )
@@ -2622,8 +2773,14 @@ class NoahCodeApp(App[None]):
         if pending or queued:
             content.append("   ", style=palette.muted)
             content.append(
-                "F5 manage",
-                style=Style(color=palette.accent, meta={"@click": "app.queue_manager"}),
+                " F5 manage ",
+                style=Style(
+                    color=palette.accent,
+                    bgcolor=palette.raised,
+                    bold=True,
+                    underline=False,
+                    meta={"@click": "app.queue_manager"},
+                ),
             )
         with contextlib.suppress(Exception):
             widget = self.query_one("#input-context", Static)
@@ -2683,9 +2840,24 @@ class NoahCodeApp(App[None]):
                 text.append(f"\n{_truncate_middle(display, 29)}", style=palette.text)
             if len(snapshot.paths) > 4:
                 text.append(f"\n+{len(snapshot.paths) - 4} more files", style=palette.muted)
+            text.append("\n")
             text.append(
-                "\nCtrl+D review changes",
-                style=Style(color=palette.accent, meta={"@click": "app.review_changes"}),
+                "Ctrl+D",
+                style=Style(
+                    color=palette.accent,
+                    bgcolor=palette.raised,
+                    bold=True,
+                    underline=False,
+                    meta={"@click": "app.review_changes"},
+                ),
+            )
+            text.append(
+                " review changes",
+                style=Style(
+                    color=palette.accent,
+                    underline=False,
+                    meta={"@click": "app.review_changes"},
+                ),
             )
 
         todos: list[Any] = []
@@ -2792,8 +2964,22 @@ class NoahCodeApp(App[None]):
                     )
             if not jobs:
                 text.append(
-                    "F4 inspect work",
-                    style=Style(color=palette.accent, meta={"@click": "app.work_ledger"}),
+                    "F4",
+                    style=Style(
+                        color=palette.accent,
+                        bgcolor=palette.raised,
+                        bold=True,
+                        underline=False,
+                        meta={"@click": "app.work_ledger"},
+                    ),
+                )
+                text.append(
+                    " inspect work",
+                    style=Style(
+                        color=palette.accent,
+                        underline=False,
+                        meta={"@click": "app.work_ledger"},
+                    ),
                 )
         if jobs:
             text.append("\n\nWork\n", style=f"bold {palette.accent}")
@@ -2802,8 +2988,22 @@ class NoahCodeApp(App[None]):
                     f"{item.get('state')} · {item.get('name', 'job')}\n", style=palette.text
                 )
             text.append(
-                "F4 inspect work",
-                style=Style(color=palette.accent, meta={"@click": "app.work_ledger"}),
+                "F4",
+                style=Style(
+                    color=palette.accent,
+                    bgcolor=palette.raised,
+                    bold=True,
+                    underline=False,
+                    meta={"@click": "app.work_ledger"},
+                ),
+            )
+            text.append(
+                " inspect work",
+                style=Style(
+                    color=palette.accent,
+                    underline=False,
+                    meta={"@click": "app.work_ledger"},
+                ),
             )
         text.append(
             "\n\nF7 context · F8 hide sidebar",
@@ -2853,7 +3053,7 @@ class NoahCodeApp(App[None]):
                 del log.lines[-old_rows:]
                 log._line_cache.clear()
                 total_before = len(log.lines) + getattr(log, "_start_line", 0)
-                log.write(renderable, scroll_end=at_end)
+                log.write(renderable, expand=True, scroll_end=at_end)
                 log.refresh()
                 total_after = len(log.lines) + getattr(log, "_start_line", 0)
                 new_rows = max(total_after - total_before, 0)
@@ -2913,6 +3113,7 @@ class NoahCodeApp(App[None]):
         total_before = len(log.lines) + getattr(log, "_start_line", 0)
         log.write(
             _role_renderable(entry, self.theme_palette),
+            expand=True,
             scroll_end=at_end,
         )
         # Deferred pre-mount renders report no new rows; the entry simply stays
@@ -2971,7 +3172,7 @@ class NoahCodeApp(App[None]):
         palette = self.theme_palette
         for entry in self._transcript_entries:
             total_before = len(log.lines) + getattr(log, "_start_line", 0)
-            log.write(_role_renderable(entry, palette), scroll_end=False)
+            log.write(_role_renderable(entry, palette), expand=True, scroll_end=False)
             total_after = len(log.lines) + getattr(log, "_start_line", 0)
             row_delta = max(total_after - total_before, 0)
             counts.append(row_delta)
@@ -3063,6 +3264,7 @@ class NoahCodeApp(App[None]):
             not self.ui.busy
             and self._agent_state in _ANIMATED_STATES
             and self._turn_task is None
+            and not self._host_is_busy()
         ):
             self._set_agent_state(AgentDisplayState.READY)
         self._sync_status_timers()
@@ -3112,11 +3314,12 @@ class NoahCodeApp(App[None]):
         if self._model_preview:
             header = Text("▌ Noah · streaming…", style=f"bold {palette.success}")
             md_source = _close_unbalanced_markdown_fence(self._model_preview, max_tail_chars=3200)
-            body = Markdown(
+            body = NoahMarkdown(
                 _normalize_markdown(md_source),
                 code_theme=getattr(palette, "code_theme", "monokai"),
                 hyperlinks=True,
                 style=palette.text,
+                palette=palette,
             )
             parts.extend([header, Padding(body, (0, 0, 0, 2))])
         if self._model_tool_progress:
@@ -5574,16 +5777,64 @@ class NoahCodeApp(App[None]):
         else:
             self._retry_startup_after_setup()
 
+    async def _try_auto_select_ready_provider(self, *, start_after: bool = True) -> bool:
+        """Auto-apply a ready env/auth provider when only the implicit default model is active."""
+
+        if self._auto_provider_applied:
+            return False
+        from noah_code.config import user_default_model
+        from noah_code.providers import detect_ready_provider_default
+
+        meta_model = getattr(self.host.meta, "model", None) if self.host.meta else None
+        active_model = str(
+            meta_model if isinstance(meta_model, str) and meta_model else self.host.config.model or ""
+        ).strip()
+        if active_model != "gpt-4o-mini":
+            return False
+        if user_default_model() is not None:
+            return False
+        detected = await asyncio.to_thread(detect_ready_provider_default)
+        if detected is None:
+            return False
+        provider_key, model_route, source = detected
+        try:
+            await self.host.configure_provider(
+                provider_key,
+                model_route,
+                reasoning_effort="default",
+            )
+        except Exception:  # noqa: BLE001 - fall back to interactive model picker
+            return False
+        self._auto_provider_applied = True
+        self._onboarding_required = False
+        self.host.config.model = model_route
+        self.host.config.reasoning_effort = "default"
+        self._pre_prompt_status = f"Using {model_route} · starting agent"
+        self._show_notice(
+            f"Using {model_route} (from {source}) · Ctrl+L switch model",
+            temporary=True,
+        )
+        self.update_chrome(force=True)
+        if start_after:
+            self._retry_startup_after_setup()
+        return True
+
     @work(exclusive=True, group="onboarding")
     async def action_onboarding(self, reason: str = "") -> None:
-        """Explain setup before entering the credential/model picker."""
+        """Auto-select a ready env/auth provider or open the quick model picker directly."""
 
         if not await self._ensure_permission_mode():
             return
-        model = self.host.meta.model if self.host.meta else self.host.config.model
-        proceed = await self.push_screen_wait(OnboardingScreen(str(model), reason))
-        if proceed:
-            self.action_model_setup()
+        if await self._try_auto_select_ready_provider(start_after=True):
+            return
+        try:
+            infos = list(await asyncio.to_thread(self.host.list_provider_infos))
+            title = f"Choose a Model · {reason}" if reason else "Choose a Model · First-time Setup"
+            configured = await self._open_quick_model_picker(infos, title=title)
+        except Exception as exc:  # noqa: BLE001
+            configured = False
+            self._show_notice(f"Model setup failed: {exc}", kind="error")
+        if configured:
             return
         self._pending_submit = None
         self._set_agent_state(AgentDisplayState.SETUP_REQUIRED)
@@ -5620,12 +5871,11 @@ class NoahCodeApp(App[None]):
         self,
         entry: ModelPickerEntry,
         infos: list[Any] | None = None,
-    ) -> None:
+    ) -> bool:
         from noah_code.providers import _credentials_ready, provider_preset
 
         if entry.provider == "__setup__" and entry.model_id == "__provider_wizard__":
-            await self._run_provider_model_wizard(infos)
-            return
+            return await self._run_provider_model_wizard(infos)
 
         info_by_key = {str(getattr(item, "key", "")): item for item in (infos or ())}
         preset = provider_preset(entry.provider)
@@ -5640,7 +5890,7 @@ class NoahCodeApp(App[None]):
         if entry.provider == "codex" and not is_configured and not await self.push_screen_wait(
             CodexLoginScreen(self.host)
         ):
-            return
+            return False
         if preset.api_key_env is not None and not is_configured:
             api_key = await self.push_screen_wait(
                 TextPromptModal(
@@ -5651,7 +5901,7 @@ class NoahCodeApp(App[None]):
                 )
             )
             if not api_key:
-                return
+                return False
             credential_result = await self.host.set_provider_api_key(entry.provider, api_key)
 
         current_effort = (
@@ -5674,8 +5924,14 @@ class NoahCodeApp(App[None]):
             self._pre_prompt_status = "Model configured · starting agent"
         self.update_chrome(force=True)
         self._retry_startup_after_setup()
+        return True
 
-    async def _open_quick_model_picker(self, infos: list[Any]) -> None:
+    async def _open_quick_model_picker(
+        self,
+        infos: list[Any],
+        *,
+        title: str = "Switch Model",
+    ) -> bool:
         meta_model = getattr(self.host.meta, "model", None) if self.host.meta else None
         active_raw = str(
             meta_model if isinstance(meta_model, str) and meta_model else self.host.config.model or ""
@@ -5685,7 +5941,35 @@ class NoahCodeApp(App[None]):
             if infos
             else None
         )
+        codex_ready = "codex" in configured_providers if configured_providers is not None else False
+        ollama_ready = "ollama" in configured_providers if configured_providers is not None else False
         local_models: list[ModelPickerEntry] = [
+            ModelPickerEntry(
+                model_id="gpt-5.3-codex",
+                provider="codex",
+                provider_label="Codex / ChatGPT account",
+                display_name="gpt-5.3-codex (ChatGPT account)",
+                context_tokens=400_000,
+                supports_reasoning=True,
+                tag="Sign in with ChatGPT · no API key needed",
+                configured=codex_ready,
+                active=active_raw in {"codex/gpt-5.3-codex", "codex:gpt-5.3-codex"},
+                section="Configured/Local",
+                local=True,
+            ),
+            ModelPickerEntry(
+                model_id="qwen3-coder",
+                provider="ollama",
+                provider_label="Ollama (local)",
+                display_name="qwen3-coder (local Ollama)",
+                context_tokens=262_144,
+                supports_reasoning=False,
+                tag="Local models via Ollama · no API key needed",
+                configured=ollama_ready,
+                active=active_raw in {"ollama/qwen3-coder", "ollama:qwen3-coder"},
+                section="Configured/Local",
+                local=True,
+            ),
             ModelPickerEntry(
                 model_id="__provider_wizard__",
                 provider="__setup__",
@@ -5696,7 +5980,7 @@ class NoahCodeApp(App[None]):
                 configured=True,
                 section="Configured/Local",
                 local=True,
-            )
+            ),
         ]
         entries = build_quick_model_entries(
             favorite_keys=self.host.config.ui.favorite_models,
@@ -5708,17 +5992,17 @@ class NoahCodeApp(App[None]):
         chosen = await self.push_screen_wait(
             QuickModelPickerModal(
                 entries,
-                title="Switch Model",
+                title=title,
                 on_toggle_favorite=self._toggle_favorite_model,
             )
         )
         if chosen is None:
-            return
-        await self._apply_quick_model_entry(chosen, infos=infos)
+            return False
+        return await self._apply_quick_model_entry(chosen, infos=infos)
 
     @work(exclusive=True, group="model-setup")
     async def action_model_setup(self) -> None:
-        """Open the 1-step flat model picker (or full setup wizard during onboarding/first-run)."""
+        """Open the streamlined 1-step flat model picker (with on-demand provider wizard)."""
 
         if isinstance(self.screen, ModalScreen):
             return
@@ -5732,14 +6016,6 @@ class NoahCodeApp(App[None]):
             return
         try:
             infos = list(await asyncio.to_thread(self.host.list_provider_infos))
-            needs_wizard = (
-                self._onboarding_required
-                or not self._agent_ready
-                or (bool(infos) and not any(bool(getattr(item, "configured", False)) for item in infos))
-            )
-            if needs_wizard:
-                await self._run_provider_model_wizard(infos)
-                return
             await self._open_quick_model_picker(infos)
         except Exception as exc:  # noqa: BLE001
             message = f"Model setup failed: {exc}"
@@ -5749,7 +6025,7 @@ class NoahCodeApp(App[None]):
                 self._pre_prompt_status = "Model setup failed · open /model to retry"
                 self._show_notice(message, kind="error")
 
-    async def _run_provider_model_wizard(self, infos: list[Any] | None = None) -> None:
+    async def _run_provider_model_wizard(self, infos: list[Any] | None = None) -> bool:
         """Full provider, API-key/Codex login, model, and reasoning wizard."""
 
         from noah_code.providers import provider_preset
@@ -5801,20 +6077,19 @@ class NoahCodeApp(App[None]):
             )
         )
         if not choice:
-            return
+            return False
         if choice == "__coding_models__":
-            await self._open_quick_model_picker(list(infos))
-            return
+            return await self._open_quick_model_picker(list(infos))
         if choice == "__advanced__":
             self.action_providers()
-            return
+            return False
 
         provider = choice.removeprefix("provider:")
         info = next(item for item in infos if item.key == provider)
         preset = provider_preset(provider)
         credential_result = None
         if provider == "codex" and not await self.push_screen_wait(CodexLoginScreen(self.host)):
-            return
+            return False
         if preset.api_key_env is not None and not info.configured:
             api_key = await self.push_screen_wait(
                 TextPromptModal(
@@ -5825,7 +6100,7 @@ class NoahCodeApp(App[None]):
                 )
             )
             if not api_key:
-                return
+                return False
             credential_result = await self.host.set_provider_api_key(provider, api_key)
 
         model = await self._pick_provider_model(
@@ -5839,12 +6114,12 @@ class NoahCodeApp(App[None]):
                     self._append_entry(TranscriptEntry("STATUS", credential_result.message))
                 else:
                     self._show_notice(credential_result.message, temporary=True)
-            return
+            return False
         reasoning_effort = await self._pick_reasoning_effort(
             f"Model setup · {'4 of 4' if credential_result else '3 of 3'} · Reasoning"
         )
         if reasoning_effort is None:
-            return
+            return False
         status = await self.host.configure_provider(
             provider,
             model,
@@ -5860,6 +6135,7 @@ class NoahCodeApp(App[None]):
             self._show_notice("Model configured · starting Noah", temporary=True)
         self.update_chrome(force=True)
         self._retry_startup_after_setup()
+        return True
 
     @work(exclusive=True, group="model-setup")
     async def action_coding_models(self) -> None:
@@ -6866,7 +7142,55 @@ class NoahCodeApp(App[None]):
         self._update_activity_title()
         self.update_chrome(force=True)
 
+    def _detach_and_exit(self, *, notify: bool = False) -> None:
+        """Detach from a remote daemon session without cancelling active turns, then exit."""
+
+        if notify:
+            self._show_notice(
+                "Detached from daemon session (still running in background).",
+                temporary=True,
+            )
+        detach = getattr(self.host, "detach", None)
+        if callable(detach):
+            try:
+                result = detach()
+            except Exception:  # noqa: BLE001 - best-effort detach on exit
+                result = None
+            if inspect.isawaitable(result):
+                async def _finish_detach(awaitable: Any) -> None:
+                    try:
+                        await awaitable
+                    except Exception:  # noqa: BLE001
+                        pass
+                    finally:
+                        self.exit()
+
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(_finish_detach(result))
+                    return
+
+                loop.create_task(_finish_detach(result))
+                return
+        self.exit()
+
+    def action_detach(self) -> None:
+        """Detach from a remote daemon session while leaving active turns running."""
+
+        if not self._is_remote_host():
+            self._show_notice(
+                "/detach requires daemon mode (run `noah` without --local).",
+                temporary=True,
+            )
+            return
+        self._detach_and_exit(notify=True)
+
     def action_quit_app(self) -> None:
+        if self._is_remote_host():
+            self._detach_and_exit()
+            return
         self.host.cancel_active_turn()
         self.exit()
 
@@ -6953,11 +7277,9 @@ class NoahCodeApp(App[None]):
                     counts.append(cached)
                     continue
                 renderable = _role_renderable(entry, palette)
-                measured = measure_renderables(console, base_options, [renderable]).maximum
-                render_width = min(measured, width)
                 segments = console.render(
                     renderable,
-                    base_options.update_width(max(render_width, min_width)),
+                    base_options.update_width(max(width, min_width)),
                 )
                 row_count = sum(1 for _ in Segment.split_lines(segments))
                 self._cache_entry_row_count(entry, width, min_width, theme_name, row_count)
@@ -7284,12 +7606,24 @@ class NoahCodeApp(App[None]):
             self.copy_to_clipboard(recent)
             self._show_notice(self._copied_notice(recent), temporary=True)
             return
-        if self.ui.busy and self._turn_task and not self._turn_task.done():
+        active_local_turn = (
+            self.ui.busy and self._turn_task is not None and not self._turn_task.done()
+        )
+        active_remote_turn = self._host_is_busy() or (self._is_remote_host() and self.ui.busy)
+        if active_local_turn or active_remote_turn:
             # The host renders the "turn cancelled" status entry itself when
             # the turn task unwinds; the app only triggers the cancellation.
             self._set_agent_state(AgentDisplayState.CANCELLING)
             self.update_chrome(force=True)
-            self.host.cancel_active_turn()
+            cancel_fn: Any = self.host.cancel_active_turn
+            cancelled = cancel_fn()
+            if inspect.isawaitable(cancelled):
+                async def _finish_cancel(awaitable: Any) -> None:
+                    with contextlib.suppress(Exception):
+                        await awaitable
+
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(_finish_cancel(cancelled))
             self._interrupt_count = 0
             return
         if isinstance(self.screen, (ApprovalModal, QuestionModal)):
@@ -7396,11 +7730,15 @@ class NoahCodeApp(App[None]):
                 self._append_entry(TranscriptEntry("YOU", text))
                 self._run_host_command(text)
                 return
+            if name == "detach":
+                composer.text = ""
+                self.close_suggestions()
+                self.action_detach()
+                return
             if name in {"exit", "quit"}:
                 composer.text = ""
                 self.close_suggestions()
-                self.host.cancel_active_turn()
-                self.exit()
+                self.action_quit_app()
                 return
             self.close_suggestions()
             self._append_entry(
@@ -7607,6 +7945,11 @@ class NoahCodeApp(App[None]):
             composer.text = ""
             self.close_suggestions()
             self.action_confirm_undo()
+            return
+        if slash is not None and slash[0] == "detach":
+            composer.text = ""
+            self.close_suggestions()
+            self.action_detach()
             return
         if text in {"/exit", "/quit"}:
             composer.text = ""

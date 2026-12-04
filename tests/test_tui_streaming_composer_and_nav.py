@@ -553,8 +553,9 @@ async def test_clickable_attachment_chips_remove_pending_files(tmp_path: Path) -
         input_ctx = app.query_one("#input-context", Static)
         assert input_ctx.styles.display == "block"
         rendered = cast(Text, input_ctx.content)
-        assert "[× diagram.png]" in rendered.plain
-        assert "[× notes.md]" in rendered.plain
+        assert " × diagram.png " in rendered.plain
+        assert " × notes.md " in rendered.plain
+        assert "[" not in rendered.plain
         assert any(
             (span.style.meta if isinstance(span.style, tui.Style) and span.style.meta else {}).get(
                 "@click"
@@ -564,15 +565,15 @@ async def test_clickable_attachment_chips_remove_pending_files(tmp_path: Path) -
         )
 
         # Click the first chip directly in the UI!
-        col = rendered.plain.index("[× diagram.png]") + 2
+        col = rendered.plain.index(" × diagram.png ") + 2
         offset = input_ctx.content_region.offset - input_ctx.region.offset
         await pilot.click(input_ctx, offset=(offset.x + col, offset.y))
         await pilot.pause()
 
         assert list(host.pending_attach_paths()) == [file_b]
         updated_rendered = cast(Text, input_ctx.content)
-        assert "[× diagram.png]" not in updated_rendered.plain
-        assert "[× notes.md]" in updated_rendered.plain
+        assert " × diagram.png " not in updated_rendered.plain
+        assert " × notes.md " in updated_rendered.plain
 
         app.action_remove_attachment(0)
         await pilot.pause()
