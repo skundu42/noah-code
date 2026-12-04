@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import atexit
 import contextlib
+import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections import Counter, OrderedDict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -23,47 +26,56 @@ from nooa import Skill, hidden, spec
 
 from noah_code.approvals import ApprovalBroker
 from noah_code.credentials import scrubbed_subprocess_env
+from noah_code.lsp_catalog import (
+    LANGUAGE_EXTENSIONS,
+    ResolvedServer,
+    detect_project_root,
+    detect_workspace_language_samples,
+    install_hint_for_language,
+    language_family,
+    language_for_path,
+    normalize_language,
+    resolve_server_command,
+    server_candidates_for_language,
+)
 from noah_code.permissions import PermissionCategory, PermissionEngine, is_secret_path
 from noah_code.workspace import Workspace, parse_porcelain_z
 
-_LANGUAGES: dict[str, str] = {
-    ".py": "python",
-    ".pyi": "python",
-    ".js": "javascript",
-    ".jsx": "javascriptreact",
-    ".mjs": "javascript",
-    ".cjs": "javascript",
-    ".ts": "typescript",
-    ".tsx": "typescriptreact",
-    ".go": "go",
-    ".rs": "rust",
-    ".c": "c",
-    ".h": "c",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".hpp": "cpp",
-    ".java": "java",
-    ".rb": "ruby",
-}
+_LANGUAGES: dict[str, str] = LANGUAGE_EXTENSIONS
 
-_SERVER_CANDIDATES: dict[str, tuple[tuple[str, ...], ...]] = {
-    "python": (
-        ("basedpyright-langserver", "--stdio"),
-        ("pyright-langserver", "--stdio"),
-        ("pylsp",),
-    ),
-    "javascript": (("typescript-language-server", "--stdio"),),
-    "javascriptreact": (("typescript-language-server", "--stdio"),),
-    "typescript": (("typescript-language-server", "--stdio"),),
-    "typescriptreact": (("typescript-language-server", "--stdio"),),
-    "go": (("gopls",),),
-    "rust": (("rust-analyzer",),),
-    "c": (("clangd",),),
-    "cpp": (("clangd",),),
-    "java": (("jdtls",),),
-    "ruby": (("ruby-lsp",),),
-}
+_FILE_CHANGE_CREATED = 1
+_FILE_CHANGE_CHANGED = 2
+_FILE_CHANGE_DELETED = 3
+
+_MAX_CONSECUTIVE_START_FAILURES = 2
+
+_ACTIVE_PIDS_LOCK = threading.Lock()
+_ACTIVE_LSP_PIDS: set[int] = set()
+
+
+def _register_lsp_pid(pid: int) -> None:
+    with _ACTIVE_PIDS_LOCK:
+        _ACTIVE_LSP_PIDS.add(pid)
+
+
+def _unregister_lsp_pid(pid: int) -> None:
+    with _ACTIVE_PIDS_LOCK:
+        _ACTIVE_LSP_PIDS.discard(pid)
+
+
+def _cleanup_active_lsp_processes() -> None:
+    with _ACTIVE_PIDS_LOCK:
+        pids = list(_ACTIVE_LSP_PIDS)
+        _ACTIVE_LSP_PIDS.clear()
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            if os.name != "nt":
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGTERM)
+
+
+atexit.register(_cleanup_active_lsp_processes)
 
 _SYMBOL_KINDS = {
     2: "module",
@@ -82,6 +94,42 @@ _SYMBOL_KINDS = {
 }
 
 _SEVERITY = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+
+
+def _diagnostic_key(item: dict[str, Any]) -> tuple[int, str, str, str]:
+    """Stable identity for delta comparisons across edits (invariant to line shifts)."""
+    severity = int(item.get("severity", 3))
+    source = str(item.get("source") or "").strip()
+    raw_code = item.get("code")
+    code = str(raw_code).strip() if raw_code is not None else ""
+    message = " ".join(str(item.get("message", "diagnostic")).split())
+    return (severity, source, code, message)
+
+
+def _format_diagnostic_line(
+    rel: str,
+    item: dict[str, Any],
+    *,
+    is_new: bool = False,
+) -> str:
+    start = (item.get("range") or {}).get("start") or {}
+    line_no = int(start.get("line", 0)) + 1
+    col_no = int(start.get("character", 0)) + 1
+    severity = _SEVERITY.get(int(item.get("severity", 3)), "info")
+    sev_label = f"new {severity}" if is_new else severity
+    source = str(item.get("source") or "").strip()
+    raw_code = item.get("code")
+    code = str(raw_code).strip() if raw_code is not None and str(raw_code).strip() else ""
+    if source and code:
+        origin = f" [{source}({code})]"
+    elif source:
+        origin = f" [{source}]"
+    elif code:
+        origin = f" [{code}]"
+    else:
+        origin = ""
+    message = " ".join(str(item.get("message", "diagnostic")).split())
+    return f"{rel}:{line_no}:{col_no} [{sev_label}]{origin} {message}"
 
 
 @dataclass(frozen=True)
@@ -206,64 +254,115 @@ def _location_text(item: dict[str, Any], root: Path) -> str:
 class _LSPClient:
     """Small JSON-RPC stdio client with owned process lifecycle."""
 
-    def __init__(self, root: Path, command: tuple[str, ...], *, timeout: float) -> None:
+    def __init__(
+        self,
+        root: Path,
+        command: tuple[str, ...],
+        *,
+        timeout: float,
+        initialization_options: dict[str, Any] | None = None,
+        workspace_settings: dict[str, Any] | None = None,
+        source: str = "PATH",
+    ) -> None:
         self.root = root
         self.command = command
         self.timeout = timeout
+        self.source = source
+        self._initialization_options: dict[str, Any] = dict(initialization_options or {})
+        self._workspace_settings: dict[str, Any] = dict(workspace_settings or {})
+        self.server_capabilities: dict[str, Any] = {}
         self.process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._next_id = 0
         self._start_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._diagnostics: dict[str, list[dict[str, Any]]] = {}
+        self._pull_diagnostics: dict[str, list[dict[str, Any]]] = {}
+        self._diagnostic_result_ids: dict[str, str] = {}
         self._diagnostic_events: dict[str, asyncio.Event] = {}
         self._open_documents: dict[str, tuple[tuple[int, int], int, Path, str]] = {}
+        self._open_document_hashes: dict[str, str] = {}
+        self._active_progress: dict[str, dict[str, Any]] = {}
         self._seen_diagnostics = False
         self._started_at = 0.0
+        self._closing = False
         self._closed = False
 
     def _healthy(self) -> bool:
         """True only while the transport can still deliver responses."""
 
         return (
-            self.process is not None
+            not self._closed
+            and not self._closing
+            and self.process is not None
             and self.process.returncode is None
             and self._reader_task is not None
             and not self._reader_task.done()
         )
 
-    async def _terminate(self, process: asyncio.subprocess.Process) -> None:
-        """Kill a process and its whole session group, then reap it."""
+    @staticmethod
+    def _close_process_stdin(process: asyncio.subprocess.Process) -> None:
+        if process.stdin is not None:
+            with contextlib.suppress(Exception):
+                process.stdin.close()
 
+    @staticmethod
+    def _close_process_transport(process: asyncio.subprocess.Process) -> None:
+        _LSPClient._close_process_stdin(process)
+        transport = getattr(process, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
+
+    @staticmethod
+    def _kill_sync(process: asyncio.subprocess.Process) -> None:
+        """Synchronously terminate a subprocess group (safe inside cancellation handlers)."""
+        _LSPClient._close_process_stdin(process)
         if process.returncode is None:
             with contextlib.suppress(OSError):
                 if os.name != "nt":
                     os.killpg(process.pid, signal.SIGKILL)
                 else:
                     process.kill()
+
+    async def _terminate(self, process: asyncio.subprocess.Process) -> None:
+        """Kill a process and its whole session group, reap it, and close pipes cleanly."""
+
+        self._close_process_stdin(process)
+        if process.returncode is None:
+            self._kill_sync(process)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(process.wait(), timeout=1.0)
+        _unregister_lsp_pid(process.pid)
+        self._close_process_transport(process)
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.set_exception(exc)
 
     async def _cancel_pump_tasks(self) -> None:
         reader, self._reader_task = self._reader_task, None
         stderr, self._stderr_task = self._stderr_task, None
-        bg = list(getattr(self, "_background_tasks", ()))
-        if hasattr(self, "_background_tasks"):
-            self._background_tasks.clear()
+        bg = list(self._background_tasks)
+        self._background_tasks.clear()
         for task in (reader, stderr, *bg):
             if task is not None:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
 
     async def start(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise RuntimeError("LSP client is closed")
         if self._healthy():
             return
         async with self._start_lock:
+            if self._closed or self._closing:
+                raise RuntimeError("LSP client is closed")
             if self._healthy():
                 return
             stale, self.process = self.process, None
@@ -273,14 +372,19 @@ class _LSPClient:
                 for _stamp, _version, doc_path, doc_lang in self._open_documents.values()
             ]
             self._open_documents.clear()
+            self._open_document_hashes.clear()
             self._diagnostics.clear()
+            self._pull_diagnostics.clear()
+            self._diagnostic_result_ids.clear()
             self._diagnostic_events.clear()
+            self._active_progress.clear()
+            self.server_capabilities = {}
             self._seen_diagnostics = False
             self._started_at = time.monotonic()
             if stale is not None:
                 # Never drop a live handle: the old server would leak.
                 await self._terminate(stale)
-            self.process = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *self.command,
                 cwd=self.root,
                 env=scrubbed_subprocess_env(),
@@ -289,41 +393,89 @@ class _LSPClient:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=os.name != "nt",
             )
-            self._reader_task = asyncio.create_task(self._read_loop(), name="noah-lsp-reader")
-            self._stderr_task = asyncio.create_task(self._drain_stderr(), name="noah-lsp-stderr")
-            initialize = {
-                "processId": os.getpid(),
-                "clientInfo": {"name": "noah-code", "version": "0.2"},
-                "rootUri": _path_uri(self.root),
-                "workspaceFolders": [{"uri": _path_uri(self.root), "name": self.root.name}],
-                "capabilities": {
-                    "workspace": {
-                        "workspaceFolders": True,
-                        "symbol": {"dynamicRegistration": False},
-                    },
-                    "textDocument": {
-                        "definition": {"linkSupport": True},
-                        "implementation": {"linkSupport": True},
-                        "references": {},
-                        "hover": {"contentFormat": ["markdown", "plaintext"]},
-                        "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
-                        "rename": {"prepareSupport": True},
-                        "callHierarchy": {"dynamicRegistration": False},
-                        "diagnostic": {},
-                        "synchronization": {"didSave": True},
-                    },
-                },
-            }
+            _register_lsp_pid(proc.pid)
+            self.process = proc
             try:
-                await self._request_started(
+                if self._closed or self._closing:
+                    raise RuntimeError("LSP client is closed")
+                self._reader_task = asyncio.create_task(self._read_loop(), name="noah-lsp-reader")
+                self._stderr_task = asyncio.create_task(
+                    self._drain_stderr(), name="noah-lsp-stderr"
+                )
+                initialize: dict[str, Any] = {
+                    "processId": os.getpid(),
+                    "clientInfo": {"name": "noah-code", "version": "0.2"},
+                    "rootUri": _path_uri(self.root),
+                    "workspaceFolders": [{"uri": _path_uri(self.root), "name": self.root.name}],
+                    "capabilities": {
+                        "workspace": {
+                            "workspaceFolders": True,
+                            "configuration": True,
+                            "didChangeWatchedFiles": {"dynamicRegistration": False},
+                            "symbol": {"dynamicRegistration": False},
+                        },
+                        "window": {
+                            "workDoneProgress": True,
+                        },
+                        "textDocument": {
+                            "definition": {"linkSupport": True},
+                            "typeDefinition": {"linkSupport": True},
+                            "implementation": {"linkSupport": True},
+                            "references": {},
+                            "hover": {"contentFormat": ["markdown", "plaintext"]},
+                            "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                            "rename": {"prepareSupport": True},
+                            "callHierarchy": {"dynamicRegistration": False},
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": [
+                                            "quickfix",
+                                            "refactor",
+                                            "refactor.extract",
+                                            "refactor.inline",
+                                            "refactor.rewrite",
+                                            "source",
+                                            "source.organizeImports",
+                                            "source.fixAll",
+                                        ]
+                                    }
+                                }
+                            },
+                            "diagnostic": {"dynamicRegistration": False},
+                            "publishDiagnostics": {
+                                "relatedInformation": True,
+                                "versionSupport": True,
+                                "codeDescriptionSupport": True,
+                            },
+                            "synchronization": {
+                                "didSave": True,
+                                "willSave": False,
+                                "willSaveWaitUntil": False,
+                            },
+                        },
+                    },
+                }
+                if self._initialization_options:
+                    initialize["initializationOptions"] = dict(self._initialization_options)
+                init_result = await self._request_started(
                     "initialize", initialize, timeout=max(self.timeout, 10.0)
                 )
+                if self._closed or self._closing:
+                    raise RuntimeError("LSP client is closed")
+                if isinstance(init_result, dict):
+                    caps = init_result.get("capabilities")
+                    if isinstance(caps, dict):
+                        self.server_capabilities = dict(caps)
                 await self._notify_started("initialized", {})
-            except Exception:
+            except BaseException:
                 process, self.process = self.process, None
                 if process is not None:
-                    await self._terminate(process)
-                await self._cancel_pump_tasks()
+                    self._kill_sync(process)
+                    with contextlib.suppress(BaseException):
+                        await self._terminate(process)
+                with contextlib.suppress(BaseException):
+                    await self._cancel_pump_tasks()
                 raise
             for doc_path, doc_lang in reopen:
                 if doc_path.is_file():
@@ -337,7 +489,7 @@ class _LSPClient:
         try:
             return await self._request_started(method, params, timeout=timeout)
         except (BrokenPipeError, ConnectionResetError, RuntimeError):
-            if self._healthy():
+            if self._healthy() or self._closed or self._closing:
                 raise
             await self.start()
             return await self._request_started(method, params, timeout=timeout)
@@ -362,46 +514,83 @@ class _LSPClient:
     async def _notify_started(self, method: str, params: dict[str, Any]) -> None:
         await self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
-    async def open_document(self, path: Path, language: str) -> str:
+    def _wants_save_text(self) -> bool:
+        sync_cap = self.server_capabilities.get("textDocumentSync")
+        if isinstance(sync_cap, dict):
+            save_cap = sync_cap.get("save")
+            if isinstance(save_cap, dict):
+                return bool(save_cap.get("includeText"))
+        return False
+
+    async def _send_did_save(self, uri: str, text: str) -> None:
+        params: dict[str, Any] = {"textDocument": {"uri": uri}}
+        if self._wants_save_text():
+            params["text"] = text
+        await self.notify("textDocument/didSave", params)
+
+    async def open_document(
+        self, path: Path, language: str, *, notify_save: bool = False
+    ) -> str:
         uri = _path_uri(path)
         previous = self._open_documents.get(uri)
         if not path.is_file():
             if previous is not None:
                 self._open_documents.pop(uri, None)
+                self._open_document_hashes.pop(uri, None)
                 self._diagnostics.pop(uri, None)
+                self._pull_diagnostics.pop(uri, None)
+                self._diagnostic_result_ids.pop(uri, None)
                 self._diagnostic_events.pop(uri, None)
                 with contextlib.suppress(Exception):
                     await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
             raise FileNotFoundError(f"document does not exist: {path}")
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_size)
-        if previous and previous[0] == stamp:
+        if previous and previous[0] == stamp and not notify_save:
             return uri
         text = path.read_text(errors="replace")
+        digest = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=16).hexdigest()
+        if previous and previous[0] == stamp and self._open_document_hashes.get(uri) == digest:
+            if notify_save:
+                self._diagnostic_events.setdefault(uri, asyncio.Event()).clear()
+                await self._send_did_save(uri, text)
+            return uri
         version = (previous[1] + 1) if previous else 1
-        # Clear before sending so synchronous/fast diagnostics are never missed.
-        self._diagnostic_events.setdefault(uri, asyncio.Event()).clear()
-        if previous:
-            await self.notify(
-                "textDocument/didChange",
-                {
-                    "textDocument": {"uri": uri, "version": version},
-                    "contentChanges": [{"text": text}],
-                },
-            )
-        else:
-            await self.notify(
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": language,
-                        "version": version,
-                        "text": text,
-                    }
-                },
-            )
+        # Update version and clear event before sending so version-tagged
+        # synchronous diagnostics match while stale older-version publishes are ignored.
         self._open_documents[uri] = (stamp, version, path, language)
+        self._open_document_hashes[uri] = digest
+        self._diagnostic_events.setdefault(uri, asyncio.Event()).clear()
+        try:
+            if previous:
+                await self.notify(
+                    "textDocument/didChange",
+                    {
+                        "textDocument": {"uri": uri, "version": version},
+                        "contentChanges": [{"text": text}],
+                    },
+                )
+            else:
+                await self.notify(
+                    "textDocument/didOpen",
+                    {
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": language,
+                            "version": version,
+                            "text": text,
+                        }
+                    },
+                )
+            if notify_save:
+                await self._send_did_save(uri, text)
+        except Exception:
+            if previous is not None:
+                self._open_documents[uri] = previous
+            else:
+                self._open_documents.pop(uri, None)
+                self._open_document_hashes.pop(uri, None)
+            raise
         return uri
 
     async def sync_document(self, path: Path) -> None:
@@ -411,14 +600,43 @@ class _LSPClient:
             return
         if not path.is_file():
             self._open_documents.pop(uri, None)
+            self._open_document_hashes.pop(uri, None)
             self._diagnostics.pop(uri, None)
+            self._pull_diagnostics.pop(uri, None)
+            self._diagnostic_result_ids.pop(uri, None)
             self._diagnostic_events.pop(uri, None)
             with contextlib.suppress(Exception):
                 await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
             return
         language = previous[3] if len(previous) >= 4 else "plaintext"
         with contextlib.suppress(Exception):
-            await self.open_document(path, language)
+            await self.open_document(path, language, notify_save=True)
+
+    async def notify_watched_files(self, changes: Sequence[tuple[Path, int]]) -> None:
+        """Send ``workspace/didChangeWatchedFiles`` to an already-healthy server."""
+        if not changes or not self._healthy():
+            return
+        payload = [
+            {"uri": _path_uri(path), "type": int(change_type)} for path, change_type in changes
+        ]
+        with contextlib.suppress(Exception):
+            await self._notify_started("workspace/didChangeWatchedFiles", {"changes": payload})
+
+    def cached_diagnostics_for_uri(self, uri: str) -> list[dict[str, Any]] | None:
+        """Return currently cached diagnostics for ``uri`` if the document was already tracked."""
+        has_pull = uri in self._pull_diagnostics
+        has_push = uri in self._diagnostics
+        if not has_pull and not has_push and uri not in self._open_documents:
+            return None
+        combined: list[dict[str, Any]] = []
+        seen: set[tuple[int, str, str, str]] = set()
+        for bucket in (self._pull_diagnostics.get(uri) or (), self._diagnostics.get(uri) or ()):
+            for item in bucket:
+                key = _diagnostic_key(item)
+                if key not in seen:
+                    seen.add(key)
+                    combined.append(item)
+        return combined
 
     async def wait_diagnostics(
         self,
@@ -492,21 +710,17 @@ class _LSPClient:
         except (EOFError, asyncio.CancelledError):
             pass
         except Exception as exc:  # noqa: BLE001
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(exc)
+            self._fail_pending(exc)
         finally:
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(RuntimeError("LSP server closed"))
+            self._fail_pending(RuntimeError("LSP server closed"))
+            if self.process is not None and self.process.returncode is not None:
+                _unregister_lsp_pid(self.process.pid)
 
     def _schedule_send(self, message: dict[str, Any]) -> None:
         if not self._healthy():
             return
         with contextlib.suppress(RuntimeError):
             loop = asyncio.get_running_loop()
-            if not hasattr(self, "_background_tasks"):
-                self._background_tasks: set[asyncio.Task[Any]] = set()
             task = loop.create_task(self._send_response_safe(message))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
@@ -514,6 +728,17 @@ class _LSPClient:
     async def _send_response_safe(self, message: dict[str, Any]) -> None:
         with contextlib.suppress(Exception):
             await self._send(message)
+
+    def _lookup_workspace_setting(self, section: str | None) -> Any:
+        if not section:
+            return dict(self._workspace_settings)
+        current: Any = self._workspace_settings
+        for part in section.split("."):
+            if isinstance(current, dict) and part in current:
+                current = current[part]
+            else:
+                return {}
+        return dict(current) if isinstance(current, dict) else current
 
     def _handle_message(self, message: dict[str, Any]) -> None:
         method = message.get("method")
@@ -525,9 +750,21 @@ class _LSPClient:
                 reply: dict[str, Any] = {
                     "jsonrpc": "2.0",
                     "id": msg_id,
-                    "result": [None] * len(items),
+                    "result": [
+                        self._lookup_workspace_setting(
+                            item.get("section") if isinstance(item, dict) else None
+                        )
+                        for item in items
+                    ],
+                }
+            elif method == "workspace/workspaceFolders":
+                reply = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": [{"uri": _path_uri(self.root), "name": self.root.name}],
                 }
             elif method in {
+                "window/showMessageRequest",
                 "client/registerCapability",
                 "client/unregisterCapability",
                 "window/workDoneProgress/create",
@@ -535,6 +772,7 @@ class _LSPClient:
                 "workspace/diagnostic/refresh",
                 "workspace/codeLens/refresh",
                 "workspace/inlayHint/refresh",
+                "workspace/foldingRange/refresh",
             }:
                 reply = {"jsonrpc": "2.0", "id": msg_id, "result": None}
             else:
@@ -563,9 +801,31 @@ class _LSPClient:
         if method == "textDocument/publishDiagnostics":
             params = message.get("params", {})
             uri = str(params.get("uri", ""))
+            pub_version = params.get("version")
+            open_doc = self._open_documents.get(uri)
+            if (
+                pub_version is not None
+                and open_doc is not None
+                and isinstance(pub_version, int)
+                and pub_version < open_doc[1]
+            ):
+                # Discard stale diagnostics published for a superseded document version.
+                return
             self._seen_diagnostics = True
             self._diagnostics[uri] = list(params.get("diagnostics") or [])
             self._diagnostic_events.setdefault(uri, asyncio.Event()).set()
+        elif method == "$/progress":
+            params = message.get("params") or {}
+            token = str(params.get("token", ""))
+            value = params.get("value")
+            if token and isinstance(value, dict):
+                kind = value.get("kind")
+                if kind == "begin":
+                    self._active_progress[token] = dict(value)
+                elif kind == "report":
+                    self._active_progress.setdefault(token, {}).update(value)
+                elif kind == "end":
+                    self._active_progress.pop(token, None)
 
     async def _drain_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None
@@ -580,28 +840,40 @@ class _LSPClient:
     async def close(self) -> None:
         if self._closed:
             return
-        if self.process is not None and self.process.returncode is None:
-            with contextlib.suppress(Exception):
-                # Use the already-started transport directly: setting
-                # ``_closed`` first makes the public request path reject its
-                # own graceful-shutdown request.
-                await self._request_started("shutdown", {}, timeout=1.0)
-            with contextlib.suppress(Exception):
-                await self._notify_started("exit", {})
-        self._closed = True
-        if self.process is not None and self.process.returncode is None:
-            with contextlib.suppress(OSError):
-                if os.name != "nt":
-                    os.killpg(self.process.pid, signal.SIGTERM)
-                else:
-                    self.process.terminate()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.process.wait(), timeout=1.0)
-        if self.process is not None:
-            # Escalate to a process-group SIGKILL and reap; the server may have
-            # spawned children of its own that would otherwise linger.
-            await self._terminate(self.process)
-        await self._cancel_pump_tasks()
+        self._closing = True
+        if self._start_lock.locked():
+            # Unblock any concurrent `start()` stuck waiting on `initialize`.
+            self._fail_pending(RuntimeError("LSP client closed"))
+            if self.process is not None and self.process.returncode is None:
+                self._kill_sync(self.process)
+        async with self._start_lock:
+            if self._closed:
+                return
+            if self.process is not None and self.process.returncode is None:
+                with contextlib.suppress(Exception):
+                    # Use the already-started transport directly: setting
+                    # ``_closed`` first makes the public request path reject its
+                    # own graceful-shutdown request.
+                    await self._request_started("shutdown", {}, timeout=1.0)
+                with contextlib.suppress(Exception):
+                    await self._notify_started("exit", {})
+            self._closed = True
+            if self.process is not None and self.process.returncode is None:
+                self._close_process_stdin(self.process)
+                with contextlib.suppress(OSError):
+                    if os.name != "nt":
+                        os.killpg(self.process.pid, signal.SIGTERM)
+                    else:
+                        self.process.terminate()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.process.wait(), timeout=1.0)
+            if self.process is not None:
+                # Escalate to a process-group SIGKILL and reap; the server may have
+                # spawned children of its own that would otherwise linger.
+                await self._terminate(self.process)
+            await self._cancel_pump_tasks()
+            self._fail_pending(RuntimeError("LSP client closed"))
+            self._active_progress.clear()
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
@@ -688,27 +960,107 @@ _RUBY_DEF_RE = re.compile(r"^\s*def\s+(?:self\.)?(?P<name>[A-Za-z_]\w*[?!=]?)")
 
 _C_TYPE_CONTAINER_RE = re.compile(
     r"^\s*(?:template\s*<[^>]*>\s*)?"
-    r"(?:(?:public|private|protected|internal|static|final|abstract|sealed|non-sealed)\s+)*"
-    r"(?P<kind>class|struct|interface|enum|record|namespace)\s+"
-    r"(?P<name>[A-Za-z_]\w*)"
+    r"(?:(?:public|private|protected|internal|static|final|abstract|sealed|non-sealed|"
+    r"partial|readonly|ref|unsafe|file)\s+)*"
+    r"(?P<kind>class|struct|interface|enum|record(?:\s+(?:class|struct))?|namespace)\s+"
+    r"(?P<name>[A-Za-z_][\w.]*)"
 )
 _C_TYPED_FUNC_RE = re.compile(
     r"^\s*(?:@[A-Za-z_][\w.]*(?:\([^)]*\))?\s+)*"
     r"(?:template\s*<[^>]*>\s*)?"
     r"(?:(?:public|private|protected|internal|static|final|abstract|synchronized|native|"
-    r"strictfp|default|inline|virtual|explicit|constexpr|consteval|constinit|extern|friend)\s+)*"
-    r"(?:(?:const|volatile|unsigned|signed|short|long|struct|enum|typename)\s+)*"
-    r"(?P<ret>[A-Za-z_][\w:.]*\s*(?:<[^>{;]*>)?(?:\s*[\*&\[\]]+)*)\s+"
-    r"(?:(?P<qual>[A-Za-z_]\w*)::)?(?P<name>~?[A-Za-z_]\w*)\s*"
+    r"strictfp|default|inline|virtual|explicit|constexpr|consteval|constinit|extern|friend|"
+    r"async|override|partial|readonly|unsafe|sealed|new)\s+)*"
+    r"(?:(?:const|volatile|unsigned|signed|short|long|struct|enum|typename|ref)\s+)*"
+    r"(?P<ret>[A-Za-z_][\w:.]*\s*(?:<[^>{;]*>)?(?:\s*[\*&\[\]?]+)*)\s+"
+    r"(?:(?P<qual>[A-Za-z_]\w*)::)?(?P<name>~?[A-Za-z_]\w*)\s*(?:<[^>{;]*>)?\s*"
     r"\((?P<params>[^{;]*)\)"
     r"(?:\s*(?:const|volatile|noexcept(?:\([^)]*\))?|override|final|"
-    r"throws\s+[A-Za-z0-9_.,\s]+))*\s*\{"
+    r"where\s+[^{;]+|throws\s+[A-Za-z0-9_.,\s]+))*\s*(?:\{|=>)"
 )
 _C_CTOR_RE = re.compile(
     r"^\s*(?:@[A-Za-z_][\w.]*(?:\([^)]*\))?\s+)*"
-    r"(?:(?:public|private|protected|explicit|constexpr|inline)\s+)*"
+    r"(?:(?:public|private|protected|internal|explicit|constexpr|inline)\s+)*"
     r"(?P<name>~?[A-Za-z_]\w*)\s*\((?P<params>[^{;]*)\)"
     r"(?:\s*(?::[^{;]+|noexcept(?:\([^)]*\))?|throws\s+[A-Za-z0-9_.,\s]+))*\s*\{"
+)
+
+_SFC_SCRIPT_RE = re.compile(
+    r"<script\b[^>]*>(?P<body>.*?)</script>", re.IGNORECASE | re.DOTALL
+)
+_ASTRO_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?P<body>.*?\r?\n)---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+_KOTLIN_CONTAINER_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|final|abstract|sealed|data|"
+    r"enum|annotation|value|inline|inner|companion|expect|actual)\s+)*"
+    r"(?P<kind>class|interface|object)\s+(?P<name>[A-Za-z_]\w*)"
+)
+_KOTLIN_TYPEALIAS_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|expect|actual)\s+)*"
+    r"typealias\s+(?P<name>[A-Za-z_]\w*)"
+)
+_KOTLIN_FUN_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|open|final|abstract|override|"
+    r"suspend|inline|infix|operator|tailrec|external|expect|actual)\s+)*"
+    r"fun\s+(?:<[^>\n]+>\s*)?(?:(?P<recv>[A-Za-z_][\w.<>?]*)\.)?(?P<name>[A-Za-z_]\w*)\s*\("
+)
+
+_SWIFT_CONTAINER_RE = re.compile(
+    r"^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*"
+    r"(?:(?:public|private|fileprivate|internal|open|final|indirect|distributed|nonisolated)\s+)*"
+    r"(?P<kind>class|struct|enum|protocol|actor|extension)\s+(?P<name>[A-Za-z_][\w.]*)"
+)
+_SWIFT_TYPEALIAS_RE = re.compile(
+    r"^\s*(?:(?:public|private|fileprivate|internal|open)\s+)*typealias\s+(?P<name>[A-Za-z_]\w*)"
+)
+_SWIFT_FUNC_RE = re.compile(
+    r"^\s*(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*"
+    r"(?:(?:public|private|fileprivate|internal|open|static|class|final|override|"
+    r"mutating|nonmutating|nonisolated|distributed)\s+)*"
+    r"func\s+(?P<name>[A-Za-z_]\w*)\s*(?:<[^>\n]+>)?\s*\("
+)
+
+_PHP_NAMESPACE_RE = re.compile(r"^\s*namespace\s+(?P<name>[A-Za-z_][\w\\]*)")
+_PHP_CONTAINER_RE = re.compile(
+    r"^\s*(?:(?:final|abstract|readonly)\s+)*"
+    r"(?P<kind>class|interface|trait|enum)\s+(?P<name>[A-Za-z_]\w*)"
+)
+_PHP_FUNC_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|final|abstract)\s+)*"
+    r"function\s+&?\s*(?P<name>[A-Za-z_]\w*)\s*\("
+)
+
+_ZIG_FN_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:(?:export|extern(?:\s+\"[^\"]*\")?|inline|noinline|comptime)\s+)*"
+    r"fn\s+(?P<name>[A-Za-z_]\w*)\s*\(",
+    re.MULTILINE,
+)
+_ZIG_TYPE_RE = re.compile(
+    r"^\s*(?:pub\s+)?const\s+(?P<name>[A-Za-z_]\w*)\s*=\s*"
+    r"(?:(?:packed|extern)\s+)?(?P<kind>struct|enum|union|error)\b",
+    re.MULTILINE,
+)
+
+_ELIXIR_CONTAINER_RE = re.compile(
+    r"^\s*(?P<kind>defmodule|defprotocol|defimpl)\s+(?P<name>[A-Za-z_][\w.]*)"
+)
+_ELIXIR_DEF_RE = re.compile(
+    r"^\s*(?P<kind>defp?|defmacrop?|defguardp?|defdelegate)\s+(?P<name>[A-Za-z_]\w*[?!]?)"
+)
+
+_LUA_FUNC_RE = re.compile(
+    r"^\s*(?:local\s+)?function\s+(?P<name>[A-Za-z_][\w.:]*)\s*\(",
+    re.MULTILINE,
+)
+_LUA_ASSIGN_FUNC_RE = re.compile(
+    r"^\s*(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*=\s*function\s*\(",
+    re.MULTILINE,
+)
+
+_SHELL_FUNC_RE = re.compile(
+    r"^\s*(?:function\s+(?P<fname>[A-Za-z_][\w-]*)(?:\s*\(\s*\))?"
+    r"|(?P<pname>[A-Za-z_][\w-]*)\s*\(\s*\))\s*(?:\{|\()",
+    re.MULTILINE,
 )
 
 
@@ -845,7 +1197,7 @@ class RepositoryMap:
         cached_toks = self._token_cache.get(path)
         if cached_syms and cached_syms[:2] == key and cached_toks and cached_toks[:2] == key:
             return cached_syms[2], cached_toks[2]
-        if stat.st_size > self.max_file_bytes or path.suffix.lower() not in _LANGUAGES:
+        if stat.st_size > self.max_file_bytes or language_for_path(path) is None:
             symbols: list[RepositorySymbol] = []
             tokens: frozenset[str] = frozenset()
         else:
@@ -881,7 +1233,7 @@ class RepositoryMap:
         file_stems: dict[str, str] = {}
 
         for path in self._files():
-            if is_secret_path(path) or path.suffix.lower() not in _LANGUAGES:
+            if is_secret_path(path) or language_for_path(path) is None:
                 continue
             with contextlib.suppress(OSError, UnicodeError, SyntaxError):
                 rel = str(path.relative_to(self.root))
@@ -1037,13 +1389,252 @@ class RepositoryMap:
             return self._extract_rust(rel, text)
         if suffix == ".go":
             return self._extract_go(rel, text)
-        if suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        if suffix in {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}:
             return self._extract_ts_js(rel, text)
-        if suffix == ".rb":
+        if suffix in {".vue", ".svelte", ".astro"}:
+            return self._extract_sfc_scripts(rel, text, is_astro=suffix == ".astro")
+        if suffix in {".rb", ".rake", ".gemspec"}:
             return self._extract_ruby(rel, text)
-        if suffix in {".java", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp"}:
+        if suffix in {
+            ".java",
+            ".c",
+            ".h",
+            ".cc",
+            ".cpp",
+            ".cxx",
+            ".hh",
+            ".hpp",
+            ".hxx",
+            ".m",
+            ".mm",
+            ".cs",
+        }:
             return self._extract_c_family(rel, text)
+        if suffix in {".kt", ".kts"}:
+            return self._extract_kotlin(rel, text)
+        if suffix == ".swift":
+            return self._extract_swift(rel, text)
+        if suffix == ".php":
+            return self._extract_php(rel, text)
+        if suffix == ".zig":
+            return self._extract_zig(rel, text)
+        if suffix in {".ex", ".exs"}:
+            return self._extract_elixir(rel, text)
+        if suffix == ".lua":
+            return self._extract_lua(rel, text)
+        if suffix in {".sh", ".bash", ".zsh"}:
+            return self._extract_shell(rel, text)
         return []
+
+    @classmethod
+    def _extract_sfc_scripts(
+        cls, rel: str, text: str, *, is_astro: bool = False
+    ) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        if is_astro and (fm := _ASTRO_FRONTMATTER_RE.match(text)):
+                body = fm.group("body")
+                line_offset = text.count("\n", 0, fm.start("body"))
+                for sym in cls._extract_ts_js(rel, body):
+                    found.append(
+                        RepositorySymbol(
+                            sym.path, sym.line + line_offset, sym.kind, sym.name, sym.detail
+                        )
+                    )
+        for match in _SFC_SCRIPT_RE.finditer(text):
+            body = match.group("body")
+            line_offset = text.count("\n", 0, match.start("body"))
+            for sym in cls._extract_ts_js(rel, body):
+                found.append(
+                    RepositorySymbol(
+                        sym.path, sym.line + line_offset, sym.kind, sym.name, sym.detail
+                    )
+                )
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_kotlin(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        brace_depth = 0
+        containers: list[tuple[str, int]] = []
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            cleaned = _strip_line_strings_and_comments(raw_line)
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+            if m := _KOTLIN_CONTAINER_RE.match(cleaned):
+                kind = "class" if m.group("kind") == "object" else m.group("kind")
+                name = m.group("name")
+                qual = f"{containers[-1][0]}.{name}" if containers else name
+                found.append(RepositorySymbol(rel, lineno, kind, qual))
+                if "{" in cleaned:
+                    opens = cleaned.count("{") - cleaned.count("}")
+                    containers.append((qual, brace_depth + max(opens, 1)))
+            elif m := _KOTLIN_TYPEALIAS_RE.match(cleaned):
+                found.append(RepositorySymbol(rel, lineno, "type", m.group("name")))
+            elif m := _KOTLIN_FUN_RE.match(cleaned):
+                name = m.group("name")
+                recv = m.group("recv")
+                if recv:
+                    found.append(RepositorySymbol(rel, lineno, "method", f"{recv}.{name}"))
+                elif containers:
+                    found.append(
+                        RepositorySymbol(rel, lineno, "method", f"{containers[-1][0]}.{name}")
+                    )
+                else:
+                    found.append(RepositorySymbol(rel, lineno, "function", name))
+            brace_depth = max(0, brace_depth + cleaned.count("{") - cleaned.count("}"))
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_swift(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        brace_depth = 0
+        containers: list[tuple[str, int]] = []
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            cleaned = _strip_line_strings_and_comments(raw_line)
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+            if m := _SWIFT_CONTAINER_RE.match(cleaned):
+                raw_kind = m.group("kind")
+                kind = (
+                    "interface"
+                    if raw_kind == "protocol"
+                    else ("class" if raw_kind in {"actor", "extension"} else raw_kind)
+                )
+                name = m.group("name")
+                qual = f"{containers[-1][0]}.{name}" if containers else name
+                if raw_kind != "extension":
+                    found.append(RepositorySymbol(rel, lineno, kind, qual))
+                if "{" in cleaned:
+                    opens = cleaned.count("{") - cleaned.count("}")
+                    containers.append((qual, brace_depth + max(opens, 1)))
+            elif m := _SWIFT_TYPEALIAS_RE.match(cleaned):
+                found.append(RepositorySymbol(rel, lineno, "type", m.group("name")))
+            elif m := _SWIFT_FUNC_RE.match(cleaned):
+                name = m.group("name")
+                if containers:
+                    found.append(
+                        RepositorySymbol(rel, lineno, "method", f"{containers[-1][0]}.{name}")
+                    )
+                else:
+                    found.append(RepositorySymbol(rel, lineno, "function", name))
+            brace_depth = max(0, brace_depth + cleaned.count("{") - cleaned.count("}"))
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_php(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        brace_depth = 0
+        containers: list[tuple[str, int]] = []
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            cleaned = _strip_line_strings_and_comments(raw_line)
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+            if m := _PHP_NAMESPACE_RE.match(cleaned):
+                found.append(RepositorySymbol(rel, lineno, "module", m.group("name")))
+            elif m := _PHP_CONTAINER_RE.match(cleaned):
+                raw_kind = m.group("kind")
+                kind = "interface" if raw_kind == "trait" else raw_kind
+                name = m.group("name")
+                found.append(RepositorySymbol(rel, lineno, kind, name))
+                if "{" in cleaned:
+                    opens = cleaned.count("{") - cleaned.count("}")
+                    containers.append((name, brace_depth + max(opens, 1)))
+            elif m := _PHP_FUNC_RE.match(cleaned):
+                name = m.group("name")
+                if containers:
+                    found.append(
+                        RepositorySymbol(rel, lineno, "method", f"{containers[-1][0]}.{name}")
+                    )
+                else:
+                    found.append(RepositorySymbol(rel, lineno, "function", name))
+            brace_depth = max(0, brace_depth + cleaned.count("{") - cleaned.count("}"))
+            while containers and brace_depth < containers[-1][1]:
+                containers.pop()
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_zig(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        for match in _ZIG_FN_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            found.append(RepositorySymbol(rel, lineno, "function", match.group("name")))
+        for match in _ZIG_TYPE_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            raw_kind = match.group("kind")
+            kind = "struct" if raw_kind in {"struct", "union"} else ("enum" if raw_kind == "enum" else "type")
+            found.append(RepositorySymbol(rel, lineno, kind, match.group("name")))
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_elixir(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        modules: list[str] = []
+        depth_stack: list[str] = []
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            stripped = raw_line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            if m := _ELIXIR_CONTAINER_RE.match(stripped):
+                name = m.group("name")
+                qual = ".".join((*modules, name)) if modules else name
+                kind = "interface" if m.group("kind") == "defprotocol" else "module"
+                found.append(RepositorySymbol(rel, lineno, kind, qual))
+                if not re.search(r",\s*do:", stripped):
+                    modules.append(name)
+                    depth_stack.append("module")
+                continue
+            if m := _ELIXIR_DEF_RE.match(stripped):
+                name = m.group("name")
+                if modules:
+                    found.append(
+                        RepositorySymbol(rel, lineno, "method", f"{'.'.join(modules)}.{name}")
+                    )
+                else:
+                    found.append(RepositorySymbol(rel, lineno, "function", name))
+                if not re.search(r",\s*do:", stripped) and re.search(r"\bdo\s*$", stripped):
+                    depth_stack.append("other")
+                continue
+            if stripped == "end" or stripped.startswith("end "):
+                if depth_stack and depth_stack.pop() == "module" and modules:
+                    modules.pop()
+                continue
+            if re.search(r"\bdo\s*$", stripped):
+                depth_stack.append("other")
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_lua(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        seen: set[tuple[int, str]] = set()
+        for match in _LUA_FUNC_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            raw_name = match.group("name")
+            name = raw_name.replace(":", ".")
+            kind = "method" if ("." in raw_name or ":" in raw_name) else "function"
+            if (lineno, name) not in seen:
+                seen.add((lineno, name))
+                found.append(RepositorySymbol(rel, lineno, kind, name))
+        for match in _LUA_ASSIGN_FUNC_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            name = match.group("name")
+            if (lineno, name) not in seen:
+                seen.add((lineno, name))
+                found.append(RepositorySymbol(rel, lineno, "method", name))
+        return sorted(found, key=lambda item: (item.line, item.name))
+
+    @staticmethod
+    def _extract_shell(rel: str, text: str) -> list[RepositorySymbol]:
+        found: list[RepositorySymbol] = []
+        for match in _SHELL_FUNC_RE.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            name = match.group("fname") or match.group("pname") or ""
+            if name and name not in _CONTROL_KEYWORDS:
+                found.append(RepositorySymbol(rel, lineno, "function", name))
+        return sorted(found, key=lambda item: (item.line, item.name))
 
     @staticmethod
     def _extract_rust(rel: str, text: str) -> list[RepositorySymbol]:
@@ -1198,11 +1789,11 @@ class RepositoryMap:
                     raw_kind = m.group("kind")
                     kind = (
                         "class"
-                        if raw_kind == "record"
+                        if raw_kind.startswith("record")
                         else ("module" if raw_kind == "namespace" else raw_kind)
                     )
                     name = m.group("name")
-                    if "{" in probe or not stripped.endswith(";"):
+                    if "{" in probe or not stripped.endswith(";") or raw_kind == "namespace":
                         found.append(RepositorySymbol(rel, lineno, kind, name))
                         if "{" in probe:
                             opens = cleaned.count("{") - cleaned.count("}")
@@ -1262,6 +1853,11 @@ class LSPTools(Skill):
         max_file_bytes: int = 512_000,
         max_cache_entries: int = 256,
         workspace_tools: Any = None,
+        post_edit_diagnostics: bool = True,
+        post_edit_timeout_seconds: float = 1.5,
+        use_project_binaries: bool = True,
+        max_clients: int = 12,
+        disabled_languages: Iterable[str] = (),
     ) -> None:
         super().__init__()
         self._workspace = workspace
@@ -1272,9 +1868,21 @@ class LSPTools(Skill):
         self._overrides = server_overrides or {}
         self._max_symbols = max_symbols
         self._max_cache_entries = max(int(max_cache_entries), 1)
+        self._post_edit_diagnostics = bool(post_edit_diagnostics)
+        self._post_edit_timeout = max(float(post_edit_timeout_seconds), 0.05)
+        self._use_project_binaries = bool(use_project_binaries)
+        self._max_clients = max(int(max_clients), 1)
+        self._disabled_languages = frozenset(
+            normalize_language(str(lang)) for lang in disabled_languages if str(lang).strip()
+        )
         self._workspace_revision = 0
         self._ws: Any = workspace_tools
-        self._clients: dict[tuple[str, ...], _LSPClient] = {}
+        self._clients: OrderedDict[tuple[Path, tuple[str, ...]], _LSPClient] = OrderedDict()
+        self._client_languages: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
+        self._missing_keys: set[tuple[Path, str]] = set()
+        self._crash_counts: dict[tuple[Path, tuple[str, ...]], int] = {}
+        self._broken_keys: set[tuple[Path, tuple[str, ...]]] = set()
+        self._warmup_tasks: dict[tuple[Path, tuple[str, ...]], asyncio.Task[None]] = {}
         self._request_cache: OrderedDict[
             tuple[str, str, int, tuple[int, int], str], Any
         ] = OrderedDict()
@@ -1299,6 +1907,15 @@ class LSPTools(Skill):
     ) -> str:
         """Find the definition at a source position."""
         return await self._locations("textDocument/definition", path, line, column)
+
+    async def type_definition(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed line")],
+        column: Annotated[int, spec(description="1-indexed column")],
+    ) -> str:
+        """Find the type definition at a source position."""
+        return await self._locations("textDocument/typeDefinition", path, line, column)
 
     async def implementation(
         self,
@@ -1384,19 +2001,30 @@ class LSPTools(Skill):
     ) -> str:
         """Search workspace declarations without building an embedding index."""
         await self._authorize_target(query or "*")
-        languages: list[str] = []
-        seen_languages: set[str] = set()
+        targets: list[tuple[str, Path]] = []
+        seen_targets: set[tuple[str, Path]] = set()
+        custom_command = "_command" in self.__dict__
         for path in await asyncio.to_thread(self._map._files):  # noqa: SLF001 - bounded git listing
-            language = _LANGUAGES.get(path.suffix.lower())
-            if language is None or language in seen_languages or self._command(language) is None:
+            language = language_for_path(path)
+            if language is None or language in self._disabled_languages:
                 continue
-            seen_languages.add(language)
-            languages.append(language)
-            if len(languages) >= 4:
+            project_root = (
+                self._workspace.root
+                if custom_command
+                else detect_project_root(path, self._workspace.root, language)
+            )
+            target_key = (language, project_root)
+            if target_key in seen_targets:
+                continue
+            if self._resolve_server(language, project_root) is None:
+                continue
+            seen_targets.add(target_key)
+            targets.append(target_key)
+            if len(targets) >= 4:
                 break
 
-        async def _probe_language(language: str) -> list[str]:
-            client = await self._client(language)
+        async def _probe_target(language: str, project_root: Path) -> list[str]:
+            client = await self._get_client(language, project_root)
             result = await client.request("workspace/symbol", {"query": query})
             rows: list[str] = []
             for item in list(result or []):
@@ -1413,9 +2041,9 @@ class LSPTools(Skill):
             return rows
 
         lsp_rows: list[str] = []
-        if languages:
+        if targets:
             probes = await asyncio.gather(
-                *(_probe_language(language) for language in languages),
+                *(_probe_target(language, root) for language, root in targets),
                 return_exceptions=True,
             )
             for probe in probes:
@@ -1440,28 +2068,244 @@ class LSPTools(Skill):
     async def diagnostics(self, path: Annotated[str, spec(description="Workspace file")]) -> str:
         """Return current LSP diagnostics for a file."""
         resolved, _language, client, uri = await self._document(path)
-        diagnostics: list[dict[str, Any]] = []
-        try:
-            result = await client.request(
-                "textDocument/diagnostic", {"textDocument": {"uri": uri}}, timeout=1.0
-            )
-            if isinstance(result, dict):
-                diagnostics = list(result.get("items") or [])
-        except (RuntimeError, TimeoutError):
-            diagnostics = await client.wait_diagnostics(uri)
+        diagnostics = await self._fetch_diagnostics(
+            client,
+            uri,
+            pull_timeout=min(self._timeout, 2.0),
+            push_timeout=None,
+            push_retries=3,
+        )
         if not diagnostics:
             return "ok — no diagnostics"
         rel = self._workspace.relpath(resolved)
-        rows = []
-        for item in diagnostics[:100]:
-            start = item.get("range", {}).get("start", {})
-            severity = _SEVERITY.get(int(item.get("severity", 3)), "info")
-            message = " ".join(str(item.get("message", "diagnostic")).split())
-            rows.append(
-                f"{rel}:{int(start.get('line', 0)) + 1}:{int(start.get('character', 0)) + 1} "
-                f"[{severity}] {message}"
-            )
+        rows = [_format_diagnostic_line(rel, item) for item in diagnostics[:100]]
         return "\n".join(rows)
+
+    async def code_actions(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed start line")],
+        column: Annotated[int, spec(description="1-indexed start column")],
+        end_line: Annotated[int | None, spec(description="Optional 1-indexed end line")] = None,
+        end_column: Annotated[
+            int | None, spec(description="Optional 1-indexed end column")
+        ] = None,
+        only: Annotated[
+            str | None,
+            spec(description="Optional kind filter, e.g. 'quickfix' or 'source.organizeImports'"),
+        ] = None,
+    ) -> str:
+        """List available LSP code actions (quickfixes/refactors) without applying them."""
+        resolved, _language, client, uri = await self._document(path)
+        start = _position_for_file(resolved, line, column)
+        end = _position_for_file(resolved, end_line or line, end_column or column)
+        if (end["line"], end["character"]) < (start["line"], start["character"]):
+            raise ValueError("end position precedes start position")
+
+        overlapping_diags: list[dict[str, Any]] = []
+        cached = (
+            client.cached_diagnostics_for_uri(uri)
+            if hasattr(client, "cached_diagnostics_for_uri")
+            else None
+        )
+        for diag in cached or ():
+            rng = diag.get("range") or {}
+            d_start = rng.get("start") or {}
+            d_end = rng.get("end") or d_start
+            ds_line = int(d_start.get("line", 0))
+            de_line = int(d_end.get("line", ds_line))
+            if de_line >= start["line"] and ds_line <= end["line"]:
+                overlapping_diags.append(diag)
+
+        context: dict[str, Any] = {"diagnostics": overlapping_diags}
+        if only:
+            kinds = [kind.strip() for kind in only.split(",") if kind.strip()]
+            if kinds:
+                context["only"] = kinds
+
+        result = await self._cached_request(
+            client,
+            "textDocument/codeAction",
+            resolved,
+            {
+                "textDocument": {"uri": uri},
+                "range": {"start": start, "end": end},
+                "context": context,
+            },
+            extra=only or "",
+        )
+        if not result:
+            return "(no code actions)"
+        items = result if isinstance(result, list) else [result]
+        rows: list[str] = []
+        for idx, action in enumerate(items[:25], 1):
+            if not isinstance(action, dict):
+                continue
+            title = " ".join(str(action.get("title") or "(untitled)").split())
+            kind = str(action.get("kind") or "").strip()
+            preferred = " (preferred)" if action.get("isPreferred") else ""
+            disabled = action.get("disabled")
+            disabled_note = (
+                f" [disabled: {disabled.get('reason', 'unavailable')}]"
+                if isinstance(disabled, dict)
+                else ""
+            )
+
+            touched_files: list[str] = []
+            has_secret_only = False
+            edit = action.get("edit")
+            if isinstance(edit, dict):
+                raw_uris: list[str] = list((edit.get("changes") or {}).keys())
+                for change in edit.get("documentChanges") or ():
+                    if isinstance(change, dict):
+                        doc_uri = str(
+                            (change.get("textDocument") or {}).get("uri")
+                            or change.get("uri")
+                            or ""
+                        )
+                        if doc_uri:
+                            raw_uris.append(doc_uri)
+                visible_uris = [
+                    u for u in raw_uris if u and not _is_secret_uri(u, self._workspace.root)
+                ]
+                if raw_uris and not visible_uris:
+                    has_secret_only = True
+                for target_uri in dict.fromkeys(visible_uris):
+                    try:
+                        tpath = _uri_path(target_uri).resolve()
+                        display = (
+                            self._workspace.relpath(tpath)
+                            if tpath.is_relative_to(self._workspace.root)
+                            else str(tpath)
+                        )
+                    except (ValueError, TypeError):
+                        display = target_uri
+                    touched_files.append(display)
+            if has_secret_only:
+                continue
+
+            suffix_parts: list[str] = []
+            if touched_files:
+                suffix_parts.append(f"touches: {', '.join(touched_files[:5])}")
+            cmd_obj = action.get("command")
+            if isinstance(cmd_obj, dict) and cmd_obj.get("command"):
+                suffix_parts.append(f"command: {cmd_obj['command']}")
+            elif isinstance(cmd_obj, str) and cmd_obj:
+                suffix_parts.append(f"command: {cmd_obj}")
+
+            prefix = f"[{kind}] " if kind else ""
+            detail = f" — {'; '.join(suffix_parts)}" if suffix_parts else ""
+            rows.append(f"{idx}. {prefix}{title}{preferred}{disabled_note}{detail}")
+        return "\n".join(rows) or "(no code actions)"
+
+    async def incoming_calls(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed line")],
+        column: Annotated[int, spec(description="1-indexed column")],
+    ) -> str:
+        """Find incoming callers of the symbol at a source position."""
+        return await self.call_hierarchy(path, line, column, direction="incoming")
+
+    async def outgoing_calls(
+        self,
+        path: Annotated[str, spec(description="Workspace file")],
+        line: Annotated[int, spec(description="1-indexed line")],
+        column: Annotated[int, spec(description="1-indexed column")],
+    ) -> str:
+        """Find outgoing callees invoked from the symbol at a source position."""
+        return await self.call_hierarchy(path, line, column, direction="outgoing")
+
+    async def status(self) -> str:
+        """Inspect active LSP clients, detected workspace languages, and binary availability."""
+        await self._approvals.require(
+            self._engine.decide(PermissionCategory.LSP, "status", tool="lsp")
+        )
+        if not self._enabled:
+            return "LSP status: disabled in Noah configuration"
+
+        lines = [
+            "LSP status: enabled",
+            (
+                f"Settings: timeout={self._timeout:.1f}s, "
+                f"post_edit={'on' if self._post_edit_diagnostics else 'off'} "
+                f"({self._post_edit_timeout:.1f}s), "
+                f"project_binaries={'on' if self._use_project_binaries else 'off'}, "
+                f"max_clients={self._max_clients}"
+            ),
+        ]
+        if self._disabled_languages:
+            lines.append("Disabled languages: " + ", ".join(sorted(self._disabled_languages)))
+
+        if self._clients:
+            lines.append(f"Active clients ({len(self._clients)}/{self._max_clients}):")
+            for (proj_root, cmd), client in self._clients.items():
+                rel_root = (
+                    "."
+                    if proj_root == self._workspace.root
+                    else self._workspace.relpath(proj_root)
+                )
+                langs = ", ".join(sorted(self._client_languages.get((proj_root, cmd), ())))
+                state = "healthy" if client._healthy() else "stopped"
+                progress = ""
+                if client._active_progress:
+                    titles = [
+                        str(entry.get("title") or "indexing")
+                        for entry in client._active_progress.values()
+                    ]
+                    progress = f", progress={', '.join(titles[:2])}"
+                exe_name = Path(cmd[0]).name if cmd else "?"
+                lines.append(
+                    f"  - {rel_root} [{langs or '?'}]: {exe_name} "
+                    f"(source={client.source}, state={state}, open={len(client._open_documents)}{progress})"
+                )
+        else:
+            lines.append("Active clients: none (servers start lazily on first request)")
+
+        if self._broken_keys:
+            lines.append(f"Circuit-broken servers ({len(self._broken_keys)}):")
+            for proj_root, cmd in sorted(self._broken_keys, key=lambda item: (str(item[0]), item[1])):
+                rel_root = (
+                    "."
+                    if proj_root == self._workspace.root
+                    else self._workspace.relpath(proj_root)
+                )
+                lines.append(f"  - {rel_root}: {' '.join(cmd)}")
+
+        samples = await asyncio.to_thread(
+            detect_workspace_language_samples, self._workspace.root
+        )
+        if samples:
+            lines.append("Workspace languages:")
+            seen_families: set[str] = set()
+            for language, (count, sample_file) in samples.items():
+                fam = language_family(language)
+                if fam in seen_families:
+                    continue
+                seen_families.add(fam)
+                if language in self._disabled_languages:
+                    lines.append(f"  - {fam} ({count} files): disabled")
+                    continue
+                proj_root = detect_project_root(sample_file, self._workspace.root, language)
+                resolved = resolve_server_command(
+                    language,
+                    proj_root,
+                    self._workspace.root,
+                    overrides=self._overrides,
+                    use_project_binaries=self._use_project_binaries,
+                )
+                if resolved is not None:
+                    exe_name = Path(resolved.command[0]).name
+                    lines.append(
+                        f"  - {fam} ({count} files): ready — {exe_name} ({resolved.source})"
+                    )
+                else:
+                    hint = install_hint_for_language(language, proj_root)
+                    hint_suffix = f" — install: {hint}" if hint else ""
+                    lines.append(f"  - {fam} ({count} files): missing{hint_suffix}")
+        else:
+            lines.append("Workspace languages: none detected")
+        return "\n".join(lines)
 
     async def rename_preview(
         self,
@@ -1691,7 +2535,7 @@ class LSPTools(Skill):
             return "(no changed source files)"
         sections: list[str] = []
         for path in paths[:50]:
-            if path.suffix.lower() not in _LANGUAGES or not path.is_file():
+            if language_for_path(path) is None or not path.is_file():
                 continue
             rel = self._workspace.relpath(path)
             if is_secret_path(rel):
@@ -1709,20 +2553,30 @@ class LSPTools(Skill):
         self.bump_workspace_revision()
         if not self._clients:
             return
+        watched_by_client: dict[tuple[Path, tuple[str, ...]], list[tuple[Path, int]]] = {}
         for raw in paths[:50]:
             try:
                 resolved = self._workspace.resolve(raw)
             except ValueError:
                 continue
             uri = _path_uri(resolved)
-            for client in list(self._clients.values()):
-                if client._healthy() and uri in client._open_documents:
+            change_type = _FILE_CHANGE_CHANGED if resolved.is_file() else _FILE_CHANGE_DELETED
+            for key, client in list(self._clients.items()):
+                if not client._healthy():
+                    continue
+                if uri in client._open_documents:
                     await client.sync_document(resolved)
+                if resolved.is_relative_to(client.root):
+                    watched_by_client.setdefault(key, []).append((resolved, change_type))
+        for key, changes in watched_by_client.items():
+            target_client = self._clients.get(key)
+            if target_client is not None and target_client._healthy():
+                await target_client.notify_watched_files(changes)
 
     @hidden
     async def diagnostics_for_paths(self, paths: list[str]) -> dict[str, str]:
         async def one(path: str) -> tuple[str, str]:
-            if Path(path).suffix.lower() not in _LANGUAGES:
+            if language_for_path(Path(path)) is None:
                 return path, "not supported"
             try:
                 return path, await self.diagnostics(path)
@@ -1730,6 +2584,259 @@ class LSPTools(Skill):
                 return path, f"unavailable — {exc}"
 
         return dict(await asyncio.gather(*(one(path) for path in paths[:20])))
+
+    @hidden
+    async def post_edit_diagnostics(
+        self,
+        paths: list[str],
+        *,
+        deleted: list[str] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, list[str]]:
+        """Fast, bounded post-edit diagnostic feedback for ``edit``/``write``/``apply_patch``.
+
+        - Returns ``{}`` in 0ms when disabled, unsupported, or no server is available.
+        - Captures pre-edit cached diagnostic keys before syncing ``didChange`` + ``didSave``
+          + ``workspace/didChangeWatchedFiles``.
+        - Starts cold servers in tracked background warmup tasks without cancelling warmup on
+          a short timeout, so subsequent edits get warm diagnostics without stalling.
+        - Prioritizes newly introduced errors (``[new error]``), filters info/hints, and caps
+          output at 8 lines per file and 20 lines total.
+        """
+        if not self._enabled or not self._post_edit_diagnostics:
+            return {}
+        if not paths and not deleted:
+            return {}
+
+        self.bump_workspace_revision()
+
+        # Resolve deleted files first so active clients can close/watch-notify them.
+        deleted_resolved: list[Path] = []
+        for raw_del in (deleted or [])[:50]:
+            try:
+                resolved_del = self._workspace.resolve(raw_del)
+            except ValueError:
+                continue
+            deleted_resolved.append(resolved_del)
+            uri_del = _path_uri(resolved_del)
+            for client in list(self._clients.values()):
+                if client._healthy() and uri_del in client._open_documents:
+                    await client.sync_document(resolved_del)
+
+        work_items: list[tuple[str, Path, str, str, ResolvedServer]] = []
+        for raw in paths[:20]:
+            try:
+                resolved = self._workspace.resolve(raw)
+            except ValueError:
+                continue
+            if not resolved.is_file():
+                continue
+            rel = self._workspace.relpath(resolved)
+            if is_secret_path(rel):
+                continue
+            language = language_for_path(resolved)
+            if language is None or language in self._disabled_languages:
+                continue
+            project_root = detect_project_root(resolved, self._workspace.root, language)
+            server = self._resolve_server(language, project_root)
+            if server is None:
+                continue
+            client_key = (server.project_root, server.command)
+            if client_key in self._broken_keys:
+                continue
+            work_items.append((raw, resolved, rel, language, server))
+
+        if not work_items:
+            if deleted_resolved:
+                for client in list(self._clients.values()):
+                    if not client._healthy():
+                        continue
+                    del_changes = [
+                        (p, _FILE_CHANGE_DELETED)
+                        for p in deleted_resolved
+                        if p.is_relative_to(client.root)
+                    ]
+                    if del_changes:
+                        await client.notify_watched_files(del_changes)
+            return {}
+
+        budget = self._post_edit_timeout if timeout is None else max(float(timeout), 0.01)
+        deadline = time.monotonic() + budget
+
+        # 1. Capture pre-edit diagnostic baselines before syncing documents.
+        pre_keys_by_uri: dict[str, set[tuple[int, str, str, str]] | None] = {}
+        grouped_items: dict[
+            tuple[Path, tuple[str, ...]], list[tuple[str, Path, str, str, ResolvedServer]]
+        ] = {}
+        for item in work_items:
+            _raw, resolved, _rel, _language, server = item
+            client_key = (server.project_root, server.command)
+            grouped_items.setdefault(client_key, []).append(item)
+            existing_client = self._clients.get(client_key)
+            uri = _path_uri(resolved)
+            if existing_client is not None and existing_client._healthy():
+                cached = existing_client.cached_diagnostics_for_uri(uri)
+                pre_keys_by_uri[uri] = (
+                    {_diagnostic_key(d) for d in cached} if cached is not None else None
+                )
+            else:
+                pre_keys_by_uri[uri] = None
+
+        # 2. Ensure each client is warm (or start background warmup bounded by deadline).
+        ready_clients: dict[tuple[Path, tuple[str, ...]], _LSPClient] = {}
+        for client_key, items in grouped_items.items():
+            sample_server = items[0][4]
+            client = await self._ensure_client_entry(client_key, sample_server)
+            for _raw, _resolved, _rel, language, _srv in items:
+                self._client_languages.setdefault(client_key, set()).add(language)
+            if client._healthy():
+                ready_clients[client_key] = client
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self._ensure_warmup_task(client_key, client)
+                continue
+            warmup = self._ensure_warmup_task(client_key, client)
+            # Use asyncio.wait so a short timeout never cancels the warmup task.
+            done, _pending = await asyncio.wait({warmup}, timeout=remaining)
+            if warmup in done and client._healthy():
+                ready_clients[client_key] = client
+
+        if not ready_clients:
+            return {}
+
+        # 3. Sync changed documents (didOpen/didChange + didSave) and watched files, then query.
+        per_file_results: dict[str, list[str]] = {}
+        total_emitted = 0
+        max_per_file = 8
+        max_total = 20
+
+        for client_key, client in ready_clients.items():
+            items = grouped_items[client_key]
+            watched_changes: list[tuple[Path, int]] = [
+                (resolved, _FILE_CHANGE_CHANGED) for _raw, resolved, _rel, _lang, _srv in items
+            ]
+            for del_path in deleted_resolved:
+                if del_path.is_relative_to(client.root):
+                    watched_changes.append((del_path, _FILE_CHANGE_DELETED))
+
+            synced_uris: list[tuple[str, str, str]] = []
+            for raw, resolved, rel, language, _srv in items:
+                if deadline - time.monotonic() <= 0.0:
+                    break
+                try:
+                    uri = await client.open_document(resolved, language, notify_save=True)
+                    synced_uris.append((raw, rel, uri))
+                except Exception:  # noqa: BLE001
+                    continue
+
+            if watched_changes and client._healthy():
+                await client.notify_watched_files(watched_changes)
+
+            for raw, rel, uri in synced_uris:
+                if total_emitted >= max_total:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                try:
+                    diags = await self._fetch_diagnostics(
+                        client,
+                        uri,
+                        pull_timeout=remaining,
+                        push_timeout=remaining,
+                        push_retries=2,
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+
+                pre_keys = pre_keys_by_uri.get(uri)
+                ranked: list[tuple[int, int, int, str]] = []
+                for diag in diags:
+                    sev = int(diag.get("severity", 3))
+                    if sev >= 3:
+                        # Suppress info/hint noise in post-edit summaries.
+                        continue
+                    is_new = pre_keys is not None and (_diagnostic_key(diag) not in pre_keys)
+                    priority = (
+                        0
+                        if (is_new and sev == 1)
+                        else (1 if sev == 1 else (2 if is_new else 3))
+                    )
+                    start = (diag.get("range") or {}).get("start") or {}
+                    line_no = int(start.get("line", 0))
+                    col_no = int(start.get("character", 0))
+                    rendered = _format_diagnostic_line(rel, diag, is_new=is_new)
+                    ranked.append((priority, line_no, col_no, rendered))
+
+                if not ranked:
+                    continue
+                ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
+                file_allowance = min(max_per_file, max_total - total_emitted)
+                chosen = [entry[3] for entry in ranked[:file_allowance]]
+                if chosen:
+                    per_file_results[raw] = chosen
+                    total_emitted += len(chosen)
+
+        return per_file_results
+
+    async def _fetch_diagnostics(
+        self,
+        client: Any,
+        uri: str,
+        *,
+        pull_timeout: float,
+        push_timeout: float | None,
+        push_retries: int = 3,
+    ) -> list[dict[str, Any]]:
+        caps = getattr(client, "server_capabilities", None)
+        supports_pull = True if caps is None else bool(caps.get("diagnosticProvider"))
+        diagnostics: list[dict[str, Any]] = []
+        if supports_pull:
+            params: dict[str, Any] = {"textDocument": {"uri": uri}}
+            result_ids = getattr(client, "_diagnostic_result_ids", None)
+            if isinstance(result_ids, dict) and uri in result_ids:
+                params["previousResultId"] = result_ids[uri]
+            try:
+                result = await client.request(
+                    "textDocument/diagnostic", params, timeout=max(pull_timeout, 0.05)
+                )
+                if isinstance(result, dict):
+                    result_id = result.get("resultId")
+                    if result_id is not None and isinstance(result_ids, dict):
+                        result_ids[uri] = str(result_id)
+                    pull_cache = getattr(client, "_pull_diagnostics", None)
+                    if result.get("kind") == "unchanged":
+                        if isinstance(pull_cache, dict):
+                            diagnostics = list(pull_cache.get(uri) or [])
+                    else:
+                        diagnostics = list(result.get("items") or [])
+                        if isinstance(pull_cache, dict):
+                            pull_cache[uri] = list(diagnostics)
+                diag_events = getattr(client, "_diagnostic_events", None)
+                pushed_map = getattr(client, "_diagnostics", None)
+                if (
+                    isinstance(diag_events, dict)
+                    and isinstance(pushed_map, dict)
+                    and uri in diag_events
+                    and diag_events[uri].is_set()
+                ):
+                    pushed = list(pushed_map.get(uri) or [])
+                    if pushed:
+                        seen = {_diagnostic_key(item) for item in diagnostics}
+                        for item in pushed:
+                            key = _diagnostic_key(item)
+                            if key not in seen:
+                                seen.add(key)
+                                diagnostics.append(item)
+                return diagnostics
+            except (RuntimeError, TimeoutError):
+                pass
+        if hasattr(client, "wait_diagnostics"):
+            return list(
+                await client.wait_diagnostics(uri, timeout=push_timeout, retries=push_retries)
+            )
+        return diagnostics
 
     async def _locations(self, method: str, path: str, line: int, column: int) -> str:
         resolved, _language, client, uri = await self._document(path)
@@ -1743,43 +2850,159 @@ class LSPTools(Skill):
 
     async def _document(
         self, path: str, *, resolved: Path | None = None
-    ) -> tuple[Path, str, _LSPClient, str]:
+    ) -> tuple[Path, str, Any, str]:
         resolved = resolved or await self._authorize_path(path)
-        language = _LANGUAGES.get(resolved.suffix.lower())
+        language = language_for_path(resolved)
         if language is None:
             raise RuntimeError(f"no LSP language mapping for {resolved.suffix or resolved.name}")
-        client = await self._client(language)
+        if language in self._disabled_languages:
+            raise RuntimeError(f"LSP is disabled for {language} in Noah configuration")
+        project_root = detect_project_root(resolved, self._workspace.root, language)
+        client = await self._get_client(language, project_root)
         uri = await client.open_document(resolved, language)
         return resolved, language, client, uri
 
-    async def _client(self, language: str) -> _LSPClient:
-        command = self._command(language)
-        if command is None:
-            names = ", ".join(candidate[0] for candidate in _SERVER_CANDIDATES.get(language, ()))
-            raise RuntimeError(
-                f"no {language} language server found"
-                + (f"; install one of: {names}" if names else "")
-            )
-        client = self._clients.get(command)
-        if client is None:
-            client = _LSPClient(self._workspace.root, command, timeout=self._timeout)
-            self._clients[command] = client
-        await client.start()
+    async def _get_client(self, language: str, project_root: Path) -> Any:
+        # Preserve backwards compatibility when tests monkeypatch `tools._client` with a 1-arg mock.
+        if "_client" in self.__dict__:
+            return await self._client(language)
+        return await self._client(language, project_root=project_root)
+
+    async def _ensure_client_entry(
+        self, client_key: tuple[Path, tuple[str, ...]], server: ResolvedServer
+    ) -> _LSPClient:
+        if client_key in self._clients:
+            self._clients.move_to_end(client_key)
+            return self._clients[client_key]
+        while len(self._clients) >= self._max_clients:
+            evict_key, evict_client = self._clients.popitem(last=False)
+            self._client_languages.pop(evict_key, None)
+            warmup = self._warmup_tasks.pop(evict_key, None)
+            if warmup is not None and not warmup.done():
+                warmup.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await warmup
+            await evict_client.close()
+        client = _LSPClient(
+            server.project_root,
+            server.command,
+            timeout=self._timeout,
+            initialization_options=server.initialization_options,
+            workspace_settings=server.workspace_settings,
+            source=server.source,
+        )
+        self._clients[client_key] = client
         return client
 
-    def _command(self, language: str) -> tuple[str, ...] | None:
-        override = self._overrides.get(language)
-        if override:
-            resolved = shutil.which(override[0]) or override[0]
-            return (resolved, *override[1:])
-        for candidate in _SERVER_CANDIDATES.get(language, ()):
-            if found := shutil.which(candidate[0]):
-                return (found, *candidate[1:])
-        return None
+    async def _start_client_tracked(
+        self, client_key: tuple[Path, tuple[str, ...]], client: _LSPClient
+    ) -> None:
+        try:
+            await client.start()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            failures = self._crash_counts.get(client_key, 0) + 1
+            self._crash_counts[client_key] = failures
+            if failures >= _MAX_CONSECUTIVE_START_FAILURES:
+                self._broken_keys.add(client_key)
+                removed = self._clients.pop(client_key, None)
+                self._client_languages.pop(client_key, None)
+                if removed is not None:
+                    with contextlib.suppress(Exception):
+                        await removed.close()
+            raise
+        self._crash_counts.pop(client_key, None)
+
+    def _ensure_warmup_task(
+        self, client_key: tuple[Path, tuple[str, ...]], client: _LSPClient
+    ) -> asyncio.Task[None]:
+        existing = self._warmup_tasks.get(client_key)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _run_warmup() -> None:
+            with contextlib.suppress(Exception):
+                await self._start_client_tracked(client_key, client)
+
+        task = asyncio.create_task(_run_warmup(), name="noah-lsp-warmup")
+        self._warmup_tasks[client_key] = task
+
+        def _cleanup_done(done_task: asyncio.Task[None]) -> None:
+            if self._warmup_tasks.get(client_key) is done_task:
+                self._warmup_tasks.pop(client_key, None)
+
+        task.add_done_callback(_cleanup_done)
+        return task
+
+    async def _client(self, language: str, *, project_root: Path | None = None) -> _LSPClient:
+        canonical = normalize_language(language)
+        if canonical in self._disabled_languages:
+            raise RuntimeError(f"LSP is disabled for {canonical} in Noah configuration")
+        root = (project_root or self._workspace.root).resolve()
+        server = self._resolve_server(canonical, root)
+        if server is None:
+            candidates = server_candidates_for_language(canonical, root)
+            names = ", ".join(cand.command[0] for cand in candidates)
+            hint = install_hint_for_language(canonical, root)
+            suffix = f"; install one of: {names}" if names else ""
+            if hint:
+                suffix += f" ({hint})"
+            raise RuntimeError(f"no {canonical} language server found{suffix}")
+        client_key = (server.project_root, server.command)
+        if client_key in self._broken_keys:
+            raise RuntimeError(
+                f"language server disabled after repeated crashes: {' '.join(server.command)}"
+            )
+        client = await self._ensure_client_entry(client_key, server)
+        self._client_languages.setdefault(client_key, set()).add(canonical)
+        await self._start_client_tracked(client_key, client)
+        return client
+
+    def _resolve_server(self, language: str, project_root: Path) -> ResolvedServer | None:
+        canonical = normalize_language(language)
+        if canonical in self._disabled_languages:
+            return None
+        root = project_root.resolve()
+        # Preserve backwards compatibility when tests monkeypatch `tools._command` with a 1-arg mock.
+        if "_command" in self.__dict__:
+            cmd = self._command(canonical)
+            if cmd is None:
+                return None
+            return ResolvedServer(
+                language=canonical,
+                command=tuple(cmd),
+                project_root=root,
+                source="override",
+            )
+        missing_key = (root, canonical)
+        if missing_key in self._missing_keys:
+            return None
+        resolved = resolve_server_command(
+            canonical,
+            root,
+            self._workspace.root,
+            overrides=self._overrides,
+            use_project_binaries=self._use_project_binaries,
+        )
+        if resolved is None:
+            self._missing_keys.add(missing_key)
+        return resolved
+
+    def _command(self, language: str, project_root: Path | None = None) -> tuple[str, ...] | None:
+        root = (project_root or self._workspace.root).resolve()
+        resolved = resolve_server_command(
+            language,
+            root,
+            self._workspace.root,
+            overrides=self._overrides,
+            use_project_binaries=self._use_project_binaries,
+        )
+        return resolved.command if resolved is not None else None
 
     async def _cached_request(
         self,
-        client: _LSPClient,
+        client: Any,
         method: str,
         path: Path,
         params: dict[str, Any],
@@ -1788,8 +3011,9 @@ class LSPTools(Skill):
     ) -> Any:
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_size)
+        client_id = f"{getattr(client, 'root', '')}::{' '.join(client.command)}"
         key = (
-            " ".join(client.command),
+            client_id,
             method,
             self._workspace_revision,
             stamp,
@@ -1923,7 +3147,15 @@ class LSPTools(Skill):
 
     @hidden
     async def close(self) -> None:
-        await asyncio.gather(
-            *(client.close() for client in self._clients.values()), return_exceptions=True
-        )
+        warmups = list(self._warmup_tasks.values())
+        self._warmup_tasks.clear()
+        for task in warmups:
+            if not task.done():
+                task.cancel()
+        if warmups:
+            await asyncio.gather(*warmups, return_exceptions=True)
+        clients = list(self._clients.values())
         self._clients.clear()
+        self._client_languages.clear()
+        if clients:
+            await asyncio.gather(*(client.close() for client in clients), return_exceptions=True)

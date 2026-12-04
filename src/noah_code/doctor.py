@@ -827,6 +827,147 @@ def _check_daemon(daemon_status_fn: Callable[[], Any] | None) -> DoctorCheck:
     )
 
 
+def _check_lsp(
+    workspace_root: Path | None,
+    loaded_config: Any | None = None,
+    *,
+    samples: Mapping[str, tuple[int, Path]] | None = None,
+) -> DoctorCheck:
+    """Fast, zero-subprocess LSP availability check using stdlib-only ``lsp_catalog``."""
+
+    t0 = time.perf_counter()
+    if workspace_root is None:
+        return DoctorCheck(
+            name="lsp",
+            status="warn",
+            summary="skipped (workspace check failed)",
+            duration_ms=(time.perf_counter() - t0) * 1000,
+        )
+
+    from noah_code.lsp_catalog import (
+        detect_project_root,
+        detect_workspace_language_samples,
+        install_hint_for_language,
+        language_family,
+        normalize_language,
+        resolve_server_command,
+    )
+
+    lsp_cfg = getattr(loaded_config, "lsp", None) if loaded_config is not None else None
+    if lsp_cfg is not None and not bool(getattr(lsp_cfg, "enabled", True)):
+        return DoctorCheck(
+            name="lsp",
+            status="ok",
+            summary="disabled in configuration",
+            duration_ms=(time.perf_counter() - t0) * 1000,
+        )
+
+    detected = (
+        samples
+        if samples is not None
+        else detect_workspace_language_samples(workspace_root, max_files=2000)
+    )
+    if not detected:
+        return DoctorCheck(
+            name="lsp",
+            status="ok",
+            summary="no supported source languages detected",
+            duration_ms=(time.perf_counter() - t0) * 1000,
+        )
+
+    overrides = getattr(lsp_cfg, "servers", None) if lsp_cfg is not None else None
+    use_project_binaries = (
+        bool(getattr(lsp_cfg, "use_project_binaries", True)) if lsp_cfg is not None else True
+    )
+    disabled_langs = {
+        normalize_language(str(item))
+        for item in (getattr(lsp_cfg, "disabled_languages", None) or ())
+        if str(item).strip()
+    }
+
+    auxiliary_data_langs = frozenset({"json", "jsonc", "yaml", "toml"})
+    has_primary_languages = any(
+        normalize_language(lang) not in auxiliary_data_langs for lang in detected
+    )
+
+    ready: list[str] = []
+    missing: list[tuple[str, str]] = []
+    disabled_seen: list[str] = []
+    seen_families: set[str] = set()
+
+    for language, (_count, sample_file) in detected.items():
+        fam = language_family(language)
+        if fam in seen_families:
+            continue
+        seen_families.add(fam)
+        canonical = normalize_language(language)
+        if canonical in disabled_langs:
+            disabled_seen.append(fam)
+            continue
+        proj_root = detect_project_root(sample_file, workspace_root, language)
+        resolved = resolve_server_command(
+            language,
+            proj_root,
+            workspace_root,
+            overrides=overrides,
+            use_project_binaries=use_project_binaries,
+        )
+        if resolved is not None:
+            exe_name = Path(resolved.command[0]).name
+            ready.append(f"{fam} ({exe_name} via {resolved.source})")
+        elif not has_primary_languages or canonical not in auxiliary_data_langs:
+            hint = install_hint_for_language(language, proj_root)
+            missing.append((fam, hint))
+
+    elapsed = (time.perf_counter() - t0) * 1000
+    if not missing:
+        if not ready:
+            return DoctorCheck(
+                name="lsp",
+                status="ok",
+                summary=f"all detected languages disabled ({', '.join(disabled_seen[:6])})",
+                duration_ms=elapsed,
+            )
+        shown = ", ".join(ready[:6])
+        extra = f" (+{len(ready) - 6} more)" if len(ready) > 6 else ""
+        return DoctorCheck(
+            name="lsp",
+            status="ok",
+            summary=f"{len(ready)} ready: {shown}{extra}",
+            duration_ms=elapsed,
+        )
+
+    missing_names = [fam for fam, _hint in missing]
+    missing_shown = ", ".join(missing_names[:6])
+    missing_extra = f" (+{len(missing_names) - 6} more)" if len(missing_names) > 6 else ""
+    if ready:
+        summary = f"{len(ready)} ready, {len(missing)} missing: {missing_shown}{missing_extra}"
+        detail = "ready: " + ", ".join(ready[:8])
+    else:
+        summary = f"{len(missing)} language server(s) missing: {missing_shown}{missing_extra}"
+        detail = None
+
+    fix_parts: list[str] = []
+    seen_hints: set[str] = set()
+    for fam, hint in missing:
+        if not hint or hint in seen_hints:
+            continue
+        seen_hints.add(hint)
+        fix_parts.append(f"{fam}: {hint}")
+        if len(fix_parts) >= 4:
+            break
+    fix = "; ".join(fix_parts) if fix_parts else None
+
+    return DoctorCheck(
+        name="lsp",
+        status="warn",
+        summary=summary,
+        detail=detail,
+        fix=fix,
+        duration_ms=elapsed,
+    )
+
+
 def _check_llm_client(config: Any) -> DoctorCheck:
     t0 = time.perf_counter()
     try:
@@ -871,7 +1012,7 @@ def run_doctor(
     auth_check, stored_providers = _check_auth_file()
     workspace_check, workspace_root = _check_workspace(workspace_path)
 
-    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="noah-doctor") as pool:
+    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="noah-doctor") as pool:
         install_future: Future[DoctorCheck] = pool.submit(_check_install)
         git_future: Future[DoctorCheck] = pool.submit(_check_git, workspace_root)
         ripgrep_future: Future[DoctorCheck] = pool.submit(_check_ripgrep)
@@ -887,6 +1028,13 @@ def run_doctor(
             _check_github, workspace_root, deep=deep
         )
         daemon_future: Future[DoctorCheck] = pool.submit(_check_daemon, daemon_status_fn)
+        lsp_samples_future: Future[dict[str, tuple[int, Path]]] | None = None
+        if workspace_root is not None:
+            from noah_code.lsp_catalog import detect_workspace_language_samples
+
+            lsp_samples_future = pool.submit(
+                detect_workspace_language_samples, workspace_root, max_files=2000
+            )
 
         install_check = install_future.result()
         git_check = git_future.result()
@@ -896,6 +1044,9 @@ def run_doctor(
         textual_check = textual_future.result()
         github_check = github_future.result()
         daemon_check = daemon_future.result()
+        lsp_samples = lsp_samples_future.result() if lsp_samples_future is not None else None
+
+    lsp_check = _check_lsp(workspace_root, loaded_config, samples=lsp_samples)
 
     checks: list[DoctorCheck] = [
         python_check,
@@ -910,6 +1061,7 @@ def run_doctor(
         textual_check,
         github_check,
         daemon_check,
+        lsp_check,
     ]
 
     if deep:

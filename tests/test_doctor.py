@@ -79,6 +79,7 @@ print(json.dumps({{
         "textual",
         "github",
         "daemon",
+        "lsp",
     ):
         assert expected in payload["names"]
     assert "llm" not in payload["names"]
@@ -370,3 +371,58 @@ def test_run_doctor_executes_slow_checks_in_parallel(
     assert report.ok is True
     # 4 checks x 80ms = 320ms serial; in parallel should finish well under 220ms.
     assert elapsed < 0.25
+
+
+def test_doctor_lsp_check_reports_ready_missing_disabled_and_is_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_provider_env(monkeypatch)
+    monkeypatch.setenv("GH_TOKEN", "gh-token")
+    fake_home = tmp_path / "home"
+    fake_path = tmp_path / "empty_bin"
+    fake_path.mkdir()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", str(fake_path))
+    monkeypatch.delenv("GOPATH", raising=False)
+
+    # 1. Empty workspace -> ok
+    empty_check = doctor._check_lsp(ws, None)
+    assert empty_check.status == "ok"
+    assert "no supported" in empty_check.summary
+
+    # 2. Disabled in configuration -> ok
+    disabled_cfg = SimpleNamespace(lsp=SimpleNamespace(enabled=False))
+    disabled_check = doctor._check_lsp(ws, disabled_cfg)
+    assert disabled_check.status == "ok"
+    assert "disabled" in disabled_check.summary
+
+    # 3. Project-local binary ready -> ok
+    web = ws / "apps" / "web"
+    web.mkdir(parents=True)
+    (web / "tsconfig.json").write_text("{}\n")
+    (web / "index.ts").write_text("export const ok = true;\n")
+    vtsls = web / "node_modules" / ".bin" / "vtsls"
+    vtsls.parent.mkdir(parents=True)
+    vtsls.write_text("#!/bin/sh\nexit 0\n")
+    vtsls.chmod(0o755)
+
+    # Ensure zero subprocesses are invoked by _check_lsp.
+    def _forbid_subprocess(*_args, **_kwargs):
+        raise AssertionError("_check_lsp must never spawn subprocesses")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+
+    ready_check = doctor._check_lsp(ws, None)
+    assert ready_check.status == "ok"
+    assert "vtsls via project" in ready_check.summary
+
+    # 4. Mixed ready + missing -> warn (never fail) with install hint
+    (ws / "main.zig").write_text("pub fn main() void {}\n")
+    mixed_check = doctor._check_lsp(ws, None)
+    assert mixed_check.status == "warn"
+    assert "zig" in mixed_check.summary
+    assert mixed_check.detail is not None and "vtsls via project" in mixed_check.detail
+    assert mixed_check.fix is not None and "zls" in mixed_check.fix
+    assert mixed_check.duration_ms < 50.0

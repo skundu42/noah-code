@@ -180,6 +180,11 @@ class LSPConfig(BaseModel):
     timeout_seconds: float = Field(default=5.0, gt=0, le=30)
     max_symbols: int = Field(default=300, ge=20, le=5000)
     servers: dict[str, list[str]] = Field(default_factory=dict)
+    post_edit_diagnostics: bool = True
+    post_edit_timeout_seconds: float = Field(default=1.5, gt=0, le=15.0)
+    use_project_binaries: bool = True
+    max_clients: int = Field(default=12, ge=1, le=64)
+    disabled_languages: list[str] = Field(default_factory=list)
 
 
 class ProcessConfig(BaseModel):
