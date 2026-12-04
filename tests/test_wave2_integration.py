@@ -42,6 +42,7 @@ from noah_code.ui.modals import (
 from noah_code.ui.model_picker import QuickModelPickerModal
 from noah_code.ui.palette import CommandPaletteModal
 from noah_code.ui.textual_app import (
+    MODEL_STREAM_FLUSH_SECONDS,
     ComposerTextArea,
     NoahCodeApp,
     RepositorySnapshot,
@@ -423,7 +424,7 @@ async def test_rich_transcript_inline_diffs_reasoning_code_headers_find_and_acti
                 meta={"phase": "tool_progress", "call_id": "s1"},
             )
         )
-        await pilot.pause()
+        await pilot.pause(MODEL_STREAM_FLUSH_SECONDS + 0.05)
         assert "Inspecting architecture first." not in app._model_preview
         assert "Final answer text." in app._model_preview
         preview_rendered = _rendered_text(app.query_one("#model-stream-preview", Static).content)
