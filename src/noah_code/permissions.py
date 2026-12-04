@@ -696,6 +696,35 @@ class PermissionEngine:
         return program in _READ_ONLY_PROGRAMS
 
     @staticmethod
+    def is_safe_verification_chain(command: str) -> bool:
+        """Return True for narrow ``&&`` verification chains safe in ``auto`` mode.
+
+        Wired only into ``is_uncertain_shell()`` — never ``is_readonly_command()``
+        — so ``plan`` mode still denies every test/check chain and interactive
+        ``normal`` mode still asks.
+        """
+        if _has_ambiguous_shell_expansion(command) or _is_redirecting(command):
+            return False
+        segments = _split_safe_and_chain(command)
+        if segments is None:
+            return False
+        saw_verification = False
+        for segment in segments:
+            try:
+                seg_tokens = shlex.split(segment)
+            except ValueError:
+                return False
+            if not seg_tokens:
+                return False
+            if _is_safe_workspace_cd(segment, seg_tokens):
+                continue
+            if _is_safe_verification_segment(seg_tokens):
+                saw_verification = True
+                continue
+            return False
+        return saw_verification
+
+    @staticmethod
     def is_uncertain_shell(command: str) -> bool:
         if _has_ambiguous_shell_expansion(command) or _is_redirecting(command):
             return True
@@ -704,7 +733,7 @@ class PermissionEngine:
             # A read-only pipeline is not uncertain; anything else is.
             return not all(PermissionEngine.is_readonly_command(seg) for seg in segments)
         if _is_compound(command):
-            return True
+            return not PermissionEngine.is_safe_verification_chain(command)
         try:
             tokens = shlex.split(command)
         except ValueError:
@@ -1346,7 +1375,21 @@ _PYTHON_INTERPRETER_NAME = re.compile(r"(?:pythonw?|pypy)(?:\d+(?:\.\d+)*)?t?")
 _AUTO_INTERPRETER_NAME = re.compile(
     r"(?:pythonw?|pypy)(?:\d+(?:\.\d+)*)?t?|node(?:js)?|bun|deno|tsx|ts-node|perl|ruby|php|lua(?:jit|\d+(?:\.\d+)*)?|(?:ba|z|k|da)?sh"
 )
-_SAFE_PYTHON_UNITTEST_FLAGS = re.compile(r"-[BIq]+")
+_SAFE_PYTHON_UNITTEST_FLAGS = re.compile(r"-[BIqsuEO]+")
+_SAFE_PYTHON_CHECK_MODULES = frozenset(
+    {
+        "unittest",
+        "pytest",
+        "mypy",
+        "ruff",
+        "pyright",
+        "basedpyright",
+        "ty",
+        "flake8",
+        "py_compile",
+        "compileall",
+    }
+)
 _SAFE_UV_RUN_FLAGS = frozenset(
     {
         "--no-sync",
@@ -1360,8 +1403,110 @@ _SAFE_UV_RUN_FLAGS = frozenset(
         "--no-dev",
         "--only-dev",
         "--no-config",
+        "--all-extras",
+        "--all-groups",
     }
 )
+_SAFE_NODE_TEST_BOOL_FLAGS = frozenset(
+    {
+        "--test",
+        "--test-only",
+        "--test-force-exit",
+        "--experimental-strip-types",
+        "--no-warnings",
+        "--enable-source-maps",
+    }
+)
+_SAFE_NODE_TEST_VALUE_FLAGS = frozenset(
+    {
+        "--test-name-pattern",
+        "--test-skip-pattern",
+        "--test-concurrency",
+        "--test-timeout",
+        "--test-shard",
+    }
+)
+_SAFE_NODE_TEST_REPORTERS = frozenset({"spec", "tap", "dot", "junit", "lcov"})
+_SAFE_BUN_SCRIPTS = frozenset(
+    {"test", "check", "lint", "typecheck", "build", "format:check", "fmt:check", "verify"}
+)
+_BUN_UNSAFE_FLAGS = frozenset(
+    {"--preload", "-r", "--env-file", "-e", "--eval", "-p", "--print", "-c", "--config", "--cwd"}
+)
+_DENO_UNSAFE_FLAGS = frozenset({"--env-file", "--preload", "--eval", "-e"})
+_DENO_UNSAFE_SCHEMES = ("http://", "https://", "data:", "npm:", "jsr:", "file:")
+_SAFE_PYTHON_DIRECT_VERIFIERS = frozenset(
+    {"pytest", "mypy", "pyright", "basedpyright", "flake8", "tox", "nox"}
+)
+_SAFE_JS_DIRECT_VERIFIERS = frozenset(
+    {"vitest", "jest", "tsc", "eslint", "oxlint", "mocha", "svelte-check", "vue-tsc"}
+)
+_SAFE_JS_PACKAGE_SCRIPTS = frozenset(
+    {"test", "lint", "typecheck", "check", "build", "format:check", "fmt:check", "verify"}
+)
+_JS_PACKAGE_UNSAFE_FLAGS = frozenset(
+    {"--prefix", "--cwd", "--dir", "-C", "--userconfig", "--globalconfig", "--script-shell"}
+)
+_GO_UNSAFE_FLAGS = frozenset({"-exec", "--exec", "-toolexec", "--toolexec"})
+_RAKE_UNSAFE_FLAGS = frozenset(
+    {
+        "-f",
+        "--rakefile",
+        "-e",
+        "--execute",
+        "-E",
+        "--execute-continue",
+        "-r",
+        "--require",
+        "-I",
+        "--libdir",
+        "-R",
+        "--rakelibdir",
+        "-C",
+        "--directory",
+        "-g",
+        "--system",
+    }
+)
+_SAFE_MVN_GOALS = frozenset({"test", "verify", "compile", "test-compile", "check"})
+_MVN_UNSAFE_FLAGS = frozenset(
+    {"-f", "--file", "-s", "--settings", "-gs", "--global-settings", "-t", "--toolchains"}
+)
+_MVN_VALUE_FLAGS = frozenset(
+    {"-pl", "--projects", "-P", "--activate-profiles", "-T", "--threads", "-rf", "--resume-from"}
+)
+_SAFE_GRADLE_TASKS = frozenset({"test", "check", "build"})
+_GRADLE_UNSAFE_FLAGS = frozenset(
+    {
+        "-I",
+        "--init-script",
+        "-b",
+        "--build-file",
+        "-c",
+        "--settings-file",
+        "-p",
+        "--project-dir",
+        "-g",
+        "--gradle-user-home",
+    }
+)
+_SAFE_COMPOSER_SCRIPTS = frozenset({"test", "lint", "analyse", "check", "validate"})
+_SAFE_MAKE_TARGETS = frozenset({"test", "check", "lint", "build"})
+_SAFE_MAKE_FLAGS = frozenset(
+    {
+        "-s",
+        "--silent",
+        "--quiet",
+        "-k",
+        "--keep-going",
+        "-n",
+        "--just-print",
+        "--dry-run",
+        "-B",
+        "--always-make",
+    }
+)
+_SAFE_MAKE_JOBS_RE = re.compile(r"-j\d+")
 _INERT_INTERPRETER_FLAGS = frozenset({"-v", "-V", "-VV", "--version"})
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", re.DOTALL)
 _ENV_OPTIONS_WITH_VALUE = frozenset({"-u", "--unset", "-C", "--chdir"})
@@ -1487,7 +1632,7 @@ def _effective_shell_tokens(tokens: list[str]) -> list[str]:
     return result
 
 
-def _is_safe_python_unittest(program_name: str, remaining: list[str]) -> bool:
+def _is_safe_python_check(program_name: str, remaining: list[str]) -> bool:
     if _PYTHON_INTERPRETER_NAME.fullmatch(program_name) is None:
         return False
     idx = 0
@@ -1496,8 +1641,603 @@ def _is_safe_python_unittest(program_name: str, remaining: list[str]) -> bool:
     return (
         len(remaining) >= idx + 2
         and remaining[idx] == "-m"
-        and remaining[idx + 1] == "unittest"
+        and remaining[idx + 1] in _SAFE_PYTHON_CHECK_MODULES
     )
+
+
+def _is_safe_node_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name not in {"node", "nodejs"} or not remaining:
+        return False
+    if remaining[0] in {"--check", "-c"}:
+        rest = remaining[1:]
+        if rest and rest[0] == "--":
+            files = rest[1:]
+            return bool(files) and all(bool(item) for item in files)
+        return bool(rest) and all(bool(item) and not item.startswith("-") for item in rest)
+
+    saw_test = False
+    saw_positional = False
+    idx = 0
+    while idx < len(remaining):
+        tok = remaining[idx]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            if tok == "--test":
+                if saw_positional:
+                    return False
+                saw_test = True
+                idx += 1
+                continue
+            if tok in _SAFE_NODE_TEST_BOOL_FLAGS:
+                idx += 1
+                continue
+            if "=" in tok:
+                flag, value = tok.split("=", 1)
+                if flag == "--test-reporter":
+                    if value not in _SAFE_NODE_TEST_REPORTERS:
+                        return False
+                    idx += 1
+                    continue
+                if flag in _SAFE_NODE_TEST_VALUE_FLAGS and value:
+                    idx += 1
+                    continue
+                return False
+            if tok == "--test-reporter":
+                if idx + 1 >= len(remaining) or remaining[idx + 1] not in _SAFE_NODE_TEST_REPORTERS:
+                    return False
+                idx += 2
+                continue
+            if tok in _SAFE_NODE_TEST_VALUE_FLAGS:
+                if idx + 1 >= len(remaining) or remaining[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+                continue
+            return False
+        saw_positional = True
+        idx += 1
+    return saw_test
+
+
+def _is_safe_bun_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name != "bun" or not remaining:
+        return False
+    for tok in remaining:
+        flag = tok.split("=", 1)[0]
+        if flag in _BUN_UNSAFE_FLAGS or (
+            tok.startswith(("-r", "-e", "-p", "-c")) and not tok.startswith("--")
+        ):
+            return False
+    head = remaining[0]
+    if head == "run":
+        idx = 1
+        while idx < len(remaining) and remaining[idx] in {"--silent", "--bun"}:
+            idx += 1
+        if idx >= len(remaining):
+            return False
+        script = remaining[idx]
+        return "/" not in script and "." not in script and script in _SAFE_BUN_SCRIPTS
+    return "/" not in head and "." not in head and head in _SAFE_BUN_SCRIPTS
+
+
+def _is_safe_deno_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name != "deno" or not remaining:
+        return False
+    sub = remaining[0]
+    if sub not in {"test", "check", "lint", "fmt"}:
+        return False
+    saw_fmt_check = False
+    before_dd = True
+    for tok in remaining[1:]:
+        if tok == "--":
+            before_dd = False
+            continue
+        flag = tok.split("=", 1)[0]
+        if flag in _DENO_UNSAFE_FLAGS or (tok.startswith("-e") and not tok.startswith("--")):
+            return False
+        candidates = [tok]
+        if "=" in tok:
+            candidates.append(tok.split("=", 1)[1])
+        if any(c.lower().startswith(_DENO_UNSAFE_SCHEMES) for c in candidates):
+            return False
+        if before_dd and tok == "--check":
+            saw_fmt_check = True
+    return sub != "fmt" or saw_fmt_check
+
+
+def _is_safe_ruby_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name != "ruby" or len(remaining) < 2:
+        return False
+    saw_check = False
+    idx = 0
+    while idx < len(remaining) and remaining[idx] in {"-c", "-cw", "-wc", "-w"}:
+        if "c" in remaining[idx]:
+            saw_check = True
+        idx += 1
+    if not saw_check or idx >= len(remaining):
+        return False
+    if remaining[idx] == "--":
+        files = remaining[idx + 1 :]
+        return bool(files) and all(bool(item) for item in files)
+    files = remaining[idx:]
+    return bool(files) and all(bool(item) and not item.startswith("-") for item in files)
+
+
+def _is_safe_php_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name != "php" or len(remaining) < 2:
+        return False
+    saw_lint = False
+    idx = 0
+    while idx < len(remaining) and remaining[idx] in {"-n", "-l", "--syntax-check"}:
+        if remaining[idx] in {"-l", "--syntax-check"}:
+            saw_lint = True
+        idx += 1
+    if not saw_lint or idx >= len(remaining):
+        return False
+    if remaining[idx] == "--":
+        files = remaining[idx + 1 :]
+        return len(files) == 1 and bool(files[0])
+    files = remaining[idx:]
+    return len(files) == 1 and bool(files[0]) and not files[0].startswith("-")
+
+
+def _is_safe_shell_syntax_check(program_name: str, remaining: list[str]) -> bool:
+    if program_name not in {"sh", "bash", "zsh", "dash"} or len(remaining) < 2:
+        return False
+    if remaining[0] != "-n":
+        return False
+    files = remaining[1:]
+    if files[0] == "--":
+        files = files[1:]
+        return bool(files) and all(bool(item) for item in files)
+    return all(bool(item) and not item.startswith(("-", "+")) for item in files)
+
+
+def _split_safe_and_chain(command: str) -> list[str] | None:
+    """Split ONLY on unquoted ``&&`` (2..8 segments); reject all other shell syntax."""
+    if "\n" in command or "\r" in command:
+        return None
+    segments: list[str] = []
+    current: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single:
+            if i + 1 >= n:
+                return None
+            current.append(command[i : i + 2])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            current.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            current.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if command.startswith("&&", i):
+                if i + 2 < n and command[i + 2] == "&":
+                    return None
+                seg = "".join(current).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                current = []
+                i += 2
+                continue
+            if not ch.isdigit() or i == 0 or command[i - 1].isspace():
+                match = _DEVNULL_REDIRECT.match(command, i)
+                if match is not None:
+                    current.append(" ")
+                    i = match.end()
+                    continue
+            if ch == "#" and (i == 0 or command[i - 1].isspace()):
+                return None
+            if ch in {"|", ";", "&", "(", ")", "{", "}", "`", "$", "<", ">"}:
+                return None
+        current.append(ch)
+        i += 1
+    if in_single or in_double:
+        return None
+    tail = "".join(current).strip()
+    if not tail:
+        return None
+    segments.append(tail)
+    if not (2 <= len(segments) <= 8):
+        return None
+    return segments
+
+
+def _is_safe_workspace_cd(raw_segment: str, tokens: list[str]) -> bool:
+    """Allow only literal unqualified ``cd [--] <relative-workspace-path>``."""
+    stripped = raw_segment.strip()
+    if not stripped or not tokens:
+        return False
+    source_program = stripped.split(None, 1)[0]
+    if source_program != "cd" or tokens[0] != "cd":
+        return False
+    if len(tokens) == 2:
+        target = tokens[1]
+        if target.startswith("-"):
+            return False
+    elif len(tokens) == 3 and tokens[1] == "--":
+        target = tokens[2]
+    else:
+        return False
+    if not target or target == "-":
+        return False
+    if target.startswith(("~", "/", "\\")) or _WINDOWS_DRIVE_PATH.match(target):
+        return False
+    if "$" in target or "`" in target or any(meta in target for meta in _GLOB_META):
+        return False
+    if ".." in Path(target).parts or ".." in target.replace("\\", "/").split("/"):
+        return False
+    return not (is_secret_path(target) or _is_secret_shell_token(target))
+
+
+def _safe_verification_program(exe: str) -> str | None:
+    """Return normalized tool name for unqualified binaries or standard local wrappers."""
+    if not exe or "\\" in exe or ".." in Path(exe).parts:
+        return None
+    if "/" not in exe:
+        return exe.lower().removesuffix(".exe")
+    normalized = exe[2:] if exe.startswith("./") else exe
+    if normalized in {"gradlew", "mvnw"}:
+        return normalized
+    parts = normalized.split("/")
+    if len(parts) == 3 and parts[0] in {".venv", "venv"} and parts[1] == "bin" and parts[2]:
+        return parts[2].lower().removesuffix(".exe")
+    if len(parts) == 3 and parts[0] == "node_modules" and parts[1] == ".bin" and parts[2]:
+        return parts[2].lower().removesuffix(".exe")
+    if (
+        len(parts) == 3
+        and parts[0] == "vendor"
+        and parts[1] == "bin"
+        and parts[2].lower() in {"phpunit", "phpstan", "psalm"}
+    ):
+        return parts[2].lower()
+    return None
+
+
+def _has_flag_before_dd(args: list[str], flags: frozenset[str]) -> bool:
+    for tok in args:
+        if tok == "--":
+            return False
+        if tok in flags:
+            return True
+    return False
+
+
+def _is_safe_js_check_tool(program: str, args: list[str]) -> bool:
+    if program in _SAFE_JS_DIRECT_VERIFIERS:
+        return True
+    if program == "biome":
+        return (
+            bool(args)
+            and args[0] in {"check", "lint", "ci", "format"}
+            and not any(a.split("=", 1)[0] in {"--write", "--unsafe"} for a in args)
+        )
+    if program == "prettier":
+        return _has_flag_before_dd(
+            args, frozenset({"--check", "-c", "--list-different", "-l"})
+        ) and not any(a.split("=", 1)[0] in {"--write", "-w"} for a in args)
+    if program == "playwright":
+        return bool(args) and args[0] == "test"
+    if program == "astro":
+        return bool(args) and args[0] in {"check", "build"}
+    return False
+
+
+def _is_safe_mvn_args(args: list[str]) -> bool:
+    saw_goal = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0]
+            if flag in _MVN_UNSAFE_FLAGS or (
+                not tok.startswith("--") and tok.startswith(("-f", "-s"))
+            ):
+                return False
+            if flag in _MVN_VALUE_FLAGS and "=" not in tok:
+                if idx + 1 >= len(args):
+                    return False
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok not in _SAFE_MVN_GOALS:
+            return False
+        saw_goal = True
+        idx += 1
+    return saw_goal
+
+
+def _is_safe_gradle_args(args: list[str]) -> bool:
+    saw_task = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0]
+            if flag in _GRADLE_UNSAFE_FLAGS or (
+                not tok.startswith("--") and tok.startswith(("-I", "-b", "-c", "-p", "-g"))
+            ):
+                return False
+            if flag == "--tests" and "=" not in tok:
+                if idx + 1 >= len(args):
+                    return False
+                idx += 2
+                continue
+            idx += 1
+            continue
+        task = tok.rsplit(":", 1)[-1]
+        if task not in _SAFE_GRADLE_TASKS and not task.startswith("compile"):
+            return False
+        saw_task = True
+        idx += 1
+    return saw_task
+
+
+def _is_safe_rake_test_args(extra: list[str]) -> bool:
+    for tok in extra:
+        if tok == "--":
+            return False
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0]
+            if flag in _RAKE_UNSAFE_FLAGS or (
+                not tok.startswith("--")
+                and tok.startswith(("-f", "-e", "-E", "-r", "-I", "-R", "-C", "-g"))
+            ):
+                return False
+            continue
+        if "=" in tok and tok.split("=", 1)[0] in {"TEST", "TESTOPTS"}:
+            continue
+        return False
+    return True
+
+
+def _is_safe_make_args(args: list[str]) -> bool:
+    saw_target = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if "=" in tok:
+            return False
+        if tok.startswith("-"):
+            if tok in _SAFE_MAKE_FLAGS or _SAFE_MAKE_JOBS_RE.fullmatch(tok):
+                idx += 1
+                continue
+            if tok in {"-j", "--jobs"}:
+                if idx + 1 < len(args) and args[idx + 1].isdigit():
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            return False
+        if tok not in _SAFE_MAKE_TARGETS:
+            return False
+        saw_target = True
+        idx += 1
+    return saw_target
+
+
+def _is_safe_verification_segment(tokens: list[str], *, _depth: int = 0) -> bool:
+    if _depth > 3 or not tokens:
+        return False
+    if _contains_executing_interpreter(tokens):
+        return False
+    idx = 0
+    while idx < len(tokens) and _SHELL_ASSIGNMENT.fullmatch(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    exe = tokens[idx]
+    args = tokens[idx + 1 :]
+    program = _safe_verification_program(exe)
+    if program is None:
+        return False
+
+    # Python runners & wrappers.
+    if program in _SAFE_PYTHON_DIRECT_VERIFIERS:
+        return True
+    if program == "ruff":
+        for i, tok in enumerate(args):
+            if tok.startswith("-"):
+                continue
+            return tok == "check" or (
+                tok == "format" and _has_flag_before_dd(args[i + 1 :], frozenset({"--check"}))
+            )
+        return False
+    if program == "ty":
+        for tok in args:
+            if tok.startswith("-"):
+                continue
+            return tok == "check"
+        return False
+    if _PYTHON_INTERPRETER_NAME.fullmatch(program) is not None:
+        return _is_safe_python_check(program, args)
+    if program == "uv":
+        run_idx = 0
+        while run_idx < len(args) and args[run_idx] in _SAFE_UV_RUN_FLAGS:
+            run_idx += 1
+        if run_idx >= len(args) or args[run_idx] != "run":
+            return False
+        inner = args[run_idx + 1 :]
+        u = 0
+        while u < len(inner) and inner[u] in _SAFE_UV_RUN_FLAGS:
+            u += 1
+        if u < len(inner) and inner[u] == "--":
+            u += 1
+        elif u < len(inner) and inner[u].startswith("-"):
+            return False
+        return _is_safe_verification_segment(inner[u:], _depth=_depth + 1)
+    if program in {"poetry", "pdm", "hatch"}:
+        r = 0
+        while r < len(args) and args[r] in {"-q", "--quiet"}:
+            r += 1
+        if r >= len(args) or args[r] != "run":
+            return False
+        inner = args[r + 1 :]
+        u = 0
+        while u < len(inner) and inner[u] in {"-q", "--quiet"}:
+            u += 1
+        if u < len(inner) and inner[u] == "--":
+            u += 1
+        elif u < len(inner) and inner[u].startswith("-"):
+            return False
+        return _is_safe_verification_segment(inner[u:], _depth=_depth + 1)
+
+    # JS / TS runners & package managers.
+    if program in {"npm", "pnpm", "yarn"}:
+        for tok in args:
+            if tok == "--":
+                break
+            flag = tok.split("=", 1)[0]
+            if flag in _JS_PACKAGE_UNSAFE_FLAGS or (
+                tok.startswith("-C") and not tok.startswith("--")
+            ):
+                return False
+        p = 0
+        while p < len(args) and args[p] in {"--silent", "-s"}:
+            p += 1
+        if p >= len(args):
+            return False
+        if args[p] == "run":
+            p += 1
+            while p < len(args) and args[p] in {"--silent", "-s", "--if-present"}:
+                p += 1
+            return p < len(args) and args[p] in _SAFE_JS_PACKAGE_SCRIPTS
+        if program == "npm":
+            return args[p] == "test"
+        return args[p] in _SAFE_JS_PACKAGE_SCRIPTS
+    if program == "bun":
+        return _is_safe_bun_check(program, args)
+    if program == "deno":
+        return _is_safe_deno_check(program, args)
+    if program in {"node", "nodejs"}:
+        return _is_safe_node_check(program, args)
+    if program in {"npx", "bunx"}:
+        safe_exec_flags = (
+            {"--no-install", "--no", "-q", "--quiet"}
+            if program == "npx"
+            else {"--bun", "--no-install", "-q", "--quiet"}
+        )
+        p = 0
+        while p < len(args) and args[p] in safe_exec_flags:
+            p += 1
+        if p >= len(args) or args[p].startswith("-"):
+            return False
+        tool_exe = args[p]
+        if "/" in tool_exe or "\\" in tool_exe:
+            return False
+        return _is_safe_js_check_tool(tool_exe.lower(), args[p + 1 :])
+    if _is_safe_js_check_tool(program, args):
+        return True
+
+    # Systems / JVM / Ruby / PHP / Elixir / Gleam / CMake / Make / Shell syntax.
+    if program == "cargo":
+        if not args:
+            return False
+        if any(tok.split("=", 1)[0] == "--config" for tok in args):
+            return False
+        sub = args[0]
+        if sub in {"test", "check", "clippy", "build", "nextest", "doc"}:
+            return True
+        return sub == "fmt" and _has_flag_before_dd(args[1:], frozenset({"--check"}))
+    if program == "go":
+        if not args or args[0] not in {"test", "vet", "build"}:
+            return False
+        return not any(tok.split("=", 1)[0] in _GO_UNSAFE_FLAGS for tok in args[1:])
+    if program == "gofmt":
+        saw_check_flag = False
+        for tok in args:
+            if tok == "--":
+                break
+            if tok.startswith("-") and not tok.startswith("--"):
+                flags = tok[1:]
+                if "w" in flags:
+                    return False
+                if "l" in flags or "d" in flags:
+                    saw_check_flag = True
+        return saw_check_flag
+    if program == "golangci-lint":
+        return bool(args) and args[0] == "run"
+    if program == "staticcheck":
+        return True
+    if program == "swift":
+        return bool(args) and args[0] in {"test", "build"}
+    if program == "zig":
+        if not args:
+            return False
+        return args[0] in {"test", "build"} or (
+            args[0] == "fmt" and _has_flag_before_dd(args[1:], frozenset({"--check"}))
+        )
+    if program in {"mvn", "mvnw"}:
+        return _is_safe_mvn_args(args)
+    if program in {"gradle", "gradlew"}:
+        return _is_safe_gradle_args(args)
+    if program == "dotnet":
+        return bool(args) and args[0] in {"test", "build"}
+    if program == "bundle":
+        if len(args) < 2 or args[0] != "exec":
+            return False
+        if args[1] in {"rspec", "rubocop", "minitest", "standardrb"}:
+            return True
+        if args[1] == "rake" and len(args) >= 3 and args[2] == "test":
+            return _is_safe_rake_test_args(args[3:])
+        return False
+    if program in {"rspec", "rubocop", "standardrb"}:
+        return True
+    if program == "ruby":
+        return _is_safe_ruby_check(program, args)
+    if program == "php":
+        return _is_safe_php_check(program, args)
+    if program in {"phpunit", "phpstan", "psalm"}:
+        return True
+    if program == "composer":
+        if not args:
+            return False
+        if args[0] in _SAFE_COMPOSER_SCRIPTS:
+            return True
+        return args[0] in {"run", "run-script"} and len(args) >= 2 and args[1] in _SAFE_COMPOSER_SCRIPTS
+    if program == "mix":
+        if not args:
+            return False
+        if args[0] in {"test", "compile", "credo", "dialyzer"}:
+            return True
+        return args[0] == "format" and _has_flag_before_dd(
+            args[1:], frozenset({"--check", "--check-formatted"})
+        )
+    if program == "gleam":
+        if not args:
+            return False
+        return args[0] in {"test", "check", "build"} or (
+            args[0] == "format" and _has_flag_before_dd(args[1:], frozenset({"--check"}))
+        )
+    if program == "ctest":
+        return True
+    if program == "cmake":
+        if len(args) < 2 or args[0] != "--build":
+            return False
+        if any(a in {"-E", "-P"} for a in args):
+            return False
+        build_dir = args[1]
+        return not (
+            build_dir.startswith(("~", "/", "\\")) or ".." in Path(build_dir).parts
+        )
+    if program == "make":
+        return _is_safe_make_args(args)
+    if program in {"sh", "bash", "zsh", "dash"}:
+        return _is_safe_shell_syntax_check(program, args)
+    return False
 
 
 def _contains_executing_interpreter(tokens: list[str]) -> bool:
@@ -1505,8 +2245,8 @@ def _contains_executing_interpreter(tokens: list[str]) -> bool:
 
     The effective-command pass prevents argument text such as ``echo python``
     from being mistaken for execution while retaining wrapper coverage.
-    Version-only invocations and standard ``python -m unittest`` runs remain
-    available under auto.
+    Version-only invocations and strictly allowlisted test/syntax-check forms
+    remain available under auto.
     """
 
     effective = _effective_shell_tokens(tokens)
@@ -1524,26 +2264,41 @@ def _contains_executing_interpreter(tokens: list[str]) -> bool:
         remaining = effective[1:]
         if len(remaining) == 1 and remaining[0] in _INERT_INTERPRETER_FLAGS:
             return False
-        return not _is_safe_python_unittest(program, remaining)
+        return not (
+            _is_safe_python_check(program, remaining)
+            or _is_safe_node_check(program, remaining)
+            or _is_safe_bun_check(program, remaining)
+            or _is_safe_deno_check(program, remaining)
+            or _is_safe_ruby_check(program, remaining)
+            or _is_safe_php_check(program, remaining)
+            or _is_safe_shell_syntax_check(program, remaining)
+        )
+
+    if program == "uvx":
+        return not (len(effective) == 2 and effective[1] in _INERT_INTERPRETER_FLAGS)
 
     if program == "uv" and "run" in effective[1:]:
         run_index = effective.index("run", 1)
+        pre_run = effective[1:run_index]
+        # Fail closed on `uv tool ... run` and any unrecognized flag/token before `run`.
+        if any(tok not in _SAFE_UV_RUN_FLAGS for tok in pre_run):
+            return True
         run_args = effective[run_index + 1 :]
         uv_idx = 0
         while uv_idx < len(run_args) and run_args[uv_idx] in _SAFE_UV_RUN_FLAGS:
             uv_idx += 1
-        if uv_idx < len(run_args):
-            target_prog = _program_name(run_args[uv_idx])
-            target_rem = run_args[uv_idx + 1 :]
-            if _is_safe_python_unittest(target_prog, target_rem):
-                return False
-        if any(arg in {"-m", "--module", "-s", "--script", "--gui-script"} for arg in run_args):
+        if uv_idx < len(run_args) and run_args[uv_idx] == "--":
+            uv_idx += 1
+        elif uv_idx < len(run_args) and run_args[uv_idx].startswith("-"):
             return True
-        for index, token in enumerate(run_args):
-            if _AUTO_INTERPRETER_NAME.fullmatch(_program_name(token)) is None:
-                continue
-            remaining = run_args[index + 1 :]
-            return not (len(remaining) == 1 and remaining[0] in _INERT_INTERPRETER_FLAGS)
+        if uv_idx >= len(run_args):
+            return False
+        target_tokens = run_args[uv_idx:]
+        if target_tokens[0].startswith("-") or target_tokens[0].lower().endswith(
+            (".py", ".pyw")
+        ):
+            return True
+        return _contains_executing_interpreter(target_tokens)
     return False
 
 

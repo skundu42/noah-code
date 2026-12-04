@@ -60,18 +60,27 @@ _STANDALONE_CHECKS = frozenset(
         "unittest",
         "mypy",
         "pyright",
+        "basedpyright",
         "tsc",
         "jest",
         "vitest",
         "tox",
         "nox",
         "eslint",
+        "phpunit",
+        "ctest",
+        "rspec",
+        "rubocop",
+        "standardrb",
     }
 )
+_JS_PACKAGE_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
 _SUBCOMMAND_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "make"})
 _CHECK_SUBCOMMANDS = frozenset(
     {"test", "check", "lint", "build", "typecheck", "clippy", "vet"}
 )
+_JS_EXTRA_CHECK_SUBCOMMANDS = frozenset({"format:check", "fmt:check", "verify"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:$|[\\/])")
 _NARROW_FILTER_FLAGS = frozenset(
     {
         "-k",
@@ -86,6 +95,10 @@ _NARROW_FILTER_FLAGS = frozenset(
         "--grep",
         "-g",
         "--filter",
+        "--test-name-pattern",
+        "--test-skip-pattern",
+        "--test-only",
+        "--test-shard",
     }
 )
 _NON_NARROWING_VALUE_FLAGS = frozenset(
@@ -109,6 +122,9 @@ _NON_NARROWING_VALUE_FLAGS = frozenset(
         "--import-mode",
         "--junitxml",
         "--log-cli-level",
+        "--test-reporter",
+        "--test-concurrency",
+        "--test-timeout",
     }
 )
 _SUITE_WIDE_TARGETS = frozenset(
@@ -137,12 +153,23 @@ def _unwrap_single_check_tokens(raw_tokens: list[str]) -> list[str] | None:
             "--offline",
             "-q",
             "--quiet",
+            "--no-project",
+            "--isolated",
+            "--no-dev",
+            "--only-dev",
+            "--no-config",
+            "--all-extras",
+            "--all-groups",
         }:
+            tokens.pop(0)
+        if tokens[:1] == ["--"]:
             tokens.pop(0)
     elif runner in {"poetry", "pdm", "hatch"} and tokens[1:2] == ["run"]:
         tokens = tokens[2:]
         while tokens and tokens[0] in {"-q", "--quiet"}:
             tokens.pop(0)
+    elif runner == "bundle" and tokens[1:2] == ["exec"]:
+        tokens = tokens[2:]
     elif runner == "npx":
         tokens = tokens[1:]
         while tokens and tokens[0] in {"--no-install", "--no", "-q", "--quiet", "-y", "--yes"}:
@@ -176,6 +203,35 @@ def _unwrap_single_check_tokens(raw_tokens: list[str]) -> list[str] | None:
     return tokens
 
 
+def _has_flag_before_dd(args: list[str], flags: frozenset[str]) -> bool:
+    for tok in args:
+        if tok == "--":
+            return False
+        if tok in flags:
+            return True
+    return False
+
+
+def _safe_relative_cd_target(segment: list[str]) -> str | None:
+    if not segment or segment[0] != "cd":
+        return None
+    if len(segment) == 2:
+        target = segment[1]
+        if target.startswith("-"):
+            return None
+    elif len(segment) == 3 and segment[1] == "--":
+        target = segment[2]
+    else:
+        return None
+    if not target or target == "-":
+        return None
+    if target.startswith(("~", "/", "\\")) or _WINDOWS_DRIVE_RE.match(target):
+        return None
+    if ".." in Path(target).parts or ".." in target.replace("\\", "/").split("/"):
+        return None
+    return target
+
+
 def _label_for_tokens(tokens: list[str]) -> str | None:
     if not tokens:
         return None
@@ -185,8 +241,12 @@ def _label_for_tokens(tokens: list[str]) -> str | None:
     if executable == "ruff":
         if tokens[1:2] == ["check"]:
             return "ruff"
-        if tokens[1:2] == ["format"] and "--check" in tokens[2:]:
+        if tokens[1:2] == ["format"] and _has_flag_before_dd(tokens[2:], frozenset({"--check"})):
             return "ruff format"
+        return None
+    if executable == "ty":
+        if tokens[1:2] == ["check"]:
+            return "ty"
         return None
     if executable == "biome" and len(tokens) >= 2 and tokens[1] in {"check", "lint", "ci"}:
         return f"biome {tokens[1]}"
@@ -201,20 +261,91 @@ def _label_for_tokens(tokens: list[str]) -> str | None:
                 return f"gradle {task}"
             return None
         return None
-    if executable == "deno":
-        if tokens[1:2] == ["test"]:
-            return "deno test"
+    if executable in {"mvn", "mvnw"}:
+        for arg in tokens[1:]:
+            if arg.startswith("-"):
+                continue
+            if arg in {"test", "verify", "compile", "test-compile", "check"}:
+                return f"mvn {arg}"
+            return None
         return None
+    if executable == "deno":
+        if any(
+            part.lower().startswith(("http://", "https://", "data:", "npm:", "jsr:", "file:"))
+            for tok in tokens[1:]
+            for part in (tok, *(tok.split("=", 1)[1:] if "=" in tok else ()))
+        ):
+            return None
+        if len(tokens) >= 2 and tokens[1] in {"test", "check", "lint"}:
+            return f"deno {tokens[1]}"
+        if tokens[1:2] == ["fmt"] and _has_flag_before_dd(tokens[2:], frozenset({"--check"})):
+            return "deno fmt"
+        return None
+    if executable in {"node", "nodejs"}:
+        if any(a.split("=", 1)[0] in {"-e", "--eval", "-p", "--print"} for a in tokens[1:]):
+            return None
+        for arg in tokens[1:]:
+            if arg == "--test":
+                return "node --test"
+            if arg in {"--experimental-strip-types", "--no-warnings", "--enable-source-maps"}:
+                continue
+            return None
+        return None
+    if executable == "swift":
+        if len(tokens) >= 2 and tokens[1] in {"test", "build"}:
+            return f"swift {tokens[1]}"
+        return None
+    if executable == "zig":
+        if len(tokens) >= 2 and tokens[1] in {"test", "build"}:
+            return f"zig {tokens[1]}"
+        if tokens[1:2] == ["fmt"] and _has_flag_before_dd(tokens[2:], frozenset({"--check"})):
+            return "zig fmt"
+        return None
+    if executable == "dotnet":
+        if len(tokens) >= 2 and tokens[1] in {"test", "build"}:
+            return f"dotnet {tokens[1]}"
+        return None
+    if executable == "mix":
+        if len(tokens) >= 2 and tokens[1] in {"test", "compile", "credo", "dialyzer"}:
+            return f"mix {tokens[1]}"
+        if tokens[1:2] == ["format"] and _has_flag_before_dd(
+            tokens[2:], frozenset({"--check", "--check-formatted"})
+        ):
+            return "mix format"
+        return None
+    if executable == "gleam":
+        if len(tokens) >= 2 and tokens[1] in {"test", "check", "build"}:
+            return f"gleam {tokens[1]}"
+        if tokens[1:2] == ["format"] and _has_flag_before_dd(tokens[2:], frozenset({"--check"})):
+            return "gleam format"
+        return None
+    if executable == "rake":
+        if tokens[1:2] == ["test"] and all(
+            tok.startswith("-") or ("=" in tok and tok.split("=", 1)[0] in {"TEST", "TESTOPTS"})
+            for tok in tokens[2:]
+        ):
+            return "rake test"
+        return None
+    if executable == "cargo":
+        if tokens[1:2] == ["fmt"] and _has_flag_before_dd(tokens[2:], frozenset({"--check"})):
+            return "cargo fmt"
+        if tokens[1:2] == ["nextest"]:
+            return "cargo nextest"
     if executable in _SUBCOMMAND_RUNNERS:
         arguments = tokens[1:]
-        if arguments[:1] == ["run"]:
+        if executable in _JS_PACKAGE_RUNNERS and arguments[:1] == ["run"]:
             arguments = arguments[1:]
-        if arguments and arguments[0] in _CHECK_SUBCOMMANDS:
+        allowed = (
+            _CHECK_SUBCOMMANDS | _JS_EXTRA_CHECK_SUBCOMMANDS
+            if executable in _JS_PACKAGE_RUNNERS
+            else _CHECK_SUBCOMMANDS
+        )
+        if arguments and arguments[0] in allowed:
             return f"{executable} {arguments[0]}"
     return None
 
 
-def _split_check_segments(command: str) -> tuple[list[list[str]], list[str]] | None:
+def _split_check_segments_with_scope(command: str) -> tuple[list[list[str]], list[str], bool] | None:
     """Split a single or compound (``&&`` / ``;``) verification command safely."""
 
     if any(char in command for char in "\n\r`$"):
@@ -246,13 +377,31 @@ def _split_check_segments(command: str) -> tuple[list[list[str]], list[str]] | N
         return None
     segments.append(current)
 
+    narrowed_by_cd = False
+    while len(segments) > 1 and operators[0] == "&&":
+        cd_target = _safe_relative_cd_target(segments[0])
+        if cd_target is None:
+            break
+        if cd_target not in {".", "./"}:
+            narrowed_by_cd = True
+        segments.pop(0)
+        operators.pop(0)
+
     unwrapped: list[list[str]] = []
     for segment in segments:
         cleaned = _unwrap_single_check_tokens(segment)
         if not cleaned:
             return None
         unwrapped.append(cleaned)
-    return unwrapped, operators
+    return unwrapped, operators, narrowed_by_cd
+
+
+def _split_check_segments(command: str) -> tuple[list[list[str]], list[str]] | None:
+    parsed = _split_check_segments_with_scope(command)
+    if parsed is None:
+        return None
+    segments, operators, _narrowed = parsed
+    return segments, operators
 
 
 def _unwrap_check_tokens(command: str) -> list[str] | None:
@@ -304,13 +453,24 @@ def _is_suite_wide_tokens(tokens: list[str]) -> bool:
     args = list(tokens[1:])
     _strip_first = {
         "ruff": {"check", "format"},
+        "ty": {"check"},
         "biome": {"check", "lint", "ci"},
         "golangci-lint": {"run"},
-        "deno": {"test"},
+        "deno": {"test", "check", "lint", "fmt"},
         "vitest": {"run"},
+        "swift": {"test", "build"},
+        "zig": {"test", "build", "fmt"},
+        "dotnet": {"test", "build"},
+        "mix": {"test", "compile", "credo", "dialyzer", "format"},
+        "gleam": {"test", "check", "build", "format"},
+        "rake": {"test"},
+        "cargo": {"fmt", "nextest"},
     }
     if executable in _strip_first and args and args[0] in _strip_first[executable]:
+        first = args[0]
         args = args[1:]
+        if executable == "cargo" and first == "nextest" and args[:1] == ["run"]:
+            args = args[1:]
     elif executable in {"gradle", "gradlew"}:
         rest: list[str] = []
         consumed_task = False
@@ -322,10 +482,24 @@ def _is_suite_wide_tokens(tokens: list[str]) -> bool:
                 continue
             rest.append(arg)
         args = rest
+    elif executable in {"mvn", "mvnw"}:
+        rest = []
+        consumed_goal = False
+        for arg in args:
+            if not consumed_goal and not arg.startswith("-"):
+                consumed_goal = True
+                continue
+            rest.append(arg)
+        args = rest
     elif executable in _SUBCOMMAND_RUNNERS:
-        if args[:1] == ["run"]:
+        if executable in _JS_PACKAGE_RUNNERS and args[:1] == ["run"]:
             args = args[1:]
-        if args and args[0] in _CHECK_SUBCOMMANDS:
+        allowed = (
+            _CHECK_SUBCOMMANDS | _JS_EXTRA_CHECK_SUBCOMMANDS
+            if executable in _JS_PACKAGE_RUNNERS
+            else _CHECK_SUBCOMMANDS
+        )
+        if args and args[0] in allowed:
             args = args[1:]
     elif executable == "unittest" and args[:1] == ["discover"]:
         idx = 1
@@ -390,10 +564,12 @@ def _is_suite_wide_tokens(tokens: list[str]) -> bool:
 
 def _is_suite_wide_check(command: str) -> bool:
     """Return True when a check command covers the suite rather than a narrow filter/path."""
-    parsed = _split_check_segments(command)
+    parsed = _split_check_segments_with_scope(command)
     if parsed is None:
         return False
-    segments, _operators = parsed
+    segments, _operators, narrowed_by_cd = parsed
+    if narrowed_by_cd:
+        return False
     return all(
         _label_for_tokens(segment) is not None and _is_suite_wide_tokens(segment)
         for segment in segments
@@ -402,10 +578,10 @@ def _is_suite_wide_check(command: str) -> bool:
 
 def _verified_label_scopes(command: str) -> dict[str, bool]:
     """Map each guaranteed-passing label in ``command`` to whether it was suite-wide."""
-    parsed = _split_check_segments(command)
+    parsed = _split_check_segments_with_scope(command)
     if parsed is None:
         return {}
-    segments, operators = parsed
+    segments, operators, narrowed_by_cd = parsed
     scopes: dict[str, bool] = {}
     # For `&&` chains, exit code 0 proves every segment succeeded.
     # For `;` chains, exit code 0 only guarantees the final segment succeeded.
@@ -413,7 +589,8 @@ def _verified_label_scopes(command: str) -> dict[str, bool]:
     for segment in guaranteed:
         label = _label_for_tokens(segment)
         if label is not None:
-            scopes[label] = scopes.get(label, False) or _is_suite_wide_tokens(segment)
+            is_wide = not narrowed_by_cd and _is_suite_wide_tokens(segment)
+            scopes[label] = scopes.get(label, False) or is_wide
     combined = check_label(command)
     if combined is not None:
         scopes[combined] = scopes.get(combined, False) or _is_suite_wide_check(command)
