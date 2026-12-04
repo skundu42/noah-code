@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import tomllib
@@ -148,9 +149,26 @@ class UIConfig(BaseModel):
 class UpdateConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    check_enabled: bool = True
     auto_install: bool = False
     interval_hours: int = Field(default=24, ge=1, le=24 * 30)
     check_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+
+
+UpdatesConfig = UpdateConfig
+
+
+class DaemonConfig(BaseModel):
+    """Settings for the on-demand local background daemon."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    idle_timeout_seconds: float = Field(
+        default=1200.0, ge=0.0, le=604_800.0, allow_inf_nan=False
+    )
+    max_sessions: int = Field(default=16, ge=1, le=64)
+    history_limit: int = Field(default=4096, ge=1, le=10_000)
 
 
 class LSPConfig(BaseModel):
@@ -252,6 +270,7 @@ class NoahCodeConfig(BaseModel):
     ui: UIConfig = Field(default_factory=UIConfig)
     keybinds: dict[str, str | None] = Field(default_factory=dict)
     updates: UpdateConfig = Field(default_factory=UpdateConfig)
+    daemon: DaemonConfig = Field(default_factory=DaemonConfig)
     lsp: LSPConfig = Field(default_factory=LSPConfig)
     processes: ProcessConfig = Field(default_factory=ProcessConfig)
     efficiency: EfficiencyConfig = Field(default_factory=EfficiencyConfig)
@@ -638,6 +657,19 @@ def _env_overrides() -> dict[str, Any]:
             raise ConfigError(
                 "NOAH_CODE_MAX_ITERATIONS must be an integer >= 1"
             ) from None
+    raw_idle_timeout = os.environ.get("NOAH_DAEMON_IDLE_TIMEOUT")
+    if raw_idle_timeout is None or raw_idle_timeout == "":
+        raw_idle_timeout = os.environ.get("NOAH_CODE_DAEMON_IDLE_TIMEOUT")
+    if raw_idle_timeout is not None and raw_idle_timeout != "":
+        try:
+            idle_timeout = float(raw_idle_timeout)
+        except ValueError:
+            raise ConfigError(
+                "NOAH_DAEMON_IDLE_TIMEOUT must be a finite number >= 0"
+            ) from None
+        if not math.isfinite(idle_timeout) or idle_timeout < 0:
+            raise ConfigError("NOAH_DAEMON_IDLE_TIMEOUT must be a finite number >= 0")
+        out.setdefault("daemon", {})["idle_timeout_seconds"] = idle_timeout
     return out
 
 
