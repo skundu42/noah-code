@@ -737,16 +737,20 @@ async def test_unix_transport_perms_auth_origin_and_peer_uid_security(
             monkeypatch.setattr("noah_code.service._peer_uid_from_socket", lambda _s: os.getuid() + 1)
             reader, writer = await asyncio.open_unix_connection(str(sock_path))
             try:
-                writer.write(
-                    f"GET /v1/daemon/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode()
-                )
-                with contextlib.suppress(ConnectionError):
+                try:
+                    writer.write(
+                        f"GET /v1/daemon/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode()
+                    )
                     await writer.drain()
-                raw = await asyncio.wait_for(reader.read(), 2)
+                    raw = await asyncio.wait_for(reader.read(), 2)
+                except ConnectionError:
+                    # On Linux, closing an AF_UNIX peer socket with unread bytes
+                    # in the receive buffer delivers ECONNRESET instead of EOF.
+                    raw = b""
                 assert raw == b""
             finally:
                 writer.close()
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(ConnectionError, OSError):
                     await writer.wait_closed()
         finally:
             await endpoint.close()
