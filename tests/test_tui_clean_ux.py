@@ -727,3 +727,33 @@ async def test_clean_ux_zero_underlines_dark_and_light(
         assert _underlined_segments(conv) == [], (
             f"Underlined segment(s) in #conversation ({theme_name} {size})"
         )
+
+
+@pytest.mark.asyncio
+async def test_flush_stream_after_unmount_is_safe_and_clears_fragments(tmp_path: Path) -> None:
+    host = _fake_host(tmp_path)
+    ui = TextualUI()
+    app = NoahCodeApp(host, ui)
+    async with app.run_test(size=(100, 30)) as pilot:
+        ui.set_busy(True)
+        ui.render(
+            HostEvent(
+                HostEventKind.TOOL_START,
+                "Run pytest -q",
+                meta={"activity_id": "act-shell", "tool": "run"},
+            )
+        )
+        ui.render(
+            HostEvent(
+                HostEventKind.SHELL_CHUNK,
+                "collecting...\n",
+                meta={"activity_id": "act-shell", "stream": "stdout"},
+            )
+        )
+        await pilot.pause()
+
+    # Simulate a timer callback arriving right after unmount/teardown.
+    app._stream_fragments.append(("stdout", "late chunk\n"))
+    app._flush_stream()
+    assert app._stream_fragments == []
+    assert app._stream_timer is None

@@ -1851,9 +1851,12 @@ class NoahCodeApp(App[None]):
                 timer.stop()
         self._loader_timer = None
         self._status_timer = None
+        self._stream_timer = None
         self._model_preview_timer = None
+        self._notice_timer = None
         self._leader_timeout_timer = None
         self._resize_timer = None
+        self._stream_fragments.clear()
 
     def _schedule_workspace_index_refresh(self, *, force: bool = False) -> None:
         root = Path(self.host.workspace.root)
@@ -2947,6 +2950,8 @@ class NoahCodeApp(App[None]):
         self._working_status_signature = signature
 
     def _update_activity_title(self) -> None:
+        if not self._app_mounted:
+            return
         palette = self.theme_palette
         activity_id = self._active_activity_id
         if not activity_id or activity_id not in self._activities:
@@ -2977,7 +2982,10 @@ class NoahCodeApp(App[None]):
         )
         if signature == self._activity_title_signature:
             return
-        self.query_one("#activity-title", Static).update(
+        title_widget = self.query_one_optional("#activity-title", Static)
+        if title_widget is None:
+            return
+        title_widget.update(
             Text.assemble(
                 (record.label, palette.text),
                 (elapsed, palette.muted),
@@ -4440,7 +4448,14 @@ class NoahCodeApp(App[None]):
 
     def _flush_stream(self) -> None:
         self._stream_timer = None
+        if not self._app_mounted:
+            self._stream_fragments.clear()
+            return
         if not self._stream_fragments:
+            return
+        log = self.query_one_optional("#activity-output", RichLog)
+        if log is None:
+            self._stream_fragments.clear()
             return
         grouped: list[tuple[str, list[str]]] = []
         for stream, fragment in self._stream_fragments:
@@ -4449,7 +4464,6 @@ class NoahCodeApp(App[None]):
             else:
                 grouped.append((stream, [fragment]))
         self._stream_fragments.clear()
-        log = self.query_one("#activity-output", RichLog)
         follow = log.is_vertical_scroll_end or len(log.lines) == 0
         new_lines = 0
         for stream, fragments in grouped:
@@ -4461,10 +4475,12 @@ class NoahCodeApp(App[None]):
             self._activity_unread_lines += new_lines
             self._update_activity_title()
         if self._active_activity_id and self._active_activity_id in self._activities:
-            lines = self._activities[self._active_activity_id].line_count
-            self.query_one("#live-activity", Vertical).styles.height = (
-                min(max(lines + 3, 6), 12) if self._activity_expanded else 6
-            )
+            live = self.query_one_optional("#live-activity", Vertical)
+            if live is not None:
+                lines = self._activities[self._active_activity_id].line_count
+                live.styles.height = (
+                    min(max(lines + 3, 6), 12) if self._activity_expanded else 6
+                )
 
     def _finish_activity(self, event: HostEvent) -> None:
         activity_id = self._activity_id(event)
