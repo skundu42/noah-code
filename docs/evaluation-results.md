@@ -1,11 +1,101 @@
-# Noah and OpenCode v2 fixture comparison — 2026-09-26
+# Noah and OpenCode v2 fixture comparison
+
+## 2026-12-04: 4-task suite — Noah `v2.3.0` + sandbox fix (`2576a75`) vs OpenCode `v2.4.4`
+
+Two matched live evaluations ran against **OpenCode `v2.4.4`** (`@opencode/cli@2.4.4`,
+installed in an isolated temporary prefix) across all four curated fixtures in
+`tests/evals/tasks.json` — both single-file tasks (`page-ranges`, 5 tests;
+`config-merge`, 3 tests) and both three-file tasks (`event-pipeline`, 6 tests;
+`build-graph`, 6 tests; 20 acceptance tests total).
+
+Both runs used the same `openrouter/z-ai/glm-5.3-flash` model pinned to
+`pareto-inference/nvfp4` ($0.0375/M input, $0.0075/M cache read, $0.125/M output)
+through the guarded `eval_proxy.py`, with identical caps and parity settings:
+150 s per run, 4,096 output tokens per request, 12 requests per run, 32k context
+limit, $2.00 total conservative reservation cap ($0.25 per run), `websearch`,
+`webfetch`, `subagent`, and `skill` denied symmetrically for both agents, frozen
+baselines, and the isolated `-I` unittest scorer. These small curated tasks remain
+functional evaluations rather than claims of general coding superiority.
+
+### Round 6: post-sandbox-fix Noah (`2576a75`, `nooa 0.0.13`) vs matched OpenCode `v2.4.4`
+
+Evaluated source commit: `2576a7519918353a00e0031e452c0a7bf55c8d7a`
+(`src/noah_code` tree SHA-256
+`c5fd4b8466a3b9fb856772c2907b4c53806f11bc4535883b39f98a9636de920d`; local artifacts
+in `/tmp/noah-comparison-sandbox-fix-20261204T080923Z/`).
+
+| Task (files, tests) | Agent | Pass (rc) | Time | Reqs | Prompt Tok (Cached %) | Out Tok (Reas) | Known Cost | Reserved |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `page-ranges` (1f, 5t) | **Noah (`2576a75`)** | 5/5 (0) | **63.24 s** | **8** | **45,567** (69.2%) | **3,966** (2,742) | **$0.001258** | **$0.002205** |
+| `page-ranges` (1f, 5t) | OpenCode v2.4.4 | 5/5 (0) | 137.07 s | 10 | 110,896 (44.1%) | 6,610 (5,081) | $0.003516 | $0.004985 |
+| `config-merge` (1f, 3t) | **Noah (`2576a75`)** | 3/3 (0) | **31.05 s** | **5** | **18,330** (65.3%) | **1,639** (836) | **$0.000533** | **$0.000892** |
+| `config-merge` (1f, 3t) | OpenCode v2.4.4 | 3/3 (0) | 39.25 s | 6 | 31,336 (66.0%) | 2,139 (1,601) | $0.000822 | $0.001442 |
+| `event-pipeline` (3f, 6t) | **Noah (`2576a75`)** | 6/6 (**0**) | 89.86 s | **9** | **78,656** (77.5%) | 7,059 (**3,962**) | **$0.002004** | **$0.003832** |
+| `event-pipeline` (3f, 6t) | OpenCode v2.4.4 | 6/6 (1*) | **77.00 s** | 12* | 103,624* (81.9%) | **5,790*** (4,046) | $0.002064 + 1 unk* | $0.010733 |
+| `build-graph` (3f, 6t) | **Noah (`2576a75`)** | 6/6 (**0**) | 83.76 s | **9** | **70,702** (75.4%) | **6,104** (**4,457**) | **$0.001815** | **$0.003414** |
+| `build-graph` (3f, 6t) | OpenCode v2.4.4 | 6/6 (1*) | **83.44 s** | 12* | 103,369* (83.2%) | 6,281* (4,853) | $0.002083 + 1 unk* | $0.010559 |
+| **Total (4 tasks, 20t)** | **Noah (`2576a75`)** | **20/20 (4/4 rc=0)** | **267.90 s** | **31** | **213,255 (74.0%)** | **18,768 (11,997)** | **$0.005610** | **$0.010343** |
+| **Total (4 tasks, 20t)** | OpenCode v2.4.4 | 20/20 (2/4 rc=0) | 336.76 s | 40* | 349,225* (68.9%) | 20,820* (15,581) | $0.008485 + 2 unk* | $0.027719 |
+
+\*Matched OpenCode `v2.4.4` hit the 12-request per-run cap (`rc=1`) on both
+`event-pipeline` (1 interrupted request with `usage=None`) and `build-graph`
+(1 reserved request with `usage=None`); its on-disk edits passed all 20/20
+acceptance tests. Total proxy spend across 71 requests: **$0.014095** known
+(+2 unknown), **$0.038062** reserved.
+
+- **Trace audit (all 4 Noah sessions, 31 cells)**: `0` `CellSerializationError`
+  (down from 3 in baseline `v2.3.0`), `0` `RestrictedCodeError` (down from 1),
+  `0` implicit-return omissions, 100% append-only prefixes (`7/8`, `4/5`, `8/9`,
+  `8/9`), `0` test/fixture edits, and `4/4` clean exit-code-0 completions.
+- **Head-to-head summary**: Fixed Noah finished **20.4% faster** overall wall time
+  (267.90 s vs 336.76 s), used **22.5% fewer requests** (31 vs 40), **38.9% fewer
+  prompt tokens** (213,255 vs 349,225+), achieved **+5.1 pp higher cache hit rate**
+  (74.0% vs 68.9%), and incurred **33.9% lower known provider cost** ($0.005610 vs
+  $0.008485 + 2 unknown).
+
+### Round 5: baseline Noah `v2.3.0` (`50c9c86`, pre-sandbox-fix) vs OpenCode `v2.4.4`
+
+Evaluated source commit: `50c9c865aece40e8ea800c0174426d0bff3ed2d7`
+(`src/noah_code` tree SHA-256
+`6a01a33aadbdbd0e2eb6cef301c0bc2e39b8927107477267d9837f1c0eaf0dbc`; local artifacts
+in `/tmp/noah-comparison-v2.3.0-20261204T064457Z/`).
+
+| Task (files, tests) | Agent | Pass (rc) | Time | Reqs | Prompt Tok (Cached %) | Out Tok (Reas) | Known Cost | Reserved |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `page-ranges` (1f, 5t) | **Noah `v2.3.0`** | 5/5 (0) | 39.13 s | **5** | **20,254** (59.1%) | 2,363 (1,753) | **$0.000696** | **$0.001055** |
+| `page-ranges` (1f, 5t) | OpenCode v2.4.4 | 5/5 (0) | **29.92 s** | 7 | 37,548 (66.6%) | 2,437 (1,667) | $0.000962 | $0.001713 |
+| `config-merge` (1f, 3t) | **Noah `v2.3.0`** | 3/3 (0) | 56.66 s | 8 | 33,667 (71.1%) | 2,369 (1,525) | $0.000841 | $0.001559 |
+| `config-merge` (1f, 3t) | OpenCode v2.4.4 | 3/3 (0) | **16.42 s** | **6** | **28,740** (83.3%) | **929** (535) | **$0.000476** | **$0.001194** |
+| `event-pipeline` (3f, 6t) | **Noah `v2.3.0`** | 6/6 (0) | 75.40 s | **8** | **57,536** (68.1%) | **5,779** (4,256) | **$0.001705** | **$0.002880** |
+| `event-pipeline` (3f, 6t) | OpenCode v2.4.4 | 6/6 (0) | **75.02 s** | 11* | 94,654* (69.0%) | 6,481* (4,418) | $0.002401 + 1 unk* | $0.010531 |
+| `build-graph` (3f, 6t) | **Noah `v2.3.0`** | 6/6 (0) | 114.17 s | **9** | **73,433** (53.3%) | **7,218** (5,330) | **$0.002481** | **$0.003656** |
+| `build-graph` (3f, 6t) | OpenCode v2.4.4 | 6/6 (0) | **83.66 s** | 12 | 116,967 (80.9%) | 7,571 (4,464) | $0.002493 | $0.005333 |
+| **Total (4 tasks, 20t)** | **Noah `v2.3.0`** | **20/20 (4/4 rc=0)** | 285.37 s | **30** | **184,890** (61.8%) | 17,729 (12,864) | **$0.005722** | **$0.009150** |
+| **Total (4 tasks, 20t)** | OpenCode v2.4.4 | 20/20 (4/4 rc=0) | **205.02 s** | 36* | 277,909* (75.2%) | 17,418* (11,084) | $0.006332 + 1 unk* | $0.018770 |
+
+\*`event-pipeline/opencode` had 1 mid-stream interrupted HTTP 200 (`usage=None`,
+full $0.006171 reservation retained). Total proxy spend across 66 requests:
+**$0.012054** known (+1 unknown), **$0.027920** reserved.
+
+Both agents passed 20/20 tests with exit code 0 and zero test/fixture edits, and
+Noah's bounded empty-response recovery naturally recovered on both three-file tasks
+when reasoning hit the 4,096 output-token ceiling. Live traces surfaced 3
+`nooa 0.0.13` `CellSerializationError` turns (`WorkspaceText`, `FileWrite`,
+`list[FileWrite]`) plus 1 `RestrictedCodeError` (`import glob, os`), which directly
+motivated the `ce926d7` + `2576a75` sandbox boundary overhaul verified in Round 6
+above (cutting wall time by 6.1%, raising cache hits by +12.2 pp to 74.0%, and
+eliminating all sandbox boundary errors).
+
+---
+
+## 2026-09-26: 2-task suite — Noah vs OpenCode `2.0.18`
 
 In the final trial, round 4, Noah and OpenCode 2.0.18 both passed both fixture
 acceptance suites and completed all four tasks with exit code 0. Earlier failures
 remain recorded below. The fixes and harness correction address the reproduced
 problems; these small trials do not establish a general coding-quality ranking.
 
-## Round 4: final verification with corrected fixture permissions
+### Round 4: final verification with corrected fixture permissions
 
 Both agents used the same `openrouter/z-ai/glm-5.3-flash` model, `inceptron/fp8`
 endpoint, prompts, baseline commits, and frozen acceptance tests. Limits remained
@@ -48,7 +138,7 @@ warnings); Ruff, mypy over 69 source files, the package build, and whitespace
 checks also passed. See [reliability.md](reliability.md) for the repaired contracts
 and their limits.
 
-## Round 3: after the first reliability repairs
+### Round 3: after the first reliability repairs
 
 Both agents again used `openrouter/z-ai/glm-5.3-flash` on `inceptron/fp8`, with the
 same prompts and baseline commits, 150-second limit, 4,096 output tokens per
@@ -88,7 +178,7 @@ across 27 requests. Its source-tree SHA-256 was
 tracked diff SHA-256 was
 `7bf538e5fa8fdb2c7bdf166233bb8069bc1ca8513d1f9b3df3427c35e68de92e`.
 
-## Round 2: matched model, before reliability repairs
+### Round 2: matched model, before reliability repairs
 
 Both agents used `openrouter/z-ai/glm-5.3-flash`, pinned to the same
 `inceptron/fp8` endpoint. Published endpoint prices were $0.11 per million input
@@ -125,7 +215,7 @@ come from upstream usage records, including auxiliary requests. Noah's native
 usage JSON reported zero cost for the custom model alias, so it was not used as
 the billing authority.
 
-## Initial attempt excluded from comparison
+### Initial attempt excluded from comparison
 
 The first attempt exposed two harness defects. The cheapest endpoint excluded
 Noah's `parallel_tool_calls` parameter and returned six HTTP 404 responses across
@@ -158,7 +248,7 @@ not report usage or cost; their full reservations remain counted. These are not
 claimed to be free. The bound assumes provider compliance with the documented
 prices and output limits.
 
-## Reproduction and scoring evidence
+### Reproduction and scoring evidence (2026-09-26)
 
 The exact prompts, fixture/source hashes, per-run results and failure details are
 in [evaluation-results.json](evaluation-results.json). The complete local logs,

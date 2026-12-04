@@ -1,9 +1,11 @@
 # Comparing agent behavior
 
 `scripts/evaluate_agents.py` is a developer harness for matched coding fixtures.
-It compares Noah from the current source checkout with **OpenCode 2.0.18**, using
+It compares Noah from the current source checkout with **OpenCode 2.4.4** (or another
+explicitly selected version via `--opencode-version`), using
 the same upstream model, prompt, baseline Git commit, output-token ceiling and
-acceptance command. The included page-range and recursive-merge fixtures are
+acceptance command. The included single-file (`page-ranges`, `config-merge`) and
+three-file (`event-pipeline`, `build-graph`) fixtures are
 small functional smoke tests, not evidence of general coding superiority.
 
 ## Preview without running models
@@ -14,7 +16,8 @@ uv run python scripts/evaluate_agents.py
 
 Dry-run is the default. It reports the prompts, fixture hashes, model and maximum
 reserved spend without launching agents, creating worktrees or contacting a
-provider. Select one task with `--task page-ranges` or `--task config-merge`.
+provider. Select one or more tasks with `--task` (`page-ranges`, `config-merge`,
+`event-pipeline`, or `build-graph`).
 
 ## Run a matched pair
 
@@ -22,12 +25,15 @@ Install the pinned comparison executable into a temporary directory. This does
 not replace an existing global OpenCode installation:
 
 ```bash
-npm install --prefix /tmp/noah-eval-opencode-2.0.18 --no-audit --no-fund @opencode/cli@2.0.18
+npm install --prefix /tmp/noah-eval-opencode-2.4.4 --no-audit --no-fund @opencode/cli@2.4.4
 uv run python scripts/evaluate_agents.py --live --task page-ranges \
-  --opencode /tmp/noah-eval-opencode-2.0.18/node_modules/.bin/opencode \
+  --opencode /tmp/noah-eval-opencode-2.4.4/node_modules/.bin/opencode \
   --model openrouter/z-ai/glm-5.3-flash \
   --output /tmp/noah-comparison-page-ranges
 ```
+
+Pass `--opencode-version <ver>` to pin a different OpenCode CLI release (or
+`--opencode-version any` to accept and record whichever version is detected).
 
 The harness requires an already configured OpenRouter credential, read from
 Noah's credential store or the environment. It never logs the credential or
@@ -42,7 +48,8 @@ Reservations are never refunded for failed or uncertain requests. This bound
 assumes the provider honors the documented token limits and prices; observed
 usage and provider-reported cost are recorded separately. Additional paid tools,
 image billing, request fees and unknown model pricing are rejected. The harness
-disables web search, web fetch and subagents for these small single-agent tasks.
+disables web search, web fetch, subagents, and skills symmetrically for both
+agents by default (`--enable-subagents` and `--enable-skills` opt in).
 Each agent receives an equal share of the total reservation and a maximum of
 12 model requests, including retries and auxiliary requests.
 

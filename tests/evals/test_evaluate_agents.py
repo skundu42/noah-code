@@ -85,6 +85,19 @@ async def test_logs_are_bounded_drained_and_redacted(tmp_path):
     assert "[REDACTED]" in process.stdout
 
 
+def test_short_env_flags_are_not_treated_as_redaction_secrets(monkeypatch):
+    # Guard against boolean env flags matching _SECRET_NAME (e.g. *_AUTH*=1)
+    # corrupting digits/JSON in captured logs.
+    monkeypatch.setenv("EXAMPLE_AUTH_FLAG", "1")
+    monkeypatch.setenv("EXAMPLE_API_TOKEN", "tok-long-secret-value")
+    env_secrets = evaluation._env_secrets()
+    assert "1" not in env_secrets
+    assert "tok-long-secret-value" in env_secrets
+    assert evaluation.redact('{"calls": 1, "k": "tok-long-secret-value"}', env_secrets) == (
+        '{"calls": 1, "k": "[REDACTED]"}'
+    )
+
+
 async def test_deadline_kills_process(tmp_path):
     result = await evaluation.run_process(
         [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -122,6 +135,8 @@ def test_temporary_configs_pin_both_clients_to_proxy(tmp_path):
     assert model["modelID"] == "z-ai/test"
     assert model["limit"]["output"] == 4096
     assert all(rule["effect"] == "deny" for rule in config["permissions"][1:])
+    denied_default = {r["action"] for r in config["permissions"] if r["effect"] == "deny"}
+    assert denied_default == {"websearch", "webfetch", "subagent", "skill"}
     nooa = json.loads((tmp_path / "models.yaml").read_text())
     assert nooa["models"]["eval-fixture"]["api_base"] == "http://127.0.0.1:1234/v1"
 
@@ -344,6 +359,7 @@ def test_opt_in_feature_flags_configure_subagents_skills_and_retries(tmp_path):
     opencode = json.loads((tmp_path / "config" / "opencode" / "opencode.json").read_text())
     denied_actions = {r["action"] for r in opencode["permissions"] if r["effect"] == "deny"}
     assert "subagent" not in denied_actions
+    assert "skill" not in denied_actions
     assert {"websearch", "webfetch"} <= denied_actions
 
 

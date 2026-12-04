@@ -27,7 +27,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "tests" / "evals" / "tasks.json"
 DEFAULT_MODEL = "openrouter/z-ai/glm-5.3-flash"
-OPENCODE_VERSION = "2.0.18"
+OPENCODE_VERSION = "2.4.4"
 _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|AUTH", re.IGNORECASE)
 _MAX_LOG_BYTES = 256_000
 _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -156,6 +156,13 @@ def load_tasks(manifest: Path) -> list[Task]:
     if not tasks:
         raise ValueError("Manifest contains no tasks")
     return tasks
+
+
+def _env_secrets(env: dict[str, str] | os._Environ[str] | None = None) -> tuple[str, ...]:
+    source = os.environ if env is None else env
+    return tuple(
+        value for name, value in source.items() if _SECRET_NAME.search(name) and len(value) >= 8
+    )
 
 
 def redact(text: str, secrets: tuple[str, ...]) -> str:
@@ -361,11 +368,11 @@ def write_run_config(
         '[[permission_rules]]\ncategory = "webfetch"\npattern = "*"\naction = "deny"\n'
         f"{task_rule}"
     )
-    denied_opencode = ("websearch", "webfetch") if enable_subagents else (
-        "websearch",
-        "webfetch",
-        "subagent",
-    )
+    denied_opencode = ["websearch", "webfetch"]
+    if not enable_subagents:
+        denied_opencode.append("subagent")
+    if not enable_skills:
+        denied_opencode.append("skill")
     config = {
         "model": "eval/fixture",
         "update": "disable",
@@ -754,7 +761,7 @@ async def evaluate(
     result: dict[str, Any] = {
         "schema_version": 1,
         "model": args.model,
-        "opencode_version": OPENCODE_VERSION,
+        "opencode_version": getattr(args, "detected_opencode_version", OPENCODE_VERSION),
         "noah_source_commit": git(ROOT, "rev-parse", "HEAD"),
         "noah_source_diff_sha256": hashlib.sha256(git(ROOT, "diff", "HEAD").encode()).hexdigest(),
         "noah_source_tree_sha256": tree_digest(ROOT / "src" / "noah_code"),
@@ -934,6 +941,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--opencode", default="opencode")
     parser.add_argument(
+        "--opencode-version",
+        default=OPENCODE_VERSION,
+        help="Required OpenCode version, or 'any' to accept the detected CLI version",
+    )
+    parser.add_argument(
         "--output",
         default=str(Path(tempfile.gettempdir()) / f"noah-comparison-{time.time_ns()}"),
     )
@@ -970,7 +982,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "dry_run": True,
                     "model": args.model,
-                    "required_opencode_version": OPENCODE_VERSION,
+                    "required_opencode_version": args.opencode_version,
                     "max_reserved_usd": args.budget_usd,
                     "max_body_bytes": args.max_body_bytes,
                     "options": {
@@ -1002,10 +1014,12 @@ def main(argv: list[str] | None = None) -> int:
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         parser.error(f"Could not run OpenCode CLI ({args.opencode}): {exc}")
-    if version.removeprefix("opencode v").removeprefix("v") != OPENCODE_VERSION:
+    detected_version = version.removeprefix("opencode v").removeprefix("v")
+    if args.opencode_version != "any" and detected_version != args.opencode_version:
         parser.error(
-            f"Use the separately installed OpenCode {OPENCODE_VERSION} executable; found {version}"
+            f"Use the separately installed OpenCode {args.opencode_version} executable; found {version}"
         )
+    args.detected_opencode_version = detected_version
     sys.path.insert(0, str(ROOT / "src"))
     from noah_code.credentials import provider_api_key
 
@@ -1015,9 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
     from eval_proxy import EvalProxy
 
     input_rate, output_rate, provider = model_pricing(args.model.removeprefix("openrouter/"))
-    secrets = tuple(value for name, value in os.environ.items() if _SECRET_NAME.search(name)) + (
-        key,
-    )
+    secrets = _env_secrets() + (key,)
     with EvalProxy(
         model=args.model.removeprefix("openrouter/"),
         api_key=key,
