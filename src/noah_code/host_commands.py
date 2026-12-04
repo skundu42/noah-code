@@ -1730,7 +1730,7 @@ class HostCommandsMixin:
                 lines.append("\nResume with: /resume 1")
                 self.ui.render(_command_output("\n".join(lines)))
                 return "handled"
-            if raw_arg.isdigit():
+            if raw_arg.isdigit() and len(raw_arg) < 4:
                 idx = int(raw_arg) - 1
                 if not recent:
                     self.ui.render(

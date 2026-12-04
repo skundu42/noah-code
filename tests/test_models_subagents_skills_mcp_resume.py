@@ -972,3 +972,63 @@ async def test_resume_last_3_repo_chats_previews_slash_and_cli(
     assert console_code == 0
     assert len(resumed_console_meta) == 1
     assert resumed_console_meta[0].session_id == expected_third
+
+
+@pytest.mark.asyncio
+async def test_resume_all_digit_session_prefix_resolves_session_not_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/resume <6-digit-hex-prefix>` must fall through to session-ID prefix lookup."""
+    import uuid as _uuid
+
+    from noah_code.host import AgentHost
+    from noah_code.sessions import SessionStore
+    from noah_code.workspace import open_workspace
+
+    repo = tmp_path / "repo-digit-prefix"
+    repo.mkdir()
+    ws = open_workspace(repo)
+    session_dir = tmp_path / "sessions"
+    store = SessionStore(session_dir)
+
+    real_uuid4 = _uuid.uuid4
+    seeded_ids = iter(
+        [
+            _uuid.UUID("7740270d-4583-4000-8000-000000000001"),
+            _uuid.UUID("abcdef12-3456-4000-8000-000000000002"),
+        ]
+    )
+    monkeypatch.setattr(
+        "noah_code.sessions.uuid.uuid4",
+        lambda: next(seeded_ids, real_uuid4()),
+    )
+
+    digit_meta = store.create(ws, model="openai/gpt-5.3-codex", mode="build")
+    digit_meta.title = "Numeric prefix chat"
+    store.save_meta(digit_meta)
+    assert digit_meta.session_id == "7740270d4583"
+
+    other_meta = store.create(ws, model="openai/gpt-5.3-codex", mode="build")
+    other_meta.title = "Hex prefix chat"
+    store.save_meta(other_meta)
+
+    ui = _CaptureUI()
+    config = NoahCodeConfig(
+        model="openai/gpt-5.3-codex",
+        session_dir=session_dir,
+        unsafe_inprocess_code_execution=True,
+    )
+    host = AgentHost(ws, config, llm=FakeLLMClient(), ui=ui, store=store, session_meta=other_meta)
+    await host.start()
+    try:
+        ui.events.clear()
+        await host.handle_line("/resume 774027")
+        assert host.meta is not None
+        assert host.meta.session_id == "7740270d4583"
+        assert not any(e.kind == HostEventKind.ERROR for e in ui.events)
+        assert any(
+            e.kind == HostEventKind.STATUS and "resumed session 7740270d" in e.text
+            for e in ui.events
+        )
+    finally:
+        await host.close()
