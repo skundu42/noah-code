@@ -430,7 +430,10 @@ async def test_rich_transcript_inline_diffs_reasoning_code_headers_find_and_acti
         preview_rendered = _rendered_text(app.query_one("#model-stream-preview", Static).content)
         assert "Thinking" in preview_rendered
         assert "Final answer text." in preview_rendered
-        assert "Streaming execute_python" in preview_rendered
+        assert "execute_python" not in preview_rendered
+        status_rendered = _rendered_text(app.query_one("#working-status", Static).content)
+        assert "Preparing next step" in status_rendered
+        assert "execute_python" not in status_rendered
         ui.render(HostEvent(HostEventKind.MODEL_STREAM, "", meta={"phase": "finish", "call_id": "s1"}))
         await pilot.pause()
 

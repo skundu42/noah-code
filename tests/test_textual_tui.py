@@ -861,7 +861,8 @@ async def test_active_context_rail_shows_semantic_tool_state_not_code(tmp_path: 
             )
         )
         await pilot.pause()
-        assert "ready" in _rendered_text(app.query_one("#header").content)
+        assert app._agent_state == AgentDisplayState.READY
+        assert "ready" not in _rendered_text(app.query_one("#header").content)
         transcript = _log_text(app.query_one("#conversation"))
         assert "Completed · tests passed" not in transcript
         assert "\n  ·\n" not in transcript
@@ -1359,9 +1360,10 @@ async def test_agent_turn_ends_with_compact_receipt(tmp_path: Path) -> None:
                 break
 
         receipt = next(entry.text for entry in app._transcript_entries if entry.role == "RECEIPT")
-        assert receipt.startswith("◆ Turn complete")
+        assert receipt.startswith("◆ ")
         assert "1 file changed" in receipt
-        assert "/diff review" in receipt
+        assert "/diff" in receipt
+        assert "/undo" in receipt
         assert not any(
             entry.role == "ACTIVITY" and entry.text == "◆" for entry in app._transcript_entries
         )
@@ -1386,10 +1388,21 @@ async def test_activity_drawer_replaces_busy_banner_without_cluttering_chat(
         await pilot.pause()
 
         banner = app.query_one("#working-banner")
-        assert banner.styles.display == "none"
+        assert banner.styles.display == "block"
+        assert "Inspecting repository" in _working_banner_text(app)
         assert "Enter queue" in _rendered_text(app.query_one("#context-hint").content)
         assert "Ctrl+C stop" in _rendered_text(app.query_one("#context-hint").content)
         live = app.query_one("#live-activity")
+        assert live.styles.display == "none"
+
+        ui.render(
+            HostEvent(
+                HostEventKind.SHELL_CHUNK,
+                "matched 2 files\n",
+                meta={"activity_id": "tool-1", "stream": "stdout"},
+            )
+        )
+        await pilot.pause()
         assert live.styles.display == "block"
         title = _rendered_text(app.query_one("#activity-title").content)
         assert "Inspecting repository" in title
@@ -1509,7 +1522,7 @@ async def test_tui_paints_before_host_start_and_queues_first_prompt(tmp_path: Pa
         welcome = _rendered_text(app.query_one("#welcome").content)
         assert "NOAH" in welcome
         assert "agent at work" in welcome
-        assert len(welcome.splitlines()) >= 8
+        assert len(welcome.splitlines()) >= 4
         assert "Starting agent" not in welcome
         assert "Starting" in _rendered_text(app.query_one("#context-rail-content").content)
         host.start.assert_awaited_once()
@@ -2525,8 +2538,9 @@ async def test_file_activity_is_visible_live_then_compacts_together(tmp_path: Pa
         )
         await pilot.pause()
         live = app.query_one("#live-activity")
-        assert live.styles.display == "block"
-        assert "src/a.py" in _rendered_text(app.query_one("#activity-title").content)
+        assert live.styles.display == "none"
+        assert app.query_one("#working-banner").styles.display == "block"
+        assert "src/a.py" in _rendered_text(app.query_one("#working-status").content)
 
         ui.render(
             HostEvent(
@@ -2900,9 +2914,21 @@ async def test_reasoning_attaches_to_activity_title_without_duplicate_banner(
         record = app._activities["read-1"]
         assert "export path" in record.thought
         assert app._last_thought == "Check the export path first"
+        assert app.query_one("#working-banner").styles.display == "block"
+        status_text = _rendered_text(app.query_one("#working-status").content)
+        assert "↳ Check the export path first" in status_text
+        assert app.query_one("#live-activity").styles.display == "none"
+        # When live output opens the drawer, reasoning also attaches to #activity-title.
+        ui.render(
+            HostEvent(
+                HostEventKind.SHELL_CHUNK,
+                "output line\n",
+                meta={"activity_id": "read-1", "stream": "stdout"},
+            )
+        )
+        await pilot.pause()
         title = _rendered_text(app.query_one("#activity-title").content)
         assert "↳ Check the export path first" in title
-        assert app.query_one("#working-banner").styles.display == "none"
         # Reasoning stays out of the transcript when show_reasoning is off.
         transcript = _log_text(app.query_one("#conversation"))
         assert "Thinking:" not in transcript

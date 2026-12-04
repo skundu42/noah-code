@@ -208,6 +208,9 @@ def render_inline_edit_diff(
     max_lines: int = 18,
     *,
     palette: ThemePalette | None = None,
+    title_text: Text | None = None,
+    status_prefix: str = "Edit",
+    click_target: str | None = None,
 ) -> Panel:
     """Render a compact, colored unified diff card with line numbers and ``+N -M`` summary.
 
@@ -222,10 +225,25 @@ def render_inline_edit_diff(
     if added == 0 and removed == 0 and raw_lines:
         added, removed = _count_diff_changes(raw_lines)
 
-    header = Text(no_wrap=True)
-    header.append(f"✎ {clean_path}", style=f"bold {resolved.text}")
-    header.append(f"  +{max(0, int(added))}", style=f"bold {resolved.success}")
-    header.append(f" -{max(0, int(removed))}", style=f"bold {resolved.error}")
+    click_meta = {"@click": click_target} if click_target else None
+    if title_text is not None:
+        header = title_text.copy()
+        header.no_wrap = True
+    else:
+        header = Text(no_wrap=True)
+        prefix = f"{status_prefix} " if status_prefix else ""
+        header.append(
+            f"{prefix}{clean_path}",
+            style=Style(color=resolved.text, bold=True, underline=False, meta=click_meta),
+        )
+    header.append(
+        f"  +{max(0, int(added))}",
+        style=Style(color=resolved.success, bold=True, underline=False, meta=click_meta),
+    )
+    header.append(
+        f" -{max(0, int(removed))}",
+        style=Style(color=resolved.error, bold=True, underline=False, meta=click_meta),
+    )
 
     if not raw_lines:
         body: RenderableType = Text("(no textual diff)", style=resolved.muted)
@@ -244,6 +262,8 @@ def render_inline_edit_diff(
     body_raw = [line for line in raw_lines if not line.startswith(_PREAMBLE_PREFIXES)]
     if not body_raw:
         body_raw = list(raw_lines)
+    while len(body_raw) > 1 and body_raw[-1] == "":
+        body_raw.pop()
 
     lexer = _lexer_for_path(clean_path)
     token_lookup = _token_style_lookup(resolved.code_theme)
@@ -267,6 +287,8 @@ def render_inline_edit_diff(
         del_emph_bg=del_emph_bg,
         gutter_width=gutter_width,
     )
+    while len(styled_lines) > 1 and not styled_lines[-1].plain.strip():
+        styled_lines.pop()
 
     visible: list[RenderableType]
     if max_lines > 0 and len(styled_lines) > max_lines:
@@ -280,8 +302,13 @@ def render_inline_edit_diff(
     else:
         visible = list(styled_lines)
 
+    cleaned_visible: list[RenderableType] = [
+        item[:-1] if isinstance(item, Text) and item.plain.endswith("\n") else item
+        for item in visible
+    ]
+
     return Panel(
-        Group(*visible),
+        Group(*cleaned_visible),
         title=header,
         title_align="left",
         box=box.ROUNDED,

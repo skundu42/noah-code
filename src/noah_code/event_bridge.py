@@ -6,7 +6,7 @@ import contextlib
 import difflib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -18,14 +18,25 @@ Unsubscribe = Callable[[], None]
 EmitFn = Callable[[HostEvent], None]
 
 _STRING = r"(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){0,240})(?P=q)"
+_KW_TARGET = r"(?:(?:path|file_path|pattern|query)\s*=\s*)?"
 _PATH_CALL = re.compile(
-    rf"self\.ws\.(?P<method>read|inspect|write(?:_file)?|edit|replace|"
-    rf"list(?:_files)?|search)\s*\(\s*{_STRING}",
+    rf"self\.ws\.(?P<method>read|inspect|write(?:_file)?|edit|replace|apply_unified_diff|"
+    rf"list(?:_files)?|search)\s*\(\s*"
+    rf"(?:{_KW_TARGET}{_STRING}"
+    rf"|[^()\n]{{0,120}}?\b(?:path|file_path|pattern|query)\s*=\s*"
+    rf"(?P<q2>['\"])(?P<val2>(?:(?!(?P=q2)).){{0,240}})(?P=q2))",
     re.IGNORECASE,
 )
+_UNIFIED_DIFF_CALL = re.compile(
+    r"self\.ws\.apply_unified_diff\s*\(",
+    re.IGNORECASE,
+)
+_UNIFIED_DIFF_HEADER = re.compile(r"^\+\+\+\s+(?:b/)?([^\s'\"]+)", re.MULTILINE)
 _RUN_CALL = re.compile(
     r"self\.ws\.(?:run|run_stream|run_trusted_readonly)\s*\(\s*"
-    r"(?:(?P<q>['\"])(?P<cmd>(?:(?!(?P=q)).){1,200})(?P=q)|(?P<var>[A-Za-z_][\w.]*))",
+    r"(?:(?:(?:command|cmd)\s*=\s*)?(?P<q>['\"])(?P<cmd>(?:(?!(?P=q)).){1,200})(?P=q)"
+    r"|[^()\n]{0,120}?\b(?:command|cmd)\s*=\s*(?P<q2>['\"])(?P<cmd2>(?:(?!(?P=q2)).){1,200})(?P=q2)"
+    r"|(?P<var>[A-Za-z_][\w.]*))",
     re.IGNORECASE,
 )
 _PATCH_PATH = re.compile(r"""['\"]path['\"]\s*:\s*['\"]([^'\"]+)['\"]""")
@@ -48,9 +59,35 @@ _TASK_CALL = re.compile(
     re.IGNORECASE,
 )
 _MULTILINE_STRING = re.compile(r"('''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\")")
-_TODO_CALL = re.compile(r"self\.todos\.\w+", re.IGNORECASE)
-_LSP_CALL = re.compile(r"self\.lsp\.\w+", re.IGNORECASE)
-_PROCESS_CALL = re.compile(r"self\.processes\.\w+", re.IGNORECASE)
+_TODO_CALL = re.compile(
+    r"self\.todos\.(?P<method>[A-Za-z_]\w*)\s*\((?P<args>[^)\n]{0,240})",
+    re.IGNORECASE,
+)
+_TODO_READONLY_METHODS = frozenset({"list_todos", "status", "get", "active", "comments", "context_block"})
+_LSP_CALL = re.compile(
+    r"self\.lsp\.(?P<method>[A-Za-z_]\w*)\s*\((?P<args>[^)\n]{0,240})",
+    re.IGNORECASE,
+)
+_LSP_METHOD_VERBS: dict[str, str] = {
+    "diagnostics": "diagnostics",
+    "diagnostics_for_paths": "diagnostics",
+    "references": "references",
+    "definition": "definition",
+    "implementation": "implementation",
+    "hover": "hover",
+    "document_symbols": "symbols",
+    "workspace_symbols": "symbols",
+    "changed_symbols": "symbols",
+    "rename_preview": "rename",
+    "rename_apply": "rename",
+    "call_hierarchy": "calls",
+    "repository_map": "map",
+    "sync_paths": "sync",
+}
+_PROCESS_CALL = re.compile(
+    r"self\.processes\.(?P<method>[A-Za-z_]\w*)\s*\((?P<args>[^)\n]{0,240})",
+    re.IGNORECASE,
+)
 _MCP_CALL = re.compile(
     r"self\.(?!(?:ws|git|git_tools|github|lsp|web|ask|media|task|todos|processes|skills|"
     r"plan|memory|tools|message|context|engine|v|approvals|journal)\.)(?P<server>[A-Za-z_][\w]*)\."
@@ -64,6 +101,7 @@ _FILE_VERBS = {
     "write_file": "Write",
     "edit": "Edit",
     "replace": "Edit",
+    "apply_unified_diff": "Edit",
     "list": "Glob",
     "list_files": "Glob",
     "search": "Grep",
@@ -140,18 +178,32 @@ def _collect_actions(code: str) -> list[tuple[int, str, str]]:
         seen.add(key)
         found.append((start, verb, target))
 
+    matched_unified_offsets: set[int] = set()
     for match in _PATH_CALL.finditer(code):
-        verb = _FILE_VERBS.get(match.group("method").lower())
-        path = (match.group("val") or "").strip()
+        method = match.group("method").lower()
+        verb = _FILE_VERBS.get(method)
+        path = (match.group("val") or match.group("val2") or "").strip()
         if verb and path:
             add(match.start(), verb, path)
+            if method == "apply_unified_diff":
+                matched_unified_offsets.add(match.start())
+    for diff_match in _UNIFIED_DIFF_CALL.finditer(code):
+        if diff_match.start() in matched_unified_offsets:
+            continue
+        header_match = _UNIFIED_DIFF_HEADER.search(bounded, diff_match.start())
+        if header_match:
+            dpath = header_match.group(1).strip()
+            if dpath and dpath != "/dev/null":
+                add(diff_match.start(), "Edit", dpath)
+                continue
+        add(diff_match.start(), "Edit", "")
     if re.search(r"self\.ws\.apply_patch\s*\(", code, re.IGNORECASE):
         for path_match in _PATCH_PATH.finditer(code):
             path = path_match.group(1).strip()
             if path:
                 add(path_match.start(), "Edit", path)
     for match in _RUN_CALL.finditer(code):
-        command = (match.group("cmd") or "").strip()
+        command = (match.group("cmd") or match.group("cmd2") or "").strip()
         add(match.start(), "Bash", _shorten(command) if command else "")
     for match in _GIT_CALL.finditer(code):
         method = match.group("method").lower()
@@ -166,15 +218,77 @@ def _collect_actions(code: str) -> list[tuple[int, str, str]]:
         raw_name = (match.group("name") or "").strip()
         label = raw_name if method in {"run", "start"} and raw_name else method
         add(match.start(), "Task", _shorten(label, 48))
+    todo_mut_start: int | None = None
+    todo_read_start: int | None = None
+    todo_titles: list[str] = []
     for match in _TODO_CALL.finditer(code):
-        add(match.start(), "Todos", "")
-        break
+        method = match.group("method").lower()
+        raw_args = match.group("args") or ""
+        if method in _TODO_READONLY_METHODS:
+            if todo_read_start is None:
+                todo_read_start = match.start()
+            continue
+        if todo_mut_start is None:
+            todo_mut_start = match.start()
+        title_match = re.search(
+            r"\btitle\s*=\s*(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){1,120})(?P=q)",
+            raw_args,
+        )
+        if title_match:
+            title_val = title_match.group("val").strip()
+            if title_val:
+                todo_titles.append(title_val)
+        elif method == "add":
+            first_match = re.match(
+                r"\s*(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){1,120})(?P=q)",
+                raw_args,
+            )
+            if first_match:
+                title_val = first_match.group("val").strip()
+                if title_val:
+                    todo_titles.append(title_val)
+    if todo_mut_start is not None:
+        if len(todo_titles) == 1:
+            add(todo_mut_start, "Update todos", f"· {_shorten(todo_titles[0], 48)}")
+        elif len(todo_titles) > 1:
+            add(
+                todo_mut_start,
+                "Update todos",
+                f"· {_shorten(todo_titles[0], 40)} +{len(todo_titles) - 1}",
+            )
+        else:
+            add(todo_mut_start, "Update todos", "")
+    elif todo_read_start is not None:
+        add(todo_read_start, "Check todos", "")
     for match in _LSP_CALL.finditer(code):
-        add(match.start(), "LSP", "")
-        break
+        method = match.group("method").lower()
+        subverb = _LSP_METHOD_VERBS.get(method, method.replace("_", " ").strip() or "query")
+        raw_args = match.group("args") or ""
+        target_match = re.search(
+            r"(?:(?:path|file_path|query|symbol|name)\s*=\s*)?"
+            r"(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){1,160})(?P=q)",
+            raw_args,
+        )
+        target = target_match.group("val").strip() if target_match else ""
+        label = _shorten(f"{subverb} {target}".strip(), 64)
+        add(match.start(), "LSP", label)
     for match in _PROCESS_CALL.finditer(code):
-        add(match.start(), "Process", "")
-        break
+        method = match.group("method").lower()
+        raw_args = match.group("args") or ""
+        name_match = re.search(
+            r"\b(?:name|job_id|id)\s*=\s*(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){1,80})(?P=q)",
+            raw_args,
+        )
+        if name_match:
+            target = name_match.group("val").strip()
+        else:
+            first_match = re.search(
+                r"(?:(?:command|cmd)\s*=\s*)?(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){1,80})(?P=q)",
+                raw_args,
+            )
+            target = first_match.group("val").strip() if first_match else ""
+        label = _shorten(f"{method} {target}".strip(), 56)
+        add(match.start(), "Process", label)
     for match in _MCP_CALL.finditer(code):
         server = match.group("server")
         if server.lower() in _KNOWN_ROOTS:
@@ -584,6 +698,79 @@ def _is_mcp_tool_name(name: str, agent: Any) -> tuple[bool, str]:
     return False, ""
 
 
+def serialize_agent_todos(agent: Any) -> list[dict[str, str]]:
+    """Return a JSON-safe snapshot of ``agent.todos`` with effective active/blocked status."""
+
+    todos_obj = getattr(agent, "todos", None)
+    list_todos = getattr(todos_obj, "list_todos", None)
+    if not callable(list_todos):
+        return []
+    try:
+        raw_todos = list_todos()
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(raw_todos, list):
+        return []
+    active_id = ""
+    active_fn = getattr(todos_obj, "active", None)
+    if callable(active_fn):
+        with contextlib.suppress(Exception):
+            active_todo = active_fn()
+            if active_todo is not None:
+                active_id = str(getattr(active_todo, "id", "") or "")
+    eff_fn = getattr(todos_obj, "_effective_status", None)
+    payload: list[dict[str, str]] = []
+    for item in raw_todos:
+        if isinstance(item, Mapping):
+            tid = str(item.get("id", "") or "")
+            title = str(item.get("title", "") or "")
+            raw_status = str(item.get("status", "pending") or "pending").lower()
+            notes = str(item.get("notes", item.get("description", "")) or "")
+            priority = str(item.get("priority", "") or "")
+        else:
+            tid = str(getattr(item, "id", "") or "")
+            title = str(getattr(item, "title", "") or "")
+            raw_status = str(getattr(item, "status", "pending") or "pending").lower()
+            notes = str(getattr(item, "notes", getattr(item, "description", "")) or "")
+            priority = str(getattr(item, "priority", "") or "")
+        status = raw_status
+        if callable(eff_fn) and not isinstance(item, Mapping):
+            with contextlib.suppress(Exception):
+                eff = str(eff_fn(item) or raw_status).lower()
+                if eff == "blocked" and raw_status != "done":
+                    status = "blocked"
+        if active_id and tid == active_id and status not in {"done", "blocked"}:
+            status = "in_progress"
+        payload.append(
+            {
+                "id": tid,
+                "title": title,
+                "status": status,
+                "notes": notes,
+                "priority": priority,
+            }
+        )
+    return payload
+
+
+def todos_digest(todos: Any) -> tuple[tuple[str, str, str], ...]:
+    """Return a cheap, hashable change-detection digest for serialized todo payloads."""
+
+    if not isinstance(todos, (list, tuple)):
+        return ()
+    rows: list[tuple[str, str, str]] = []
+    for item in todos:
+        if isinstance(item, Mapping):
+            rows.append(
+                (
+                    str(item.get("id", "") or ""),
+                    str(item.get("title", "") or ""),
+                    str(item.get("status", "") or "").lower(),
+                )
+            )
+    return tuple(rows)
+
+
 def install_event_bridge(
     agent: Any,
     emit: EmitFn,
@@ -600,6 +787,21 @@ def install_event_bridge(
     pending_watermarks: dict[str, tuple[int | None, int | None, dict[str, Any]]] = {}
     pending_mcp_servers: dict[str, str] = {}
     last_watermark: tuple[int | None, int | None, dict[str, Any]] | None = None
+    last_todos_digest: tuple[tuple[str, str, str], ...] = todos_digest(serialize_agent_todos(agent))
+
+    def _emit_todos_if_changed() -> None:
+        nonlocal last_todos_digest
+        todos_payload = serialize_agent_todos(agent)
+        digest = todos_digest(todos_payload)
+        if digest != last_todos_digest:
+            last_todos_digest = digest
+            emit(
+                HostEvent(
+                    HostEventKind.STATUS,
+                    "",
+                    meta={"kind": "todos", "todos": todos_payload},
+                )
+            )
 
     def _capture_watermark(args: dict[str, Any]) -> tuple[int | None, int | None, dict[str, Any]]:
         ws = getattr(agent, "ws", None)
@@ -752,6 +954,7 @@ def install_event_bridge(
                         meta=finish_meta,
                     )
                 )
+                _emit_todos_if_changed()
             return
         args = getattr(event, "arguments", {}) or {}
         watermark = _capture_watermark(args)
@@ -926,6 +1129,7 @@ def install_event_bridge(
                 meta=finish_meta,
             )
         )
+        _emit_todos_if_changed()
 
     def on_loop_guard(event: Any) -> None:
         action = str(getattr(event, "action", "") or "nudged").strip().lower()

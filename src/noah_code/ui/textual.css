@@ -280,11 +280,12 @@ Link:focus {
     scrollbar-background: $nc-canvas;
     scrollbar-background-hover: $nc-canvas;
     scrollbar-background-active: $nc-canvas;
+    scrollbar-size-vertical: 1;
 }
 
 #context-rail {
     display: none;
-    width: 36;
+    width: 32;
     height: 1fr;
     padding: 0 2;
     background: $nc-surface;
@@ -329,7 +330,7 @@ Link:focus {
 }
 
 #working-loader {
-    width: 18;
+    width: 12;
     height: 1;
 }
 
@@ -398,7 +399,7 @@ Link:focus {
 }
 
 #composer {
-    height: 4;
+    height: 3;
     min-height: 3;
     max-height: 8;
     margin: 0 2;
@@ -439,6 +440,7 @@ Link:focus {
 
 .compact #live-activity {
     height: 5;
+    margin: 0 1 1 1;
 }
 
 .compact #subagent-strip {
@@ -449,6 +451,11 @@ Link:focus {
 
 .compact #working-banner {
     height: 1;
+    margin: 0 1;
+}
+
+.compact #composer {
+    margin: 0 1;
 }
 
 .compact #model-stream-preview {

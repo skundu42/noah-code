@@ -875,6 +875,21 @@ class RemoteAgentHost:
             meta_dict: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
             if kind == HostEventKind.DIFF_REVIEW.value and "review" in meta_dict:
                 meta_dict["review"] = _deserialize_diff_review(meta_dict["review"])
+            if kind == HostEventKind.STATUS.value and meta_dict.get("kind") == "todos":
+                raw_todos = meta_dict.get("todos")
+                if isinstance(raw_todos, list):
+                    with self._cache_lock:
+                        self._cached_todos = [
+                            _RemoteTodo(
+                                id=str(item.get("id", "")),
+                                title=str(item.get("title", "")),
+                                status=str(item.get("status", "pending")),
+                                notes=str(item.get("notes", "")),
+                                priority=str(item.get("priority", "")),
+                            )
+                            for item in raw_todos
+                            if isinstance(item, Mapping)
+                        ]
             host_event = HostEvent(
                 HostEventKind(kind),
                 str(event.get("text", "")),

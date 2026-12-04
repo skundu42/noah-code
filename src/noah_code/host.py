@@ -444,6 +444,7 @@ class AgentHost(HostCommandsMixin):
         self._active_turn: asyncio.Task[Any] | None = None
         self._session_lock = asyncio.Lock()
         self._last_live_state_sync = 0.0
+        self._last_todos_digest: tuple[tuple[str, str, str], ...] = ()
         self._event_unsubs: list[Any] = []
         self._custom_commands: dict[str, CustomCommand] = {}
         self._last_turn_shell_bypass = False
@@ -910,6 +911,9 @@ class AgentHost(HostCommandsMixin):
         )
 
         self._agent = agent
+        from noah_code.event_bridge import serialize_agent_todos, todos_digest
+
+        self._last_todos_digest = todos_digest(serialize_agent_todos(agent))
 
         assert self._runtime is not None
         queue_state = await asyncio.to_thread(self._runtime.get_state, "input_queue", {})
@@ -1001,6 +1005,16 @@ class AgentHost(HostCommandsMixin):
     def _emit_with_hooks(self, event: HostEvent) -> None:
         """Render an event; schedule post-tool hooks for tool completions."""
 
+        if event.kind == HostEventKind.STATUS and event.meta.get("kind") == "todos":
+            from noah_code.event_bridge import todos_digest
+
+            digest = todos_digest(event.meta.get("todos"))
+            if digest == getattr(self, "_last_todos_digest", ()):
+                return
+            self._last_todos_digest = digest
+            self.ui.render(event)
+            return
+
         if self._runtime is not None and event.kind in {
             HostEventKind.TOOL_START,
             HostEventKind.TOOL_FINISH,
@@ -1038,6 +1052,20 @@ class AgentHost(HostCommandsMixin):
             )
             self._post_hook_tasks.append(task)
         self.ui.render(event)
+        if event.kind == HostEventKind.TOOL_FINISH and self._agent is not None:
+            from noah_code.event_bridge import serialize_agent_todos, todos_digest
+
+            todos_payload = serialize_agent_todos(self._agent)
+            digest = todos_digest(todos_payload)
+            if digest != getattr(self, "_last_todos_digest", ()):
+                self._last_todos_digest = digest
+                self.ui.render(
+                    HostEvent(
+                        HostEventKind.STATUS,
+                        "",
+                        meta={"kind": "todos", "todos": todos_payload},
+                    )
+                )
 
     async def _run_post_hooks(self, *, tool: str, status: str, target: str) -> None:
         try:

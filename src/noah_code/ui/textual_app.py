@@ -88,10 +88,12 @@ from noah_code.ui.command_menu import (
 from noah_code.ui.composer_stash import PasteChipManager, PromptStashStore
 from noah_code.ui.diff_screen import (
     DiffReviewScreen,
-    _recorded_checks_text,
 )
 from noah_code.ui.diff_screen import (
     _diff_renderable as _diff_renderable,
+)
+from noah_code.ui.diff_screen import (
+    _recorded_checks_text as _diff_recorded_checks_text,
 )
 from noah_code.ui.keybinds import LeaderKeyController
 from noah_code.ui.modals import (
@@ -466,35 +468,291 @@ def _format_activity_files(paths: list[str], extra: int = 0) -> str:
     return text
 
 
+_IDLE_COMPOSER_PLACEHOLDER = "Ask Noah anything, @file, or / for commands"
+_BUSY_COMPOSER_PLACEHOLDER = "Queue a follow-up or steer Noah… (Enter queues · Ctrl+C stops)"
+_RAW_STREAM_TOOL_RE = re.compile(
+    r"^(?:Streaming|Calling)\s+(?P<tool>[A-Za-z0-9_.-]+)(?:\s*\([^)]*\))?\.{0,3}…*$",
+    re.IGNORECASE,
+)
+
+
+def _recorded_checks_text(results: list[dict[str, Any]], *, compact: bool = False) -> str:
+    """Summarize recorded checks; compact=True drops verbose prefixes for turn receipts."""
+
+    summary = _diff_recorded_checks_text(results)
+    if not compact:
+        return summary
+    if summary == "checks: no results recorded":
+        return ""
+    return summary.removeprefix("recorded check commands: ")
+
+
+def _humanize_tool_progress(raw: str) -> str:
+    """Turn low-level model tool-streaming heartbeats into calm, user-facing copy."""
+
+    cleaned = " ".join((raw or "").split()).strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if "execute_python" in lowered:
+        return "Preparing next step…"
+    match = _RAW_STREAM_TOOL_RE.match(cleaned)
+    if match is not None:
+        tool_name = match.group("tool").replace("_", " ").strip()
+        if not tool_name or "python" in tool_name.lower():
+            return "Preparing next step…"
+        return f"Preparing {tool_name}…"
+    return cleaned
+
+
+def _compact_working_label(label: str, limit: int) -> str:
+    """Shorten a long active tool label while preserving the verb (and LSP/Git subverb)."""
+
+    compact = " ".join(label.split())
+    if len(compact) <= limit:
+        return compact
+    parts = compact.split(" ", 2)
+    if len(parts) == 3 and parts[0] in {"LSP", "Git", "Process"}:
+        prefix = f"{parts[0]} {parts[1]} "
+        if len(prefix) + 8 <= limit:
+            return prefix + _truncate_middle(parts[2], limit - len(prefix))
+    elif len(parts) >= 2:
+        prefix = f"{parts[0]} "
+        rest = compact[len(prefix) :]
+        if len(prefix) + 8 <= limit:
+            return prefix + _truncate_middle(rest, limit - len(prefix))
+    return _truncate_middle(compact, limit)
+
+
+def _humanize_status_detail(detail: str) -> str:
+    cleaned = " ".join((detail or "").split()).strip()
+    if not cleaned:
+        return ""
+    if "execute_python" in cleaned.lower() or _RAW_STREAM_TOOL_RE.match(cleaned):
+        return _humanize_tool_progress(cleaned)
+    return cleaned
+
+
+def _todo_effective_status(todo: Any, *, active_id: str = "", todos_obj: Any = None) -> str:
+    raw = str(getattr(todo, "status", "pending") or "pending").lower().strip()
+    if raw == "done":
+        return "done"
+    if raw in {"in_progress", "active"}:
+        return "in_progress"
+    if raw == "blocked":
+        return "blocked"
+    tid = str(getattr(todo, "id", "") or "")
+    if active_id and tid and tid == active_id:
+        return "in_progress"
+    eff_fn = getattr(todos_obj, "_effective_status", None)
+    if callable(eff_fn):
+        with contextlib.suppress(Exception):
+            if str(eff_fn(todo) or "").lower() == "blocked":
+                return "blocked"
+    return "open"
+
+
+_READONLY_GIT_SUBVERBS = frozenset({"status", "diff", "log", "review"})
+_READONLY_COUNT_RE = re.compile(r"^(?P<count>\d+)\s+(?:files?|searches|lists|queries|checks)$")
+
+
+def _shorten_explore_target(value: str, limit: int = 28) -> str:
+    compact = " ".join(value.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1].rstrip() + "…"
+
+
+_TWO_WORD_LSP_SUBVERBS = (
+    "type definition",
+    "incoming calls",
+    "outgoing calls",
+    "code actions",
+)
+
+
+def _lsp_subverb(body: str) -> str:
+    lowered = body.strip().lower()
+    for phrase in _TWO_WORD_LSP_SUBVERBS:
+        if lowered == phrase or lowered.startswith(f"{phrase} "):
+            return phrase
+    return lowered.split(" ", 1)[0].strip()
+
+
+def _parse_readonly_discovery_segment(segment: str) -> tuple[str, int, list[str]] | None:
+    """Parse one read-only discovery step (without leading '✓ ') into (verb, count, items)."""
+
+    cleaned = segment.strip()
+    if not cleaned:
+        return None
+    verb_raw, _, body = cleaned.partition(" ")
+    verb = _VERB_ALIASES.get(verb_raw, verb_raw)
+    body = body.strip()
+    if verb == "Read":
+        if not body:
+            return ("Read", 1, [])
+        cnt = _READONLY_COUNT_RE.fullmatch(body)
+        if cnt:
+            return ("Read", int(cnt.group("count")), [])
+        paths, extra = _split_activity_files(body)
+        total = max(len(paths) + extra, 1)
+        return ("Read", total, paths[:1] if total == 1 else [])
+    if verb in {"Grep", "Glob"}:
+        if not body:
+            return (verb, 1, [])
+        cnt = _READONLY_COUNT_RE.fullmatch(body)
+        if cnt:
+            return (verb, int(cnt.group("count")), [])
+        return (verb, 1, [body])
+    if verb == "LSP":
+        if not body:
+            return None
+        cnt = _READONLY_COUNT_RE.fullmatch(body)
+        if cnt:
+            return ("LSP", int(cnt.group("count")), [])
+        if "," in body:
+            subs = [_lsp_subverb(part) for part in body.split(",") if part.strip()]
+            if not subs or any(sub.startswith("rename") for sub in subs):
+                return None
+            return ("LSP", max(len(subs), 1), subs)
+        sub_part = _lsp_subverb(body)
+        if not sub_part or sub_part.startswith("rename"):
+            return None
+        return ("LSP", 1, [sub_part])
+    if verb == "Git":
+        if not body:
+            return None
+        cnt = _READONLY_COUNT_RE.fullmatch(body)
+        if cnt:
+            return ("Git", int(cnt.group("count")), [])
+        if "," in body:
+            subs = [part.strip().lower() for part in body.split(",") if part.strip()]
+            if not subs or not all(sub in _READONLY_GIT_SUBVERBS for sub in subs):
+                return None
+            return ("Git", len(subs), subs)
+        sub_part = body.split(" ", 1)[0].strip().lower()
+        if sub_part not in _READONLY_GIT_SUBVERBS:
+            return None
+        return ("Git", 1, [sub_part])
+    return None
+
+
+def _parse_exploration_line(text: str) -> list[tuple[str, int, list[str]]] | None:
+    """Parse either a single read-only discovery row or an existing '✓ Explored · ...' row."""
+
+    if not text.startswith("✓ ") or "[media:" in text:
+        return None
+    body = text[2:].strip()
+    if body.startswith("Explored · "):
+        parts = [part.strip() for part in body.removeprefix("Explored · ").split(" · ") if part.strip()]
+        if not parts:
+            return None
+        parsed: list[tuple[str, int, list[str]]] = []
+        for part in parts:
+            seg = _parse_readonly_discovery_segment(part)
+            if seg is None:
+                return None
+            parsed.append(seg)
+        return parsed
+    if " · " in body:
+        return None
+    single = _parse_readonly_discovery_segment(body)
+    return [single] if single is not None else None
+
+
+def _format_exploration_segment(verb: str, count: int, items: list[str]) -> str:
+    if verb == "Read":
+        if count == 1 and items:
+            return f"Read {_shorten_explore_target(items[0], 32)}"
+        return f"Read {count} {'file' if count == 1 else 'files'}"
+    if verb == "Grep":
+        if count == 1 and items:
+            return f"Grep {_shorten_explore_target(items[0], 24)}"
+        return f"Grep {count} searches"
+    if verb == "Glob":
+        if count == 1 and items:
+            return f"Glob {_shorten_explore_target(items[0], 24)}"
+        return f"Glob {count} lists"
+    if verb == "LSP":
+        unique_subs = list(dict.fromkeys(items))
+        if unique_subs and len(unique_subs) <= 2 and count <= 2:
+            return f"LSP {', '.join(unique_subs)}"
+        return f"LSP {count} queries"
+    if verb == "Git":
+        unique_subs = list(dict.fromkeys(items))
+        if unique_subs and len(unique_subs) <= 2 and count <= 2:
+            return f"Git {', '.join(unique_subs)}"
+        return f"Git {count} checks"
+    return verb
+
+
 def _coalesce_activity_text(previous: str, current: str) -> str | None:
-    """Merge consecutive same-verb file lines so the transcript stays compact."""
+    """Merge consecutive same-verb file rows or read-only exploration steps compactly."""
 
     left = _DONE_FILE_ACTIVITY.fullmatch(previous)
     right = _DONE_FILE_ACTIVITY.fullmatch(current)
-    if not left or not right:
+    if left and right:
+        left_verb = _VERB_ALIASES.get(left.group("verb"), left.group("verb"))
+        right_verb = _VERB_ALIASES.get(right.group("verb"), right.group("verb"))
+        if (
+            left_verb == right_verb
+            and " · " not in left.group("body")
+            and " · " not in right.group("body")
+        ):
+            paths, extra = _split_activity_files(left.group("body"))
+            more, more_extra = _split_activity_files(right.group("body"))
+            return f"✓ {left_verb} {_format_activity_files(paths + more, extra + more_extra)}"
+
+    left_segs = _parse_exploration_line(previous)
+    if left_segs is None:
         return None
-    left_verb = _VERB_ALIASES.get(left.group("verb"), left.group("verb"))
-    right_verb = _VERB_ALIASES.get(right.group("verb"), right.group("verb"))
-    if left_verb != right_verb:
+    if not current.startswith("✓ ") or "[media:" in current:
         return None
-    if " · " in left.group("body") or " · " in right.group("body"):
+    current_body = current[2:].strip()
+    if " · " in current_body or current_body.startswith("Explored"):
         return None
-    paths, extra = _split_activity_files(left.group("body"))
-    more, more_extra = _split_activity_files(right.group("body"))
-    return f"✓ {left_verb} {_format_activity_files(paths + more, extra + more_extra)}"
+    right_seg = _parse_readonly_discovery_segment(current_body)
+    if right_seg is None:
+        return None
+
+    merged: list[tuple[str, int, list[str]]] = [
+        (verb, count, list(items)) for verb, count, items in left_segs
+    ]
+    r_verb, r_count, r_items = right_seg
+    updated = False
+    for idx, (m_verb, m_count, m_items) in enumerate(merged):
+        if m_verb == r_verb:
+            merged[idx] = (
+                m_verb,
+                m_count + r_count,
+                list(dict.fromkeys([*m_items, *r_items])) if m_verb in {"LSP", "Git"} else [],
+            )
+            updated = True
+            break
+    if not updated:
+        merged.append((r_verb, r_count, list(r_items)))
+    rendered_parts = [_format_exploration_segment(v, c, it) for v, c, it in merged]
+    return "✓ Explored · " + " · ".join(rendered_parts)
 
 
-def _welcome_renderable(theme: ThemePalette) -> Group:
-    """Pair Noah's mark with useful, directly accessible first actions."""
+def _welcome_renderable(
+    theme: ThemePalette,
+    *,
+    compact: bool = False,
+    context_line: str = "",
+) -> Group:
+    """Pair Noah's mark with workspace context and clean horizontal first actions."""
 
     shortcuts = Text(justify="center")
-    for key, label, action in (
-        ("F9", "Start a team", "team_setup"),
-        ("Ctrl+D", "Review changes", "review_changes"),
-        ("Ctrl+O", "Resume work", "sessions"),
+    for idx, (key, label, action) in enumerate(
+        (
+            ("Ctrl+O", "Resume work", "sessions"),
+            ("Ctrl+D", "Review changes", "review_changes"),
+            ("F9", "Start a team", "team_setup"),
+        )
     ):
-        if shortcuts:
-            shortcuts.append("\n")
+        if idx > 0:
+            shortcuts.append("   ", style=theme.muted)
         click_meta = {"@click": f"app.{action}"}
         shortcuts.append(
             f" {key} ",
@@ -515,15 +773,22 @@ def _welcome_renderable(theme: ThemePalette) -> Group:
             ),
         )
 
-    return Group(
-        *(Text(line, style=f"bold {theme.text}", justify="center") for line in NOAH_WORDMARK),
-        Text("NOAH  /  C  O  D  E", style=f"bold {theme.accent}", justify="center"),
-        Text("───  agent at work  ───", style=theme.muted, justify="center"),
-        Text(""),
-        Text("Describe a task below, or choose where to start.", style=theme.text, justify="center"),
-        Text(""),
-        shortcuts,
-    )
+    rows: list[Text] = []
+    if compact:
+        rows.append(Text("◆ NOAH", style=f"bold {theme.accent}", justify="center"))
+        rows.append(Text("agent at work", style=theme.muted, justify="center"))
+    else:
+        rows.extend(Text(line, style=f"bold {theme.text}", justify="center") for line in NOAH_WORDMARK)
+        tagline = Text(justify="center")
+        tagline.append("◆ NOAH", style=f"bold {theme.accent}")
+        tagline.append(" · agent at work", style=theme.muted)
+        rows.append(tagline)
+    if context_line:
+        rows.append(Text(""))
+        rows.append(Text(context_line, style=theme.muted, justify="center"))
+    rows.append(Text(""))
+    rows.append(shortcuts)
+    return Group(*rows)
 
 
 def _read_plan_cached_state(
@@ -1358,7 +1623,7 @@ class NoahCodeApp(App[None]):
         self._loader_timer: Timer | None = None
         self._status_timer: Timer | None = None
         self._working_loader_signature: str | None = None
-        self._working_status_signature: tuple[str, ...] | None = None
+        self._working_status_signature: tuple[object, ...] | None = None
         self._working_banner_visible = False
         self._activity_title_signature: tuple[str, ...] | None = None
         self._stream_timer: Timer | None = None
@@ -1422,8 +1687,12 @@ class NoahCodeApp(App[None]):
         self._cached_workspace_symbols: list[WorkspaceSymbol] = []
         self._workspace_symbols_refreshed_at = 0.0
         self._config_commands: list[CommandSuggestion] | None = None
-        self._composer_rows = 4
+        self._composer_rows = 3
         self._composer_expanded = False
+        self._layout_width = 0
+        self._layout_height = 0
+        self._turn_started_at: float | None = None
+        self._welcome_signature: object = None
         self._composer_drafts: list[str] = []
         self._history_index: int | None = None
         self._history_stash = ""
@@ -1455,7 +1724,7 @@ class NoahCodeApp(App[None]):
         return variables
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="header")
+        yield ActionStatic("", id="header")
         yield Static("", id="notice-banner", markup=False)
         with Horizontal(id="workspace-layout"):
             with Vertical(id="primary-pane"):
@@ -1502,10 +1771,10 @@ class NoahCodeApp(App[None]):
             id="composer",
             language=None,
             soft_wrap=True,
-            placeholder="Describe the outcome you want, or type / for commands",
+            placeholder=_IDLE_COMPOSER_PLACEHOLDER,
         )
         yield ActionStatic(
-            "Enter send · Shift+Enter newline · / commands · F4 work",
+            "Enter send · / commands · Ctrl+D review · F1 help",
             id="context-hint",
         )
 
@@ -1701,16 +1970,9 @@ class NoahCodeApp(App[None]):
         composer.register_theme(_text_area_theme(palette))
         composer.theme = palette.name
         self.refresh_css(animate=False)
-        self.query_one("#welcome", Static).update(
-            _welcome_renderable(palette),
-            layout=False,
-        )
+        self._refresh_welcome(force=True)
         self._rerender_transcript()
-        if (
-            self._model_preview
-            or (self._model_reasoning_preview and self.host.config.ui.show_reasoning)
-            or self._model_tool_progress
-        ):
+        if self._has_stream_preview_content():
             self._render_model_stream_preview()
         subagent_strip = self.query_one_optional("#subagent-strip", Static)
         if subagent_strip is not None:
@@ -2128,10 +2390,7 @@ class NoahCodeApp(App[None]):
                 self._set_agent_state(AgentDisplayState.READY)
                 self._pre_prompt_status = "Ready for your first prompt"
             self._base_commands = _build_base_commands(self.host._custom_commands)
-            self.query_one("#welcome", Static).update(
-                _welcome_renderable(self.theme_palette),
-                layout=False,
-            )
+            self._refresh_welcome(force=True)
             resume = getattr(self.host, "resume_interrupted_run", None)
             if callable(resume):
                 self._turn_task = asyncio.current_task()
@@ -2169,6 +2428,8 @@ class NoahCodeApp(App[None]):
         self._apply_layout(event.size.width, event.size.height)
 
     def _apply_layout(self, width: int, height: int) -> None:
+        self._layout_width = width
+        self._layout_height = height
         visible = (
             width >= WIDE_MIN_COLUMNS and height >= 24
             if self._sidebar_visible is None
@@ -2226,16 +2487,25 @@ class NoahCodeApp(App[None]):
         """Set the semantic state and its display detail."""
 
         self._agent_state = state
-        self._state_detail = " ".join(detail.split())
+        self._state_detail = _humanize_status_detail(detail)
         self._sync_status_timers()
 
     def _working_state_visible(self) -> bool:
-        return self.ui.busy or self._agent_state in _STATUS_LANE_STATES
+        return (
+            self.ui.busy
+            or bool(self._active_activity_id and self._active_activity_id in self._activities)
+            or bool(self._model_tool_progress)
+            or self._agent_state in _STATUS_LANE_STATES
+        )
 
     def _animation_active(self) -> bool:
         return (
             bool(self.host.config.ui.animations)
-            and self.ui.busy
+            and (
+                self.ui.busy
+                or bool(self._active_activity_id and self._active_activity_id in self._activities)
+                or bool(self._model_tool_progress)
+            )
             and self._agent_state in _ANIMATED_STATES
         )
 
@@ -2444,16 +2714,105 @@ class NoahCodeApp(App[None]):
             self._rail_dirty = True
         self.update_chrome()
 
+    def _todo_items_and_active(self) -> tuple[list[Any], str, Any]:
+        """Safely fetch (todos, active_todo_id, todos_obj) from local or remote host."""
+
+        if self.host._agent is None:
+            return [], "", None
+        todos_obj = getattr(self.host.agent, "todos", None)
+        if todos_obj is None:
+            return [], "", None
+        todos: list[Any] = []
+        with contextlib.suppress(Exception):
+            candidate = todos_obj.list_todos()
+            if isinstance(candidate, list):
+                todos = candidate
+        active_id = ""
+        active_fn = getattr(todos_obj, "active", None)
+        if callable(active_fn):
+            with contextlib.suppress(Exception):
+                active_todo = active_fn()
+                if active_todo is not None:
+                    active_id = str(getattr(active_todo, "id", "") or "")
+        return todos, active_id, todos_obj
+
+    def _active_todo_summary(self) -> tuple[str, str] | None:
+        """Return ``('done/total', 'active title')`` for the unified live turn bar."""
+
+        todos, active_id, todos_obj = self._todo_items_and_active()
+        if not todos:
+            return None
+        total = len(todos)
+        done = 0
+        in_progress_todo: Any = None
+        next_open_todo: Any = None
+        blocked_todo: Any = None
+        for todo in todos:
+            eff = _todo_effective_status(todo, active_id=active_id, todos_obj=todos_obj)
+            if eff == "done":
+                done += 1
+            elif eff == "in_progress":
+                if in_progress_todo is None:
+                    in_progress_todo = todo
+            elif eff == "blocked":
+                if blocked_todo is None:
+                    blocked_todo = todo
+            else:
+                if next_open_todo is None:
+                    next_open_todo = todo
+        chosen = in_progress_todo or next_open_todo or blocked_todo
+        if chosen is None:
+            return None
+        title = " ".join(str(getattr(chosen, "title", "Untitled") or "Untitled").split())
+        view_width = self._layout_width or self.size.width
+        title_limit = 22 if view_width < 100 else 36
+        return f"{done}/{total}", _truncate_middle(title, title_limit)
+
+    def _refresh_welcome(self, *, force: bool = False) -> None:
+        """Keep the workspace-aware welcome card synced with height, repo, model, and theme."""
+
+        with contextlib.suppress(Exception):
+            welcome = self.query_one_optional("#welcome", Static)
+            if welcome is None:
+                return
+            if not force and welcome.styles.display == "none":
+                return
+            palette = self.theme_palette
+            meta = self.host.meta
+            repository = self.host.workspace.root.name or str(self.host.workspace.root)
+            if meta and meta.worktree_name:
+                repository = f"{repository} · {meta.worktree_name}"
+            branch = self._repository_snapshot.branch if self._repository_snapshot else ""
+            view_width = self._layout_width or self.size.width
+            view_height = self._layout_height or self.size.height
+            raw_model = str(meta.model if meta else self.host.config.model)
+            display_model = (
+                raw_model.split("/", 1)[-1]
+                if view_width < 95 and "/" in raw_model
+                else raw_model
+            )
+            parts = [repository]
+            if branch:
+                parts.append(branch)
+            if display_model:
+                parts.append(display_model)
+            context_line = _truncate_middle(" · ".join(parts), max(40, view_width - 10))
+            compact = view_height <= COMPACT_MAX_ROWS
+            signature = (palette.name, compact, context_line)
+            if not force and signature == self._welcome_signature:
+                return
+            self._welcome_signature = signature
+            welcome.update(
+                _welcome_renderable(palette, compact=compact, context_line=context_line),
+                layout=False,
+            )
+
     def _update_working_banner(self) -> None:
-        """Keep an obvious animated turn indicator visible between tool calls."""
+        """Keep the unified animated turn bar visible throughout the entire active turn."""
 
         with contextlib.suppress(Exception):
             banner = self.query_one("#working-banner", Horizontal)
-            activity = self._activities.get(self._active_activity_id or "")
-            activity_visible = activity is not None and activity.label not in _HIDDEN_ACTIVITY
-            if not self._working_state_visible() or activity_visible:
-                if activity_visible:
-                    self._update_activity_title()
+            if not self._working_state_visible():
                 if self._working_banner_visible:
                     banner.styles.display = "none"
                     self._working_banner_visible = False
@@ -2465,26 +2824,35 @@ class NoahCodeApp(App[None]):
             if not self._working_banner_visible:
                 banner.styles.display = "block"
                 self._working_banner_visible = True
-            self._update_activity_title()
+            live = self.query_one_optional("#live-activity", Vertical)
+            if live is not None and live.styles.display == "block":
+                self._update_activity_title()
 
-    def _working_status_content(self) -> tuple[str, str, str]:
-        label = self._state_detail or _STATE_LABELS[self._agent_state].capitalize()
+    def _working_status_content(self) -> tuple[str, str, str, tuple[str, str] | None, str]:
+        label = _humanize_status_detail(self._state_detail) or _STATE_LABELS[self._agent_state].capitalize()
         elapsed = ""
-        if self._active_activity_id and self._active_activity_id in self._activities:
-            record = self._activities[self._active_activity_id]
+        progress = ""
+        record = self._activities.get(self._active_activity_id or "")
+        if record is not None:
             label = record.label
             progress = self._activity_progress(record)
-            if progress:
-                label = f"{label} · {progress}"
             seconds = int(record.duration)
             if seconds >= 1:
-                elapsed = f"  {seconds}s"
+                elapsed = f"{seconds}s"
+        elif self._turn_started_at is not None and self._agent_state in _ANIMATED_STATES:
+            seconds = int(max(time.monotonic() - self._turn_started_at, 0.0))
+            if seconds >= 1:
+                elapsed = f"{seconds}s"
+        todo_summary = self._active_todo_summary()
         thought = ""
         if self._agent_state in _ANIMATED_STATES:
-            thought = " ".join(self._last_thought.split())
+            raw_thought = self._last_thought
+            if not raw_thought and record is not None and record.thought:
+                raw_thought = record.thought.splitlines()[-1]
+            thought = " ".join(raw_thought.split())
             if len(thought) > 60:
                 thought = thought[:57] + "…"
-        return label, elapsed, thought
+        return label, elapsed, progress, todo_summary, thought
 
     @staticmethod
     def _activity_progress(record: ActivityRecord) -> str:
@@ -2554,17 +2922,28 @@ class NoahCodeApp(App[None]):
 
     def _update_working_status(self) -> None:
         palette = self.theme_palette
-        label, elapsed, thought = self._working_status_content()
-        signature = (label, elapsed, thought)
+        label, elapsed, progress, todo_summary, thought = self._working_status_content()
+        narrow = (self._layout_width or self.size.width) < 95
+        display_label = (
+            _compact_working_label(label, 34) if narrow and todo_summary and len(label) > 34 else label
+        )
+        signature = (display_label, elapsed, progress, todo_summary, thought, palette.name)
         if signature == self._working_status_signature:
             return
-        parts: list[tuple[str, str]] = [
-            (label, palette.text),
-            (elapsed, palette.muted),
-        ]
+        status = Text(no_wrap=True, overflow="ellipsis")
+        status.append(display_label, style=palette.text)
+        if elapsed:
+            status.append(f"  {elapsed}", style=palette.muted)
+        if progress:
+            status.append(f"  · {progress}", style=palette.accent)
+        if todo_summary is not None:
+            ratio, todo_title = todo_summary
+            status.append("  · ", style=palette.muted)
+            status.append("▸ ", style=f"bold {palette.accent}")
+            status.append(f"{ratio} {todo_title}", style=palette.muted)
         if thought:
-            parts.append((f"  ↳  {thought}", palette.muted))
-        self.query_one("#working-status", Static).update(Text.assemble(*parts), layout=False)
+            status.append(f"  ↳ {thought}", style=palette.muted)
+        self.query_one("#working-status", Static).update(status, layout=False)
         self._working_status_signature = signature
 
     def _update_activity_title(self) -> None:
@@ -2663,7 +3042,6 @@ class NoahCodeApp(App[None]):
             return
         loader.update(
             Text.assemble(
-                ("NOAH  ", f"bold {palette.accent}"),
                 *((character, loader_styles[character]) for character in frame),
                 ("  ", palette.muted),
             ),
@@ -2677,7 +3055,7 @@ class NoahCodeApp(App[None]):
         meta = self.host.meta
         palette = self.theme_palette
         mode = self.host.agent.mode if self.host._agent else self.host.config.mode
-        model = meta.model if meta else self.host.config.model
+        model = str(meta.model if meta else self.host.config.model)
         effort = getattr(meta, "reasoning_effort", None) if meta else None
         if not isinstance(effort, str):
             effort = self.host.config.reasoning_effort
@@ -2685,45 +3063,147 @@ class NoahCodeApp(App[None]):
         repository = self.host.workspace.root.name or str(self.host.workspace.root)
         if meta and meta.worktree_name:
             repository = f"{repository} · {meta.worktree_name}"
-        state = _STATE_LABELS[self._agent_state]
-        unread = f"  {self._unread_count} new" if self._unread_count else ""
+        snapshot = self._repository_snapshot
+        branch = snapshot.branch if snapshot else ""
+        dirty_count = (
+            snapshot.staged + snapshot.modified + snapshot.untracked
+            if snapshot is not None
+            else 0
+        )
+        state = (
+            _STATE_LABELS[self._agent_state]
+            if self._agent_state != AgentDisplayState.READY
+            else ""
+        )
+        unread = f"{self._unread_count} new" if self._unread_count else ""
         queued = self._steer_queued_label()
-        queued_bit = f"  {queued}" if queued else ""
-        branch = self._repository_snapshot.branch if self._repository_snapshot else ""
-        location = f"{repository}  {branch}" if branch else repository
-        loc_limit = 30 if self.size.width >= 100 else 22
-        header_location = _truncate_middle(location, loc_limit)
-        model_width = max(12, min(48, self.size.width - len(header_location) - len(state) - 24))
-        header_model = _truncate_middle(str(model), model_width)
+        view_width = self._layout_width or self.size.width
+        display_model = (
+            model.split("/", 1)[-1]
+            if view_width < 105 and "/" in model
+            else model
+        )
         header_signature = "|".join(
-            (header_location, mode, header_model, effort_label, state, queued_bit, unread)
+            (
+                repository,
+                branch,
+                str(dirty_count),
+                mode,
+                display_model,
+                effort_label,
+                state,
+                queued,
+                unread,
+                str(view_width),
+                palette.name,
+            )
         )
         if force or header_signature != self._header_text:
             self._header_text = header_signature
-            header = Text()
-            header.append(" NOAH ", style=f"bold {palette.accent}")
-            header.append(f" {header_location} ", style=palette.text)
-            header.append(f" {mode.upper()} ", style=f"bold {palette.canvas} on {palette.accent}")
-            header.append(
-                f"   {state}",
-                style=(
+            available = max(view_width - 4, 24)
+
+            # Build right-aligned status, model, effort, and subtle clickable mode pill.
+            right = Text(no_wrap=True)
+
+            def _sep_right() -> None:
+                if right.cell_len > 0:
+                    right.append("  ", style=palette.muted)
+
+            if state:
+                state_color = (
                     palette.error
-                    if self._agent_state == AgentDisplayState.ERROR
+                    if self._agent_state in {AgentDisplayState.ERROR, AgentDisplayState.CANCELLING}
                     else palette.warning
-                    if self._working_state_visible()
-                    else palette.muted
-                ),
-            )
-            if queued_bit:
-                header.append(queued_bit, style=palette.warning)
+                    if self._agent_state in _STATUS_LANE_STATES
+                    else palette.accent
+                )
+                right.append(f"● {state}", style=state_color)
+            if queued:
+                _sep_right()
+                right.append(
+                    queued,
+                    style=Style(
+                        color=palette.warning,
+                        underline=False,
+                        meta={"@click": "app.queue_manager"},
+                    ),
+                )
             if unread:
-                header.append(unread, style=palette.accent)
-            if self.size.width >= 70:
-                header.append(f"  {header_model}", style=palette.muted)
-                if effort_label != "auto" and self.size.width >= 100:
-                    header.append(f" · r:{effort_label}", style=palette.muted)
+                _sep_right()
+                right.append(
+                    unread,
+                    style=Style(
+                        color=palette.accent,
+                        underline=False,
+                        meta={"@click": "app.scroll_live"},
+                    ),
+                )
+            if view_width >= 70 and display_model:
+                _sep_right()
+                model_budget = 44 if view_width >= 105 else 24
+                shown_model = _truncate_middle(display_model, model_budget)
+                right.append(
+                    shown_model,
+                    style=Style(
+                        color=palette.muted,
+                        underline=False,
+                        meta={"@click": "app.model_setup"},
+                    ),
+                )
+                if effort_label != "auto" and view_width >= 95:
+                    right.append(" · ", style=palette.muted)
+                    right.append(
+                        effort_label,
+                        style=Style(
+                            color=palette.muted,
+                            underline=False,
+                            meta={"@click": "app.reasoning_setup"},
+                        ),
+                    )
+            _sep_right()
+            mode_style = Style(
+                color=palette.accent if mode == "plan" else palette.muted,
+                bgcolor=palette.raised,
+                bold=True,
+                underline=False,
+                meta={"@click": "app.toggle_mode"},
+            )
+            right.append(f" {mode.upper()} ", style=mode_style)
+
+            # Build left-aligned mark + repo · branch [●N], bounded so right never clips.
+            left = Text(no_wrap=True)
+            left.append("◆ NOAH", style=f"bold {palette.accent}")
+            dirty_suffix = f" ●{dirty_count}" if dirty_count > 0 else ""
+            loc_budget = max(8, available - right.cell_len - left.cell_len - len(dirty_suffix) - 4)
+            location = f"{repository} · {branch}" if branch else repository
+            if len(location) <= loc_budget:
+                left.append(f"  {repository}", style=palette.text)
+                if branch:
+                    left.append(f" · {branch}", style=palette.muted)
+            else:
+                left.append(f"  {_truncate_middle(location, loc_budget)}", style=palette.text)
+            if dirty_suffix:
+                left.append(dirty_suffix, style=palette.warning)
+
+            gap = max(available - left.cell_len - right.cell_len, 2)
+            header = Text(no_wrap=True, overflow="ellipsis")
+            header.append_text(left)
+            header.append(" " * gap, style=palette.muted)
+            header.append_text(right)
             with contextlib.suppress(Exception):
                 self.query_one("#header", Static).update(header, layout=False)
+
+        with contextlib.suppress(Exception):
+            composer = self.query_one("#composer", ComposerTextArea)
+            target_placeholder = (
+                _BUSY_COMPOSER_PLACEHOLDER
+                if self.ui.busy and self._agent_ready
+                else _IDLE_COMPOSER_PLACEHOLDER
+            )
+            if composer.placeholder != target_placeholder:
+                composer.placeholder = target_placeholder
+
+        self._refresh_welcome(force=force)
 
         focused = getattr(self.focused, "id", None)
         if focused == "conversation":
@@ -2733,15 +3213,13 @@ class NoahCodeApp(App[None]):
         elif focused == "context-rail":
             hint = "Sidebar · ↑/↓ scroll · Ctrl+D review · F8 hide · Tab next pane"
         elif self.ui.busy and self._agent_ready:
-            hint = "Enter queue · Ctrl+C stop · F5 queue · Ctrl+D review · F1 help"
+            hint = "Enter queue · Ctrl+C stop · F5 manage · F1 help"
         elif getattr(self.host, "queue_paused", False) is True:
             hint = "Queue paused · Enter queue · F5 manage · Ctrl+P commands · F1 help"
         else:
             hint = "Enter send · / commands · Ctrl+D review · F1 help"
-            if self.size.width >= 120:
-                hint += " · F9 team"
-            if self.size.width >= 150:
-                hint += " · Alt+Enter expand · Tab next pane"
+            if view_width >= 135:
+                hint += " · Ctrl+B mode"
         self._update_context_hint(hint)
 
         if force or self._rail_dirty:
@@ -3033,15 +3511,16 @@ class NoahCodeApp(App[None]):
         text.append("Now\n", style=f"bold {palette.accent}")
         if self._active_activity_id and self._active_activity_id in self._activities:
             text.append(
-                _truncate_middle(self._activities[self._active_activity_id].label, 29),
+                _truncate_middle(self._activities[self._active_activity_id].label, 25),
                 style=palette.text,
             )
         elif not self._session_has_prompt and self._pre_prompt_status:
             text.append(self._pre_prompt_status, style=palette.text)
         elif self._agent_state != AgentDisplayState.READY:
             text.append(_STATE_LABELS[self._agent_state].capitalize(), style=palette.warning)
-            if self._state_detail:
-                text.append(f"\n{_truncate_middle(self._state_detail, 58)}", style=palette.text)
+            clean_detail = _humanize_status_detail(self._state_detail)
+            if clean_detail:
+                text.append(f"\n{_truncate_middle(clean_detail, 50)}", style=palette.text)
         else:
             text.append("Ready for your next prompt", style=palette.muted)
         queued = self._steer_queued_label()
@@ -3068,7 +3547,7 @@ class NoahCodeApp(App[None]):
             text.append(" · ".join(counts), style=palette.text)
             for name in snapshot.paths[:4]:
                 display = name.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-                text.append(f"\n{_truncate_middle(display, 29)}", style=palette.text)
+                text.append(f"\n{_truncate_middle(display, 25)}", style=palette.text)
             if len(snapshot.paths) > 4:
                 text.append(f"\n+{len(snapshot.paths) - 4} more files", style=palette.muted)
             text.append("\n")
@@ -3091,12 +3570,7 @@ class NoahCodeApp(App[None]):
                 ),
             )
 
-        todos: list[Any] = []
-        if self.host._agent is not None:
-            with contextlib.suppress(Exception):
-                candidate = self.host.agent.todos.list_todos()
-                if isinstance(candidate, list):
-                    todos = candidate
+        todos, active_todo_id, todos_obj = self._todo_items_and_active()
         self._cached_plan_stat, self._cached_plan_text = _read_plan_cached_state(
             Path(self.host.workspace.root),
             self._cached_plan_stat,
@@ -3107,19 +3581,34 @@ class NoahCodeApp(App[None]):
             text.append("\n\nPlan\n", style=f"bold {palette.accent}")
             if plan_text:
                 first = plan_text.lstrip("# ").splitlines()[0].strip()
-                text.append(f"{_truncate_middle(first, 29)}\n", style=palette.text)
+                text.append(f"{_truncate_middle(first, 25)}\n", style=palette.text)
             if todos:
-                done = sum(1 for todo in todos if getattr(todo, "status", "") == "done")
+                statuses = [
+                    (todo, _todo_effective_status(todo, active_id=active_todo_id, todos_obj=todos_obj))
+                    for todo in todos
+                ]
+                done = sum(1 for _todo, st in statuses if st == "done")
                 text.append(f"{done}/{len(todos)} complete", style=palette.muted)
-                visible = [todo for todo in todos if getattr(todo, "status", "") != "done"][:4]
-                for todo in visible:
-                    blocked = getattr(todo, "status", "") == "blocked"
-                    icon = "!" if blocked else "○"
-                    title = _truncate_middle(str(getattr(todo, "title", "Untitled")), 27)
-                    text.append(
-                        f"\n{icon} {title}", style=palette.error if blocked else palette.text
-                    )
-                remaining = len(todos) - done - len(visible)
+                incomplete = [(todo, st) for todo, st in statuses if st != "done"]
+                if len(incomplete) > 4:
+                    in_prog = [pair for pair in incomplete if pair[1] == "in_progress"]
+                    others = [pair for pair in incomplete if pair[1] != "in_progress"]
+                    visible = (in_prog + others)[:4]
+                else:
+                    visible = incomplete[:4]
+                for todo, st in visible:
+                    title = _truncate_middle(str(getattr(todo, "title", "Untitled")), 23)
+                    text.append("\n")
+                    if st == "in_progress":
+                        text.append("▸ ", style=f"bold {palette.accent}")
+                        text.append(title, style=f"bold {palette.text}")
+                    elif st == "blocked":
+                        text.append("! ", style=palette.error)
+                        text.append(title, style=palette.error)
+                    else:
+                        text.append("○ ", style=palette.muted)
+                        text.append(title, style=palette.text)
+                remaining = len(incomplete) - len(visible)
                 if remaining > 0:
                     text.append(f"\n+{remaining} more · /todos", style=palette.muted)
 
@@ -3489,14 +3978,18 @@ class NoahCodeApp(App[None]):
 
     @on(UIStateChanged)
     def _ui_state_changed(self) -> None:
-        if self.ui.busy and self._agent_state == AgentDisplayState.READY:
-            self._set_agent_state(AgentDisplayState.THINKING)
+        if self.ui.busy:
+            if self._turn_started_at is None:
+                self._turn_started_at = time.monotonic()
+            if self._agent_state == AgentDisplayState.READY:
+                self._set_agent_state(AgentDisplayState.THINKING)
         elif (
             not self.ui.busy
             and self._agent_state in (_ANIMATED_STATES | {AgentDisplayState.CANCELLING})
             and self._turn_task is None
             and not self._host_is_busy()
         ):
+            self._turn_started_at = None
             self._set_agent_state(AgentDisplayState.READY)
         self._sync_status_timers()
         self._rail_dirty = True
@@ -3522,7 +4015,6 @@ class NoahCodeApp(App[None]):
         return bool(
             self._model_preview
             or (self._model_reasoning_preview and self.host.config.ui.show_reasoning)
-            or self._model_tool_progress
         )
 
     def _render_model_stream_preview(self) -> None:
@@ -3555,13 +4047,6 @@ class NoahCodeApp(App[None]):
                 palette=palette,
             )
             parts.extend([header, Padding(body, (0, 0, 0, 2))])
-        if self._model_tool_progress:
-            parts.append(
-                Padding(
-                    Text(f"◆ {self._model_tool_progress}", style=Style(color=palette.muted, italic=True)),
-                    (0, 0, 0, 2),
-                )
-            )
         preview.update(Group(*parts))
         preview.display = True
         with contextlib.suppress(Exception):
@@ -3612,6 +4097,7 @@ class NoahCodeApp(App[None]):
             elif event.meta.get("call_id") == self._model_call_id:
                 if phase in {"finish", "error", "cancel"}:
                     self._clear_model_stream_preview()
+                    self._update_working_banner()
                 elif phase == "reasoning":
                     self._model_thinking_chars += len(event.text)
                     self._model_reasoning_preview = (
@@ -3620,11 +4106,11 @@ class NoahCodeApp(App[None]):
                     if self.host.config.ui.show_reasoning:
                         self._schedule_model_stream_preview()
                 elif phase == "tool_progress":
-                    progress_msg = event.text.strip()
+                    progress_msg = _humanize_tool_progress(event.text.strip())
                     if progress_msg:
                         self._model_tool_progress = progress_msg
                         self._set_agent_state(AgentDisplayState.RUNNING, progress_msg)
-                        self._schedule_model_stream_preview()
+                        self._update_working_banner()
                 elif phase == "text":
                     self._model_tool_progress = ""
                     self._model_preview = (self._model_preview + event.text)[-12_000:]
@@ -3681,7 +4167,11 @@ class NoahCodeApp(App[None]):
             self._append_entry(TranscriptEntry("SUMMARY", text, True))
         elif event.kind == HostEventKind.STATUS:
             kind = event.meta.get("kind")
-            if kind == "theme":
+            if kind == "todos":
+                self._working_status_signature = None
+                self._rail_dirty = True
+                self._update_working_banner()
+            elif kind == "theme":
                 self.apply_theme(str(event.meta.get("theme", self._theme_name)))
             elif kind == "animations":
                 self.host.config.ui.animations = bool(event.meta.get("enabled", True))
@@ -3921,13 +4411,8 @@ class NoahCodeApp(App[None]):
         output = self.query_one("#activity-output", RichLog)
         output.clear()
         live = self.query_one("#live-activity", Vertical)
-        if record.label in _HIDDEN_ACTIVITY:
-            live.styles.display = "none"
-        else:
-            self._activity_title_signature = None
-            self._update_activity_title()
-            live.styles.display = "block"
-            live.styles.height = 3
+        live.styles.display = "none"
+        self._activity_title_signature = None
         self._update_working_banner()
 
     def _queue_activity_output(self, event: HostEvent) -> None:
@@ -3941,12 +4426,14 @@ class NoahCodeApp(App[None]):
         live = self.query_one("#live-activity", Vertical)
         if live.styles.display != "block":
             live.styles.display = "block"
+            live.styles.height = 6
         stream = str(event.meta.get("stream", "stdout"))
         record.append(event.text, self.host.config.max_output_chars)
         self._activity_title_signature = None
         self._working_status_signature = None
         self._update_activity_title()
         self._update_working_status()
+        self._update_working_banner()
         self._stream_fragments.append((stream, event.text))
         if self._stream_timer is None:
             self._stream_timer = self.set_timer(STREAM_FLUSH_SECONDS, self._flush_stream)
@@ -4143,6 +4630,7 @@ class NoahCodeApp(App[None]):
         self._update_subagent_strip()
         self._clear_model_stream_preview()
         self._model_call_id = ""
+        self._turn_started_at = None
         with contextlib.suppress(Exception):
             self.query_one("#live-activity", Vertical).styles.display = "none"
 
@@ -6996,10 +7484,7 @@ class NoahCodeApp(App[None]):
         self.query_one("#conversation", RichLog).clear()
         self.query_one("#conversation", RichLog).styles.display = "none"
         self.query_one("#welcome", Static).styles.display = "block"
-        self.query_one("#welcome", Static).update(
-            _welcome_renderable(self.theme_palette),
-            layout=False,
-        )
+        self._refresh_welcome(force=True)
         if self._available_update is not None:
             self._show_notice(
                 f"Update available  {self._available_update.current} → "
@@ -7885,14 +8370,23 @@ class NoahCodeApp(App[None]):
         self._toggle_mode(target)
 
     def action_toggle_activity_output(self) -> None:
-        """Expand or collapse the current tool's captured output."""
+        """Open, expand, or collapse the current tool's captured output drawer."""
 
         activity_id = self._active_activity_id
         if not activity_id or activity_id not in self._activities:
             return
-        self._activity_expanded = not self._activity_expanded
+        live = self.query_one("#live-activity", Vertical)
         record = self._activities[activity_id]
-        self.query_one("#live-activity", Vertical).styles.height = (
+        if live.styles.display != "block":
+            live.styles.display = "block"
+            live.styles.height = (
+                min(max(record.line_count + 3, 6), 12) if self._activity_expanded else 6
+            )
+            self._activity_title_signature = None
+            self._update_activity_title()
+            return
+        self._activity_expanded = not self._activity_expanded
+        live.styles.height = (
             min(max(record.line_count + 3, 6), 12) if self._activity_expanded else 6
         )
         self._activity_title_signature = None
@@ -8279,6 +8773,8 @@ class NoahCodeApp(App[None]):
             self._subagent_logged_queued.clear()
             self._update_subagent_strip()
         started_at = time.monotonic()
+        if is_agent_turn:
+            self._turn_started_at = started_at
         turn_timeline = self._timeline_begin(
             "Team request" if team_request else "Turn started",
             "turn",
@@ -8288,10 +8784,6 @@ class NoahCodeApp(App[None]):
         latest = getattr(journal, "latest_turn", None)
         before_turn = latest() if callable(latest) else None
         before_turn_id = getattr(before_turn, "turn_id", None)
-        try:
-            before_cost = float(self.host.usage_snapshot().cost_usd)
-        except (AttributeError, TypeError, ValueError):
-            before_cost = None
         before_files: dict[str, tuple[object, ...]] | None = None
         outcome = "complete"
         try:
@@ -8349,7 +8841,6 @@ class NoahCodeApp(App[None]):
                     if latest_turn is not None and latest_turn.turn_id != before_turn_id:
                         paths.update(str(mutation.path) for mutation in latest_turn.mutations)
                     journal_paths = paths.copy()
-                    observed = False
                     if before_files is not None:
                         try:
                             after_files = await self.host.agent.git.change_fingerprints()
@@ -8359,43 +8850,42 @@ class NoahCodeApp(App[None]):
                                 for key in before_files.keys() | after_files.keys()
                                 if before_files.get(key) != after_files.get(key)
                             )
-                            observed = True
                         except Exception:  # noqa: BLE001
                             pass
                     changed_files = len(paths)
                     ledger = getattr(getattr(self.host.agent, "ws", None), "_verification", None)
                     records = await ledger.snapshot() if isinstance(ledger, CheckLedger) else []
-                    checks = _recorded_checks_text(records)
-                    undo_status = "undo unavailable"
+                    checks = _recorded_checks_text(records, compact=True)
+                    undo_available = False
                     if journal_paths and paths <= journal_paths:
                         try:
                             validate_undo = getattr(journal, "validate_undo", None)
                             if callable(validate_undo):
                                 await asyncio.to_thread(validate_undo)
-                                undo_status = "undo available · /undo"
+                                undo_available = True
                         except Exception:  # noqa: BLE001
                             pass
                     duration = time.monotonic() - started_at
-                    outcome_label = {
-                        "complete": "Turn complete",
+                    outcome_prefix = {
+                        "complete": "",
                         "failed": "Turn failed",
                         "cancelled": "Turn cancelled",
                         "needs_input": "Input needed",
                     }[outcome]
-                    receipt = f"{outcome_label} · {duration:.1f}s"
+                    receipt_parts: list[str] = []
+                    if outcome_prefix:
+                        receipt_parts.append(outcome_prefix)
+                    receipt_parts.append(f"{duration:.1f}s")
                     if changed_files:
-                        scope = "observed" if observed else "journaled"
-                        receipt += f" · {changed_files} file{'s' if changed_files != 1 else ''} changed ({scope})"
-                    receipt += f" · {checks}"
-                    after_cost: float | None
-                    try:
-                        after_cost = float(self.host.usage_snapshot().cost_usd)
-                    except (AttributeError, TypeError, ValueError):
-                        after_cost = None
-                    if before_cost is not None and after_cost is not None and after_cost > before_cost:
-                        receipt += f" · ${after_cost - before_cost:.4f}"
+                        receipt_parts.append(
+                            f"{changed_files} file{'s' if changed_files != 1 else ''} changed"
+                        )
+                    if checks:
+                        receipt_parts.append(checks)
                     if changed_files:
-                        receipt += f" · /diff review · {undo_status}"
+                        receipt_parts.append("/diff")
+                        receipt_parts.append("/undo" if undo_available else "undo unavailable")
+                    receipt = " · ".join(receipt_parts)
                     if self._checkpoint_pending:
                         receipt = f"◆ {receipt}"
                         self._checkpoint_pending = False

@@ -487,7 +487,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         "ERROR": palette.error,
         "SUMMARY": palette.accent,
         "STATUS": palette.muted,
-        "RECEIPT": palette.error if "failed" in entry.text.lower() else palette.text,
+        "RECEIPT": palette.error if "failed" in entry.text.lower() else palette.muted,
     }
     labels = {
         "YOU": "▌ You",
@@ -508,18 +508,19 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
             collapsed=entry.reasoning_collapsed,
             palette=palette,
         )
-        return Group(Padding(panel, (0, 0, 1, 2)))
+        return Group(Padding(panel, (1, 0, 0, 2)))
     if entry.role in {"ACTIVITY", "STATUS", "RECEIPT"}:
         text = Text(entry.text, style=colors[entry.role])
+        click_target = ""
         if entry.role == "ACTIVITY":
             click_target = (
                 f"app.activity_history({entry.activity_id!r})"
                 if entry.activity_id
                 else "app.activity_history"
             )
-            text.stylize(Style(meta={"@click": click_target}))
+            text.stylize(Style(underline=False, meta={"@click": click_target}))
         elif entry.role == "RECEIPT" and "/diff" in entry.text:
-            text.stylize(Style(meta={"@click": "app.review_changes"}))
+            text.stylize(Style(underline=False, meta={"@click": "app.review_changes"}))
         if entry.role in {"ACTIVITY", "STATUS"}:
             _stylize_file_refs(text, palette)
         diff_specs: list[tuple[str, str, int, int]] = []
@@ -536,9 +537,53 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         if diff_specs:
             from noah_code.ui.transcript import render_inline_edit_diff
 
-            parts: list[Any] = [Padding(text, (0, 0, 0, 2))]
-            for idx, (diff_path, diff_text, added, removed) in enumerate(diff_specs[:4]):
-                bottom_pad = 1 if idx == len(diff_specs[:4]) - 1 else 0
+            show_summary_line = bool(
+                entry.text.startswith(("✗", "⊘")) or " · " in entry.text
+            )
+            parts: list[Any] = [Padding(text, (0, 0, 0, 2))] if show_summary_line else []
+            if entry.text.startswith("✗"):
+                glyph, glyph_color = "✗", palette.error
+            elif entry.text.startswith("⊘"):
+                glyph, glyph_color = "⊘", palette.warning
+            else:
+                glyph, glyph_color = "✓", palette.success
+            verb = "Write" if re.match(r"^[✓✗⊘]\s+(?:Write|Wrote)\b", entry.text) else "Edit"
+            title_meta = {"@click": click_target} if click_target else None
+            for diff_path, diff_text, added, removed in diff_specs[:4]:
+                display_path = diff_path
+                if len(diff_specs) == 1 and diff_path:
+                    ref_match = re.search(rf"{re.escape(diff_path)}:\d+", entry.text)
+                    if ref_match is not None:
+                        display_path = ref_match.group(0)
+                panel_title = Text(no_wrap=True)
+                panel_title.append(
+                    f"{glyph} ",
+                    style=Style(
+                        color=glyph_color,
+                        bold=True,
+                        underline=False,
+                        meta=title_meta,
+                    ),
+                )
+                panel_title.append(
+                    f"{verb} ",
+                    style=Style(
+                        color=palette.text,
+                        bold=True,
+                        underline=False,
+                        meta=title_meta,
+                    ),
+                )
+                panel_title.append(
+                    display_path,
+                    style=Style(
+                        color=palette.text,
+                        bold=True,
+                        underline=False,
+                        meta=title_meta,
+                    ),
+                )
+                _stylize_file_refs(panel_title, palette)
                 parts.append(
                     Padding(
                         render_inline_edit_diff(
@@ -548,12 +593,16 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
                             removed=removed,
                             max_lines=16,
                             palette=palette,
+                            title_text=panel_title,
+                            click_target=click_target or None,
                         ),
-                        (0, 0, bottom_pad, 2),
+                        (0, 0, 0, 2),
                     )
                 )
             return Group(*parts)
-        return Group(Padding(text, (0, 0, 1, 2)))
+        if entry.role == "RECEIPT":
+            return Group(Padding(text, (1, 0, 0, 2)))
+        return Group(Padding(text, (0, 0, 0, 2)))
     label = Text(
         labels.get(entry.role, entry.role),
         style=f"bold {colors.get(entry.role, palette.muted)}",
@@ -563,7 +612,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
             from noah_code.ui.transcript import render_markdown_with_code_headers
 
             rendered = render_markdown_with_code_headers(entry.text, palette=palette)
-            return Group(label, Padding(rendered.renderable, (0, 0, 1, 2)))
+            return Group(Padding(label, (1, 0, 0, 0)), Padding(rendered.renderable, (0, 0, 0, 2)))
         normalized = _normalize_markdown(entry.text)
         from noah_code.ui.transcript import NoahMarkdown
 
@@ -578,7 +627,7 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         body = Text(entry.text, style=palette.text)
         if entry.role in {"ERROR", "COMMAND"}:
             _stylize_file_refs(body, palette)
-    return Group(label, Padding(body, (0, 0, 1, 2)))
+    return Group(Padding(label, (1, 0, 0, 0)), Padding(body, (0, 0, 0, 2)))
 
 
 _HIDDEN_ACTIVITY = frozenset({"Think", "Thinking", "Preparing", "Preparing response", "Working"})

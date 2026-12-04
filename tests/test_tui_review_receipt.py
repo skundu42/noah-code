@@ -215,7 +215,8 @@ async def test_receipt_includes_observed_shell_edits_and_failed_checks(tmp_path:
         await app._run_turn("fix it").wait()
         await pilot.pause()
         receipt = next(entry.text for entry in app._transcript_entries if entry.role == "RECEIPT")
-        assert "1 file changed (observed)" in receipt
+        assert "1 file changed" in receipt
+        assert "(observed)" not in receipt
         assert "ruff failed (exit 1)" in receipt
         assert "undo unavailable" in receipt
         assert "undo available" not in receipt
