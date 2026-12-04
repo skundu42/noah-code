@@ -169,6 +169,8 @@ Link:focus {
     padding: 0 2;
     background: $nc-surface;
     color: $nc-text;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 #notice-banner {
@@ -337,6 +339,8 @@ Link:focus {
 #working-status {
     width: 1fr;
     height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 .wide #context-rail {
@@ -357,6 +361,8 @@ Link:focus {
     height: 1;
     padding: 0 1;
     background: $nc-surface;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 #activity-output {

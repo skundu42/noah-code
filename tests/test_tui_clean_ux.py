@@ -348,10 +348,31 @@ async def test_unified_working_banner_stays_visible_with_todos_and_zero_layout_j
         status_obj = cast(Text, status_widget.content)
         assert status_obj.no_wrap is True
         assert status_obj.overflow == "ellipsis"
+        assert status_widget.styles.text_wrap == "nowrap"
+        assert status_widget.styles.text_overflow == "ellipsis"
+        for single_line_id in ("#header", "#activity-title"):
+            single_line_widget = app.query_one(single_line_id, Static)
+            assert single_line_widget.styles.text_wrap == "nowrap"
+            assert single_line_widget.styles.text_overflow == "ellipsis"
         status_plain = status_obj.plain
         assert "LSP diagnostics" in status_plain
         assert "▸ 1/3" in status_plain
         assert "Fix token" in status_plain
+        if size == (80, 24) and len(status_plain) > status_widget.content_size.width:
+            rendered_line = status_widget.render_line(0).text.rstrip()
+            assert rendered_line.endswith("…"), repr(rendered_line)
+
+        # Overflowing thought + todo text at 80x24 MUST truncate with trailing ellipsis on line 0.
+        if size == (80, 24):
+            ui.render(
+                HostEvent(
+                    HostEventKind.REASONING,
+                    "All 12 auth tests passed; checking remaining edge cases in token refresh",
+                )
+            )
+            await pilot.pause()
+            overflow_line = status_widget.render_line(0).text.rstrip()
+            assert overflow_line.endswith("…"), repr(overflow_line)
 
         # Live todo update mid-turn refreshes #working-status without polluting transcript.
         todos[1] = SimpleNamespace(id="2", title="Fix token refresh race", status="done")
