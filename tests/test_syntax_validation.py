@@ -452,12 +452,15 @@ class TestTier3TortureSuite:
             ),
             (
                 "split.cpp",
+                "void work();\n"
+                "void run(bool fast, bool slow) {\n"
                 "#ifdef USE_FAST\n"
                 "if (fast) {\n"
                 "#else\n"
                 "if (slow) {\n"
                 "#endif\n"
                 "    work();\n"
+                "}\n"
                 "}\n",
             ),
             ("warn.h", "#error Don't include directly\nint ok(void);\n"),

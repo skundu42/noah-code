@@ -566,7 +566,8 @@ def test_prompt_documents_return_result_signature() -> None:
 def test_handle_prompt_stays_compact_without_losing_contracts() -> None:
     prompt = CodingAgent.handle.__doc__ or ""
     assert len(prompt) <= 500
-    assert len(_NOAH_CODEACT_INSTRUCTIONS) <= 4000
+    # Includes v5 static ~300-400 token CodeAct Runtime & API Cheat Sheet.
+    assert len(_NOAH_CODEACT_INSTRUCTIONS) <= 5200
 
 
 def test_execution_context_exposes_only_supported_agent_surface() -> None:
@@ -680,4 +681,5 @@ async def test_build_and_plan_static_system_prompt_is_byte_identical_and_within_
     plan_sys, plan_tokens = await _capture("plan")
     assert build_sys == plan_sys
     assert build_tokens == plan_tokens
-    assert build_tokens <= 1421
+    # Includes v5 static ~300-400 token CodeAct Runtime & API Cheat Sheet.
+    assert build_tokens <= 1800

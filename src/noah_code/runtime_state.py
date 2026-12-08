@@ -333,6 +333,7 @@ class RuntimeStateStore:
             returncode INTEGER,
             log_path TEXT NOT NULL,
             timeout_seconds REAL NOT NULL,
+            detached INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, updated_at);
@@ -353,6 +354,14 @@ class RuntimeStateStore:
             elif int(row[0]) != _SCHEMA_VERSION:
                 raise RuntimeStateError(
                     f"runtime schema mismatch: database={row[0]} code={_SCHEMA_VERSION}"
+                )
+            job_columns = {
+                str(column[1])
+                for column in connection.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "detached" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE jobs ADD COLUMN detached INTEGER NOT NULL DEFAULT 0"
                 )
         self.path.chmod(0o600)
 
@@ -742,6 +751,7 @@ class RuntimeStateStore:
         pid: int,
         timeout_seconds: float,
         log_path: Path,
+        detached: bool = False,
     ) -> None:
         if os.name == "nt":
             pgid = pid
@@ -755,8 +765,8 @@ class RuntimeStateStore:
         with self._connect() as connection:
             connection.execute(
                 "INSERT INTO jobs(job_id, name, command, pid, pgid, process_token, state, "
-                "started_at, log_path, timeout_seconds, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+                "started_at, log_path, timeout_seconds, detached, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
                 (
                     job_id,
                     name,
@@ -767,10 +777,14 @@ class RuntimeStateStore:
                     now,
                     str(log_path),
                     timeout_seconds,
+                    int(bool(detached)),
                     now,
                 ),
             )
-        self.event("job.started", {"job_id": job_id, "pid": pid})
+        self.event(
+            "job.started",
+            {"job_id": job_id, "pid": pid, "detached": bool(detached)},
+        )
 
     def update_job(self, job_id: str, state: str, *, returncode: int | None = None) -> None:
         terminal = state not in {"running", "stopping"}
@@ -800,11 +814,16 @@ class RuntimeStateStore:
         return [dict(row) for row in reversed(rows)]
 
     def recover_orphan_jobs(self, *, grace_seconds: float = 1.0) -> list[str]:
-        """Terminate verified process groups left by a crashed host."""
+        """Terminate verified process groups left by a crashed host.
+
+        Intentionally detached jobs (``detached=1``) are preserved so persistent
+        servers/daemons outlive session restarts.
+        """
 
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM jobs WHERE state IN ('running', 'stopping')"
+                "SELECT * FROM jobs WHERE state IN ('running', 'stopping') "
+                "AND COALESCE(detached, 0) = 0"
             ).fetchall()
         recovered: list[str] = []
         for row in rows:
@@ -978,8 +997,14 @@ def _terminate_process_group(
         os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + max(grace_seconds, 0.05)
     while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(pid, os.WNOHANG)
         if not _process_matches(pid, recorded_token):
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
             return
         time.sleep(0.02)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError, OSError):
+        os.waitpid(pid, os.WNOHANG)

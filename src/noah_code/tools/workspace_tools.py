@@ -12,15 +12,17 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import tempfile
+import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, cast
 
 from nooa import Skill, hidden, spec
 from nooa.runtime.cell_deadline import CellDeadline, deadline_cancel, run_with_deadline
@@ -99,6 +101,73 @@ class WorkspaceMatch(Match):
         """Delegate ordinary string inspection to the anchor text."""
 
         return self.text.splitlines(keepends=keepends)
+
+    def split(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+        return self.text.split(sep, maxsplit)
+
+    def rsplit(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+        return self.text.rsplit(sep, maxsplit)
+
+    def strip(self, chars: str | None = None) -> str:
+        return self.text.strip(chars)
+
+    def lstrip(self, chars: str | None = None) -> str:
+        return self.text.lstrip(chars)
+
+    def rstrip(self, chars: str | None = None) -> str:
+        return self.text.rstrip(chars)
+
+    def startswith(
+        self,
+        prefix: str | tuple[str, ...],
+        start: SupportsIndex | None = None,
+        end: SupportsIndex | None = None,
+    ) -> bool:
+        return self.text.startswith(prefix, start, end)
+
+    def endswith(
+        self,
+        suffix: str | tuple[str, ...],
+        start: SupportsIndex | None = None,
+        end: SupportsIndex | None = None,
+    ) -> bool:
+        return self.text.endswith(suffix, start, end)
+
+    def replace(self, old: str, new: str, count: int = -1) -> str:
+        return self.text.replace(old, new, count)
+
+    def find(
+        self,
+        sub: str,
+        start: SupportsIndex | None = None,
+        end: SupportsIndex | None = None,
+    ) -> int:
+        return self.text.find(sub, start, end)
+
+    def rfind(
+        self,
+        sub: str,
+        start: SupportsIndex | None = None,
+        end: SupportsIndex | None = None,
+    ) -> int:
+        return self.text.rfind(sub, start, end)
+
+    def lower(self) -> str:
+        return self.text.lower()
+
+    def upper(self) -> str:
+        return self.text.upper()
+
+    def count(
+        self,
+        sub: str,
+        start: SupportsIndex | None = None,
+        end: SupportsIndex | None = None,
+    ) -> int:
+        return self.text.count(sub, start, end)
+
+    def __contains__(self, item: str) -> bool:
+        return item in self.text
 
 
 class WorkspaceText(str):
@@ -803,6 +872,10 @@ class WorkspaceTools(Skill):
         self._surfaced_instruction_inodes: set[tuple[int, int]] = set()
         self._recent_edits: deque[dict[str, Any]] = deque(maxlen=64)
         self._edit_seq = 0
+        # Live background PIDs intentionally launched inside the persistent shell
+        # (e.g. `nohup ... >/log 2>&1 </dev/null &`) that must survive later
+        # command timeouts and session close().
+        self._preserved_shell_bg_pids: set[int] = set()
         if self._lsp is not None and hasattr(self._lsp, "set_workspace_tools"):
             self._lsp.set_workspace_tools(self)
 
@@ -2113,8 +2186,172 @@ class WorkspaceTools(Skill):
                 await stream_iter.aclose()
         session = getattr(self._shell, "session", None)
         if isinstance(session, BashSession) and getattr(session, "_started", False):
+            _, pre_pgid = _session_process_and_pgid(session)
+            if self._has_live_preserved_shell_bg(session):
+                await self._reap_timed_out_process_group(
+                    session, pre_pgid=pre_pgid, grace_seconds=0.3
+                )
+                await self._close_bash_preserving_background(session)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(session.close(), timeout=3.0)
+            else:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(session.close(), timeout=3.0)
+                await self._reap_timed_out_process_group(
+                    session, pre_pgid=pre_pgid, grace_seconds=0.3
+                )
+
+    async def _record_preserved_shell_bg(self, session: Any, command: str) -> None:
+        """Track live background daemons launched by a command that exited cleanly."""
+        if os.name == "nt" or not isinstance(session, BashSession):
+            return
+        self._preserved_shell_bg_pids = {
+            pid for pid in self._preserved_shell_bg_pids if _pid_is_alive(pid)
+        }
+        for raw_pid in getattr(session, "_background_pids", ()):
+            pid = int(raw_pid)
+            if _pid_is_alive(pid):
+                self._preserved_shell_bg_pids.add(pid)
+        if not _command_may_spawn_background(command):
+            return
+        bash_pid, bash_pgid = _session_process_and_pgid(session)
+        if bash_pid is None or bash_pgid is None:
+            return
+        pid_to_pgid, _ = await _snapshot_posix_processes()
+        for pid, pgid in pid_to_pgid.items():
+            if pgid == bash_pgid and pid != bash_pid and _pid_is_alive(pid):
+                self._preserved_shell_bg_pids.add(pid)
+
+    def _has_live_preserved_shell_bg(self, session: Any) -> bool:
+        """Return True when any intentionally detached background job shares bash's pgid."""
+        if os.name == "nt" or not isinstance(session, BashSession):
+            return False
+        self._preserved_shell_bg_pids = {
+            pid for pid in self._preserved_shell_bg_pids if _pid_is_alive(pid)
+        }
+        live_bg = {
+            int(pid)
+            for pid in getattr(session, "_background_pids", ())
+            if _pid_is_alive(int(pid))
+        }
+        candidates = self._preserved_shell_bg_pids | live_bg
+        if not candidates:
+            return False
+        _, bash_pgid = _session_process_and_pgid(session)
+        if bash_pgid is None:
+            return False
+        for pid in candidates:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                if os.getpgid(pid) == bash_pgid:
+                    return True
+        return False
+
+    @staticmethod
+    async def _close_bash_preserving_background(session: BashSession) -> None:
+        """Exit only the bash shell (no pgid kill) so preserved background daemons survive."""
+        process = getattr(session, "_process", None)
+        if process is None or process.returncode is not None:
+            return
+        if process.stdin is not None and not process.stdin.is_closing():
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(session.close(), timeout=3.0)
+                process.stdin.close()
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(process.pid, signal.SIGTERM)
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(process.pid, signal.SIGKILL)
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+
+    async def _reap_timed_out_process_group(
+        self,
+        session: Any,
+        *,
+        pre_pgid: int | None,
+        grace_seconds: float = 0.5,
+    ) -> None:
+        """Terminate any straggler processes left in bash's process group after a timeout.
+
+        Preserves the live persistent bash shell and any previously recorded
+        detached background daemons (plus their descendants), while escalating
+        SIGTERM -> SIGKILL on every remaining timed-out subprocess (including
+        reparented members of the process group).
+        """
+        if os.name == "nt":
+            return
+        live_bash_pid, current_pgid = _session_process_and_pgid(session)
+        own_pgid = os.getpgrp()
+        target_pgids = {
+            pg for pg in (pre_pgid, current_pgid) if pg is not None and pg > 0 and pg != own_pgid
+        }
+        if not target_pgids:
+            return
+        pid_to_pgid, children_by_ppid = await _snapshot_posix_processes()
+        preserved_roots = {
+            pid
+            for pid in (
+                self._preserved_shell_bg_pids
+                | {int(p) for p in getattr(session, "_background_pids", ())}
+            )
+            if pid != live_bash_pid and _pid_is_alive(pid)
+        }
+        preserved_tree = _expand_descendants(preserved_roots, children_by_ppid)
+        excluded = set(preserved_tree)
+        if live_bash_pid is not None:
+            excluded.add(live_bash_pid)
+        straggler_roots = {
+            pid
+            for pid, pgid in pid_to_pgid.items()
+            if pgid in target_pgids and pid not in excluded
+        }
+        targets = _expand_descendants(straggler_roots, children_by_ppid) - excluded
+        if not targets:
+            return
+        # Signal whole dead process groups directly when neither bash nor any
+        # preserved daemon resides in them; otherwise signal straggler PIDs.
+        for pgid in target_pgids:
+            has_live_bash = live_bash_pid is not None and pid_to_pgid.get(live_bash_pid) == pgid
+            has_preserved = any(pid_to_pgid.get(p) == pgid for p in preserved_tree)
+            if not has_live_bash and not has_preserved:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pgid, signal.SIGTERM)
+        for pid in targets:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + max(grace_seconds, 0.05)
+        while time.monotonic() < deadline:
+            if not any(_pid_is_alive(pid) for pid in targets):
+                return
+            await asyncio.sleep(0.02)
+        # Re-scan once before SIGKILL in case a straggler spawned children during grace.
+        pid_to_pgid_after, children_after = await _snapshot_posix_processes()
+        preserved_after = _expand_descendants(preserved_roots, children_after)
+        excluded_after = set(preserved_after)
+        if live_bash_pid is not None:
+            excluded_after.add(live_bash_pid)
+        more_roots = {
+            pid
+            for pid, pgid in pid_to_pgid_after.items()
+            if pgid in target_pgids and pid not in excluded_after
+        }
+        kill_targets = (
+            {pid for pid in targets if _pid_is_alive(pid)}
+            | (_expand_descendants(more_roots, children_after) - excluded_after)
+        )
+        for pgid in target_pgids:
+            has_live_bash = live_bash_pid is not None and pid_to_pgid_after.get(live_bash_pid) == pgid
+            has_preserved = any(pid_to_pgid_after.get(p) == pgid for p in preserved_after)
+            if not has_live_bash and not has_preserved:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+        for pid in kill_targets:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
 
     async def _launch_handover_job(
         self,
@@ -2233,9 +2470,9 @@ class WorkspaceTools(Skill):
                 await self._ensure_shell_started()
                 if before_run is not None:
                     await before_run()
-                session_cwd = getattr(
-                    getattr(self._shell, "session", None), "cwd", self._workspace.root
-                )
+                session_obj = getattr(self._shell, "session", None)
+                _, pre_pgid = _session_process_and_pgid(session_obj)
+                session_cwd = getattr(session_obj, "cwd", self._workspace.root)
                 check = await self._verification.begin(
                     command, source=self._verification_source, cwd=session_cwd
                 )
@@ -2302,6 +2539,17 @@ class WorkspaceTools(Skill):
                             timeout=effective_timeout,
                         )
                         returncode = result.returncode
+                    if result is not None:
+                        if result.timed_out:
+                            await self._reap_timed_out_process_group(
+                                getattr(self._shell, "session", None),
+                                pre_pgid=pre_pgid,
+                            )
+                        elif result.returncode == 0:
+                            await self._record_preserved_shell_bg(
+                                getattr(self._shell, "session", None),
+                                command,
+                            )
                 except asyncio.CancelledError:
                     await self._recover_cancelled_shell(stream_iter)
                     deadline = deadline_cancel()
@@ -2369,16 +2617,19 @@ class WorkspaceTools(Skill):
                 self._on_shell_chunk("status", f"$ {command}\n")
         async with self._mutation_guard(mutating), self._file_op_lock:
             await self._ensure_shell_started()
+            _, pre_pgid = _session_process_and_pgid(getattr(self._shell, "session", None))
             check = await self._verification.begin(
                 command, source=self._verification_source, cwd=self._shell.session.cwd
             )
             returncode = None
+            timed_out = False
             try:
                 async for event in self._shell.run_stream(
                     command, timeout=timeout or self._default_timeout
                 ):
                     if isinstance(event, StreamDone):
                         returncode = event.returncode
+                        timed_out = bool(getattr(event, "timed_out", False))
                     if self._on_shell_chunk is not None and hasattr(event, "kind"):
                         with contextlib.suppress(Exception):
                             self._on_shell_chunk(
@@ -2386,6 +2637,16 @@ class WorkspaceTools(Skill):
                             )
                     yield event
             finally:
+                if timed_out:
+                    await self._reap_timed_out_process_group(
+                        getattr(self._shell, "session", None),
+                        pre_pgid=pre_pgid,
+                    )
+                elif returncode == 0:
+                    await self._record_preserved_shell_bg(
+                        getattr(self._shell, "session", None),
+                        command,
+                    )
                 await self._verification.finish(check, returncode)
                 # NOOA updates BashSession.cwd after a streamed command but
                 # currently leaves ShellTools.cwd stale.
@@ -2479,10 +2740,17 @@ class WorkspaceTools(Skill):
 
         async def _execute_readonly() -> ShellResult:
             async with self._pinned_shell_cwd():
+                _, pre_pgid = _session_process_and_pgid(getattr(self._shell, "session", None))
                 try:
-                    return await self._shell.run(
+                    result = await self._shell.run(
                         command, stdin=stdin, timeout=effective_timeout
                     )
+                    if result.timed_out:
+                        await self._reap_timed_out_process_group(
+                            getattr(self._shell, "session", None),
+                            pre_pgid=pre_pgid,
+                        )
+                    return result
                 except asyncio.CancelledError:
                     await self._recover_cancelled_shell()
                     deadline = deadline_cancel()
@@ -2934,6 +3202,15 @@ class WorkspaceTools(Skill):
         session = self._shell.session
         process = getattr(session, "_process", None)
         try:
+            if (
+                isinstance(session, BashSession)
+                and process is not None
+                and process.returncode is None
+                and self._has_live_preserved_shell_bg(session)
+            ):
+                # Exit bash cleanly via EOF without signaling its process group
+                # so intentionally detached daemons (e.g. `nohup ... &`) survive.
+                await self._close_bash_preserving_background(session)
             await self._shell.close()
         finally:
             transport = getattr(process, "_transport", None)
@@ -2970,3 +3247,118 @@ def _rg_hit_path(line: str) -> str | None:
     if len(parts) < 2:
         return None
     return parts[0]
+
+
+_DETACHED_BG_COMMAND_RE = re.compile(
+    r"\b(?:nohup|setsid|disown)\b|(?<![&<>|])&(?!&|>)"
+)
+
+
+def _command_may_spawn_background(command: str) -> bool:
+    return _DETACHED_BG_COMMAND_RE.search(command) is not None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _session_process_and_pgid(session: Any) -> tuple[int | None, int | None]:
+    if os.name == "nt" or not isinstance(session, BashSession):
+        return None, None
+    process = getattr(session, "_process", None)
+    if process is None or process.returncode is not None:
+        return None, None
+    pid = int(process.pid)
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return pid, None
+    return pid, pgid
+
+
+def _expand_descendants(
+    roots: set[int], children_by_ppid: dict[int, set[int]]
+) -> set[int]:
+    expanded = set(roots)
+    stack = list(roots)
+    while stack:
+        current = stack.pop()
+        for child in children_by_ppid.get(current, ()):
+            if child not in expanded:
+                expanded.add(child)
+                stack.append(child)
+    return expanded
+
+
+async def _snapshot_posix_processes() -> tuple[dict[int, int], dict[int, set[int]]]:
+    """Return ``(pid -> pgid, ppid -> {child_pids})`` on POSIX systems."""
+    if os.name == "nt":
+        return {}, {}
+    pid_to_pgid: dict[int, int] = {}
+    children_by_ppid: dict[int, set[int]] = {}
+    if sys.platform == "linux":
+        try:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                    pid = int(entry.name)
+                    ppid = int(fields[1])
+                    pgid = int(fields[2])
+                except (OSError, IndexError, ValueError):
+                    continue
+                pid_to_pgid[pid] = pgid
+                children_by_ppid.setdefault(ppid, set()).add(pid)
+            return pid_to_pgid, children_by_ppid
+        except OSError:
+            return {}, {}
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ps",
+            "-eo",
+            "pid=,ppid=,pgid=",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.communicate()
+            return {}, {}
+        if proc.returncode != 0:
+            return {}, {}
+        for line in stdout.decode("utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            pid_to_pgid[pid] = pgid
+            children_by_ppid.setdefault(ppid, set()).add(pid)
+        return pid_to_pgid, children_by_ppid
+    except (OSError, ValueError):
+        return {}, {}
+    finally:
+        if proc is not None:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.close()

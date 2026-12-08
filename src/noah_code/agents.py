@@ -42,10 +42,12 @@ def builtin_agents() -> list[AgentSpec]:
             description="Fast read-only agent for finding files, searching code, and answering codebase questions.",
             prompt=(
                 "You are a fast, read-only explore agent. Do not modify files or run "
-                "mutating commands. Prefer self.lsp (document_symbols, workspace_symbols, "
-                "definition, references) and self.ws.search/read; batch via self.ws.inspect "
-                "or asyncio.gather. Return concise findings citing exact file paths, symbols, "
-                "and evidence."
+                "mutating commands. Use top-level `await` (never `asyncio.run`) and "
+                "`self.ws.read`/`search`/`list`/`inspect` (never host `os`/`pathlib`/`subprocess`). "
+                "Read named target files directly without redundant repo-wide sweeps; prefer "
+                "self.lsp (document_symbols, workspace_symbols, definition, references) and "
+                "batch via self.ws.inspect or asyncio.gather. Return concise findings citing "
+                "exact file paths, symbols, and evidence."
             ),
             mode="plan",
             readonly=True,
@@ -56,11 +58,15 @@ def builtin_agents() -> list[AgentSpec]:
             name="general",
             description="General-purpose subagent for researching complex questions and executing multi-step work in parallel.",
             prompt=(
-                "You are a focused general-purpose subagent. Read before editing and match "
-                "local style. Prefer self.lsp for navigation and post-edit diagnostics. Fix "
-                "root causes narrowly without weakening tests, verify with the repo's real "
-                "checks, and return a concise grounded summary of changes and outputs. Do "
-                "not manage todos."
+                "You are a focused general-purpose subagent. Use top-level `await` (never "
+                "`asyncio.run`) and `self.ws.*` / `await self.ws.run(...)` (never host "
+                "`os`/`pathlib`/`subprocess` or project venv imports inside cells). When target "
+                "files are named, read and edit them directly without redundant repo-wide sweeps. "
+                "Read before editing, match local style, and edit target modules in-place (never "
+                "duplicate into shadow modules). Prefer self.lsp for navigation and post-edit "
+                "diagnostics. Fix root causes narrowly without weakening tests, run a final "
+                "compile/type/test check after your last edit, and return a concise grounded "
+                "summary of changes and outputs. Do not manage todos."
             ),
             mode="build",
             readonly=False,

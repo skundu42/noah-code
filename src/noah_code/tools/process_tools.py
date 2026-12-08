@@ -43,15 +43,62 @@ class ProcessEvent:
     timestamp: float
 
 
+class _DetachedProcess:
+    """Async-compatible process handle for a detached daemon with no parent pipes."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self.pid: int = popen.pid
+        self.stdin: asyncio.StreamWriter | None = None
+        self.stdout: asyncio.StreamReader | None = None
+        self.stderr: asyncio.StreamReader | None = None
+        self._released: bool = False
+
+    @property
+    def returncode(self) -> int | None:
+        if self._released:
+            return self._popen.returncode
+        return self._popen.poll()
+
+    async def wait(self) -> int:
+        delay = 0.01
+        while True:
+            code = self._popen.poll()
+            if code is not None:
+                return code
+            await asyncio.sleep(delay)
+            if delay < 0.05:
+                delay = min(0.05, delay * 1.5)
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    def send_signal(self, sig: int) -> None:
+        self._popen.send_signal(sig)
+
+    def release_for_exit(self) -> None:
+        """Detach handle from parent teardown without terminating or warning."""
+        self._released = True
+        if self._popen.poll() is None:
+            # Child intentionally outlives the parent session; disarm Popen's
+            # destructor so GC neither emits ResourceWarning nor retains it
+            # in subprocess._active.
+            self._popen._child_created = False  # type: ignore[attr-defined]
+
+
 @dataclass
 class BackgroundJob:
     id: str
     name: str
     command: str
-    process: asyncio.subprocess.Process
+    process: asyncio.subprocess.Process | _DetachedProcess
     log_path: Path | None = None
     kind: str = "process"
     cwd: Path | None = None
+    detached: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
     returncode: int | None = None
@@ -104,8 +151,23 @@ class ProcessTools(Skill):
             float | None,
             spec(description="Maximum runtime seconds; bounded by session configuration"),
         ] = None,
+        detach: Annotated[
+            bool,
+            spec(
+                description=(
+                    "Keep the process alive after the Noah session exits "
+                    "(set True for persistent servers/daemons)"
+                )
+            ),
+        ] = False,
     ) -> str:
-        """Start a bounded background job and return its id and first log cursor."""
+        """Start a bounded background job and return its id and first log cursor.
+
+        Set detach=True for persistent servers/daemons that must stay alive after
+        the session exits. Detached jobs run in their own session with stdin from
+        /dev/null and stdout/stderr directed to a durable log file instead of
+        parent-owned pipes.
+        """
         command = command.strip()
         if not command:
             raise ValueError("command is required")
@@ -126,8 +188,10 @@ class ProcessTools(Skill):
             command=command,
             name=(name.strip() or command.split()[0])[:60],
             runtime=runtime,
+            detach=detach,
         )
-        return f"job {job.id} started · {job.name} · cursor=0 · timeout={runtime:g}s"
+        suffix = " · detached" if job.detached else ""
+        return f"job {job.id} started · {job.name} · cursor=0 · timeout={runtime:g}s{suffix}"
 
     async def open_terminal(
         self,
@@ -284,6 +348,7 @@ class ProcessTools(Skill):
         name: str,
         runtime: float,
         kind: str = "process",
+        detach: bool = False,
     ) -> BackgroundJob:
         async with self._launch_lock:
             self._ensure_capacity()
@@ -297,23 +362,67 @@ class ProcessTools(Skill):
                 command, source=f"{self._ws._verification_source}:job:{name}",
                 cwd=self._ws._workspace.root,
             ) if kind == "process" else None
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=self._ws._workspace.root,
-                    env=scrubbed_subprocess_env(),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=(
-                        asyncio.subprocess.STDOUT if kind == "terminal" else asyncio.subprocess.PIPE
-                    ),
-                    start_new_session=os.name != "nt",
-                )
-            except BaseException:
-                await self._ws._verification.finish(check, None)
-                raise
             job_id = uuid.uuid4().hex[:8]
-            log_path = self._runtime.process_log_dir / f"{job_id}.jsonl" if self._runtime else None
+            log_path: Path | None
+            process: asyncio.subprocess.Process | _DetachedProcess
+            if detach:
+                if self._runtime is not None:
+                    log_path = self._runtime.process_log_dir / f"{job_id}.log"
+                    log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+                else:
+                    log_fd, temp_log = tempfile.mkstemp(
+                        prefix=f"noah-detached-{job_id}-", suffix=".log"
+                    )
+                    log_path = Path(temp_log)
+                popen_kwargs: dict[str, Any] = {
+                    "cwd": self._ws._workspace.root,
+                    "env": scrubbed_subprocess_env(),
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": log_fd,
+                    "stderr": log_fd,
+                    "close_fds": True,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
+                try:
+                    popen = subprocess.Popen(argv, **popen_kwargs)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(log_fd)
+                    with contextlib.suppress(OSError):
+                        log_path.unlink(missing_ok=True)
+                    await self._ws._verification.finish(check, None)
+                    raise
+                else:
+                    with contextlib.suppress(OSError):
+                        os.close(log_fd)
+                process = _DetachedProcess(popen)
+            else:
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *argv,
+                        cwd=self._ws._workspace.root,
+                        env=scrubbed_subprocess_env(),
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=(
+                            asyncio.subprocess.STDOUT
+                            if kind == "terminal"
+                            else asyncio.subprocess.PIPE
+                        ),
+                        start_new_session=os.name != "nt",
+                    )
+                except BaseException:
+                    await self._ws._verification.finish(check, None)
+                    raise
+                log_path = (
+                    self._runtime.process_log_dir / f"{job_id}.jsonl" if self._runtime else None
+                )
             job = BackgroundJob(
                 id=job_id,
                 name=name,
@@ -322,11 +431,12 @@ class ProcessTools(Skill):
                 log_path=log_path,
                 kind=kind,
                 cwd=self._ws._workspace.root,
+                detached=detach,
                 check=check,
             )
             self._jobs[job_id] = job
         try:
-            if log_path is not None:
+            if not detach and log_path is not None:
                 log_path.touch(mode=0o600, exist_ok=False)
             if self._runtime is not None:
                 self._runtime.register_job(
@@ -336,6 +446,7 @@ class ProcessTools(Skill):
                     pid=process.pid,
                     timeout_seconds=runtime,
                     log_path=log_path or self._runtime.process_log_dir / f"{job_id}.jsonl",
+                    detached=detach,
                 )
         except Exception:
             await self._ws._verification.finish(job.check, None)
@@ -347,14 +458,17 @@ class ProcessTools(Skill):
                 with contextlib.suppress(OSError):
                     log_path.unlink(missing_ok=True)
             raise
-        readers = (
-            asyncio.create_task(
-                self._read(job, "stdout", process.stdout), name=f"noah-job-{job_id}-out"
-            ),
-            asyncio.create_task(
-                self._read(job, "stderr", process.stderr), name=f"noah-job-{job_id}-err"
-            ),
-        )
+        if detach:
+            readers: tuple[asyncio.Task[Any], ...] = ()
+        else:
+            readers = (
+                asyncio.create_task(
+                    self._read(job, "stdout", process.stdout), name=f"noah-job-{job_id}-out"
+                ),
+                asyncio.create_task(
+                    self._read(job, "stderr", process.stderr), name=f"noah-job-{job_id}-err"
+                ),
+            )
         job.tasks = [
             *readers,
             asyncio.create_task(self._wait(job, readers), name=f"noah-job-{job_id}-wait"),
@@ -376,6 +490,11 @@ class ProcessTools(Skill):
         if selected not in self._jobs and self._runtime is not None:
             return self._durable_logs(selected, cursor=cursor, max_chars=max_chars)
         job = self._job(selected)
+        if job.detached:
+            body, next_cursor = self._read_raw_log_page(
+                job.log_path, cursor=cursor, max_chars=max_chars
+            )
+            return f"{body}\n\n{self._status_line(job)} · next_cursor={next_cursor}"
         limit = min(max(max_chars, 1000), 65_536)
         events = [event for event in job.events if event.sequence > cursor]
         retained_from = job.events[0].sequence if job.events else job.next_sequence
@@ -432,6 +551,8 @@ class ProcessTools(Skill):
     ) -> str:
         """Write input to a running job."""
         job = self._job(job_id)
+        if job.detached:
+            raise RuntimeError(f"job {job.id} is detached and does not accept stdin input")
         if job.kind == "terminal":
             raise RuntimeError(
                 f"job {job.id} is a managed terminal; use terminal_run so commands are approved"
@@ -465,7 +586,25 @@ class ProcessTools(Skill):
         job_id: Annotated[str, spec(description="Background job id")],
     ) -> str:
         """Stop one owned process group, escalating to kill after a grace period."""
-        job = self._job(job_id)
+        selected = job_id.strip()
+        if selected not in self._jobs and self._runtime is not None:
+            record = self._runtime.job(selected)
+            if record is not None and bool(record.get("detached")):
+                if record.get("state") in {"running", "stopping"}:
+                    from noah_code.runtime_state import _process_matches, _terminate_process_group
+
+                    pid = int(record.get("pid") or 0)
+                    pgid = int(record.get("pgid") or pid)
+                    token = str(record.get("process_token") or "")
+                    if pid > 0 and _process_matches(pid, token):
+                        await asyncio.to_thread(
+                            _terminate_process_group, pid, pgid, token, self._stop_grace
+                        )
+                    with contextlib.suppress(Exception):
+                        self._runtime.update_job(selected, "stopped")
+                    record = self._runtime.job(selected) or {**record, "state": "stopped"}
+                return self._durable_status_line(record)
+        job = self._job(selected)
         if job.state in {"completed", "failed", "stopped"}:
             return self._status_line(job)
         if job.state == "running":
@@ -474,6 +613,9 @@ class ProcessTools(Skill):
                 with contextlib.suppress(Exception):
                     self._runtime.update_job(job.id, "stopping")
         await self._terminate(job)
+        for task in job.tasks:
+            if not task.done() and task.get_name().endswith("-timeout"):
+                task.cancel()
         await asyncio.gather(
             *(task for task in job.tasks if task.get_name().endswith("-wait")),
             return_exceptions=True,
@@ -542,6 +684,10 @@ class ProcessTools(Skill):
 
         if selected in self._jobs:
             job = self._jobs[selected]
+            if job.detached:
+                if job.log_path is not None and job.log_path.is_file():
+                    return self._peek_raw_path(job.log_path, limit=limit)
+                return ""
             if job.events:
                 chunks: list[str] = []
                 used = 0
@@ -567,6 +713,8 @@ class ProcessTools(Skill):
             if record is not None:
                 path = Path(str(record["log_path"]))
                 if path.is_file():
+                    if bool(record.get("detached")) or path.suffix == ".log":
+                        return self._peek_raw_path(path, limit=limit)
                     return self._peek_durable_path(path, limit=limit, clean_fn=_clean_chunk)
                 return ""
         raise KeyError(f"unknown background job: {selected}")
@@ -606,6 +754,7 @@ class ProcessTools(Skill):
                 "elapsed": job.elapsed,
                 "returncode": job.returncode,
                 "cursor": job.next_sequence - 1,
+                "detached": job.detached,
             }
             for job in jobs
         ]
@@ -855,12 +1004,13 @@ class ProcessTools(Skill):
     async def _wait(
         self,
         job: BackgroundJob,
-        readers: tuple[asyncio.Task[Any], asyncio.Task[Any]],
+        readers: tuple[asyncio.Task[Any], ...],
     ) -> None:
         try:
             returncode = await job.process.wait()
             await self._close_stdin(job)
-            await asyncio.gather(*readers, return_exceptions=True)
+            if readers:
+                await asyncio.gather(*readers, return_exceptions=True)
             if job.state == "running":
                 job.state = "completed" if returncode == 0 else "failed"
             elif job.state == "stopping":
@@ -881,7 +1031,8 @@ class ProcessTools(Skill):
                         self._append(job, "stderr", f"[noah] runtime state update failed: {exc!r}")
             self._emit(job, f"{job.state} exit={returncode}", terminal=True)
         finally:
-            self._close_transport(job.process)
+            if not job.detached:
+                self._close_transport(job.process)
         await asyncio.sleep(0)
 
     async def _expire(self, job: BackgroundJob, timeout: float) -> None:
@@ -894,15 +1045,20 @@ class ProcessTools(Skill):
             pass
 
     @staticmethod
-    def _signal_process_tree(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    def _signal_process_tree(
+        process: asyncio.subprocess.Process | _DetachedProcess,
+        sig: signal.Signals,
+        *,
+        pgid: int | None = None,
+    ) -> None:
         if process.returncode is not None:
             return
         with contextlib.suppress(ProcessLookupError):
             if os.name != "nt":
                 try:
-                    pgid = os.getpgid(process.pid)
-                    if pgid > 0 and pgid != os.getpgrp():
-                        os.killpg(pgid, sig)
+                    target_pgid = pgid if pgid is not None else os.getpgid(process.pid)
+                    if target_pgid > 0 and target_pgid != os.getpgrp():
+                        os.killpg(target_pgid, sig)
                     elif sig == signal.SIGKILL:
                         process.kill()
                     else:
@@ -923,13 +1079,34 @@ class ProcessTools(Skill):
         await self._close_stdin(job)
         if job.process.returncode is not None:
             return
-        self._signal_process_tree(job.process, signal.SIGTERM)
+        pgid: int | None = None
+        if os.name != "nt":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                candidate = os.getpgid(job.process.pid)
+                if candidate > 0 and candidate != os.getpgrp():
+                    pgid = candidate
+        deadline = time.monotonic() + self._stop_grace
+        self._signal_process_tree(job.process, signal.SIGTERM, pgid=pgid)
         try:
             await asyncio.wait_for(job.process.wait(), timeout=self._stop_grace)
         except TimeoutError:
             if job.process.returncode is None:
-                self._signal_process_tree(job.process, signal.SIGKILL)
+                self._signal_process_tree(job.process, signal.SIGKILL, pgid=pgid)
             await job.process.wait()
+        # Even if the leader exited promptly on SIGTERM, ensure lingering child
+        # workers in the same process group receive SIGKILL after grace.
+        if os.name != "nt" and pgid is not None:
+            while True:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError, OSError):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+                    break
+                await asyncio.sleep(min(0.02, remaining))
 
     @staticmethod
     async def _close_stdin(job: BackgroundJob) -> None:
@@ -941,7 +1118,7 @@ class ProcessTools(Skill):
             await writer.wait_closed()
 
     @staticmethod
-    def _close_transport(process: asyncio.subprocess.Process) -> None:
+    def _close_transport(process: asyncio.subprocess.Process | _DetachedProcess) -> None:
         # asyncio exposes no public Process.close(). Closing the private transport
         # prevents its destructor from touching an event loop that pytest or the
         # application has already shut down.
@@ -972,7 +1149,11 @@ class ProcessTools(Skill):
     def _status_line(job: BackgroundJob) -> str:
         exit_text = "" if job.returncode is None else f" exit={job.returncode}"
         kind = "terminal · " if job.kind == "terminal" else ""
-        return f"{job.id} [{job.state}] {kind}{job.name} · {job.elapsed:.1f}s{exit_text}"
+        detached_text = " · detached" if job.detached else ""
+        return (
+            f"{job.id} [{job.state}] {kind}{job.name} · {job.elapsed:.1f}s"
+            f"{exit_text}{detached_text}"
+        )
 
     @staticmethod
     def _durable_status_line(record: dict[str, Any]) -> str:
@@ -980,10 +1161,56 @@ class ProcessTools(Skill):
         elapsed = max(finished - float(record.get("started_at") or finished), 0.0)
         returncode = record.get("returncode")
         exit_text = "" if returncode is None else f" exit={returncode}"
+        detached_text = " · detached" if bool(record.get("detached")) else ""
         return (
             f"{record['job_id']} [{record['state']}] {record['name']} · "
-            f"{elapsed:.1f}s{exit_text}"
+            f"{elapsed:.1f}s{exit_text}{detached_text}"
         )
+
+    @staticmethod
+    def _read_raw_log_page(path: Path | None, *, cursor: int, max_chars: int) -> tuple[str, int]:
+        limit = min(max(max_chars, 1000), 65_536)
+        if path is None or not path.is_file():
+            return "(no new output)", max(cursor, 0)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return "(no new output)", max(cursor, 0)
+        if size == 0:
+            return "(no new output)", max(cursor, 0)
+        truncated = False
+        if cursor <= 0 and size > limit:
+            offset = size - limit
+            read_len = limit
+            truncated = True
+        else:
+            offset = max(0, min(cursor, size))
+            read_len = min(limit, size - offset)
+        if read_len <= 0:
+            return "(no new output)", max(cursor, size)
+        try:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                raw = stream.read(read_len)
+        except OSError:
+            return "(no new output)", max(cursor, offset)
+        next_cursor = offset + len(raw)
+        text = raw.decode("utf-8", errors="replace").rstrip("\n")
+        if truncated:
+            text = f"… earlier output truncated …\n{text}" if text else "… earlier output truncated …"
+        return text or "(no new output)", max(next_cursor, cursor)
+
+    @staticmethod
+    def _peek_raw_path(path: Path, *, limit: int) -> str:
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                if size > limit:
+                    stream.seek(size - limit)
+                data = stream.read(limit)
+        except OSError:
+            return ""
+        return data.decode("utf-8", errors="replace").strip("\n")
 
     def _durable_logs(self, job_id: str, *, cursor: int, max_chars: int) -> str:
         assert self._runtime is not None
@@ -991,6 +1218,9 @@ class ProcessTools(Skill):
         if record is None:
             raise KeyError(f"unknown background job: {job_id}")
         path = Path(str(record["log_path"]))
+        if bool(record.get("detached")) or path.suffix == ".log":
+            body, next_cursor = self._read_raw_log_page(path, cursor=cursor, max_chars=max_chars)
+            return f"{body}\n\n{self._durable_status_line(record)} · next_cursor={next_cursor}"
         rows: list[str] = []
         used = 0
         next_cursor = cursor
@@ -1046,20 +1276,38 @@ class ProcessTools(Skill):
 
     @hidden
     async def close(self) -> None:
-        running = [job for job in self._jobs.values() if job.process.returncode is None]
-        for job in running:
+        to_terminate = [
+            job
+            for job in self._jobs.values()
+            if not job.detached and job.process.returncode is None
+        ]
+        detached_running = [
+            job
+            for job in self._jobs.values()
+            if job.detached and job.process.returncode is None
+        ]
+        for job in to_terminate:
             if job.state == "running":
                 job.state = "stopping"
                 if self._runtime is not None:
                     with contextlib.suppress(Exception):
                         self._runtime.update_job(job.id, "stopping")
-        await asyncio.gather(*(self._terminate(job) for job in running), return_exceptions=True)
+        await asyncio.gather(*(self._terminate(job) for job in to_terminate), return_exceptions=True)
         current = asyncio.current_task()
+        detached_running_ids = {job.id for job in detached_running}
         for job in self._jobs.values():
             for task in job.tasks:
-                if task is not current and not task.done() and task.get_name().endswith("-timeout"):
+                if (
+                    task is not current
+                    and not task.done()
+                    and (job.id in detached_running_ids or task.get_name().endswith("-timeout"))
+                ):
                     task.cancel()
         await asyncio.gather(
             *(task for job in self._jobs.values() for task in job.tasks if task is not current),
             return_exceptions=True,
         )
+        for job in detached_running:
+            release = getattr(job.process, "release_for_exit", None)
+            if callable(release):
+                release()

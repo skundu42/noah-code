@@ -10,7 +10,9 @@ import re
 import shlex
 import stat
 import subprocess
+import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ _IGNORED_DIRS = frozenset(
     {
         ".git",
         ".build",
+        "_build",
         ".hg",
         ".svn",
         ".venv",
@@ -40,6 +43,11 @@ _IGNORED_DIRS = frozenset(
         ".nuxt",
         ".turbo",
         ".gradle",
+        ".cmake",
+        "CMakeFiles",
+        "Testing",
+        "cmake-build-debug",
+        "cmake-build-release",
         ".nox",
         "htmlcov",
         "test-results",
@@ -58,6 +66,8 @@ _STANDALONE_CHECKS = frozenset(
     {
         "pytest",
         "unittest",
+        "py_compile",
+        "compileall",
         "mypy",
         "pyright",
         "basedpyright",
@@ -75,11 +85,125 @@ _STANDALONE_CHECKS = frozenset(
     }
 )
 _JS_PACKAGE_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
-_SUBCOMMAND_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go", "make"})
+_SUBCOMMAND_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun", "cargo", "go"})
 _CHECK_SUBCOMMANDS = frozenset(
     {"test", "check", "lint", "build", "typecheck", "clippy", "vet"}
 )
 _JS_EXTRA_CHECK_SUBCOMMANDS = frozenset({"format:check", "fmt:check", "verify"})
+_GRADLE_CHECK_TASKS = frozenset(
+    {
+        "test",
+        "check",
+        "build",
+        "compileJava",
+        "compileTestJava",
+        "compileKotlin",
+        "compileTestKotlin",
+        "classes",
+        "testClasses",
+        "assemble",
+        "checkstyleMain",
+        "checkstyleTest",
+        "spotbugsMain",
+        "pmdMain",
+        "ktlintCheck",
+        "detekt",
+        "lint",
+    }
+)
+_GRADLE_TASK_PRIORITY = (
+    "check",
+    "build",
+    "test",
+    "compileTestJava",
+    "compileJava",
+    "compileTestKotlin",
+    "compileKotlin",
+    "testClasses",
+    "classes",
+    "assemble",
+)
+_GRADLE_VALUE_FLAGS = frozenset(
+    {
+        "-x",
+        "--exclude-task",
+        "-p",
+        "--project-dir",
+        "-b",
+        "--build-file",
+        "-c",
+        "--settings-file",
+        "-I",
+        "--init-script",
+        "-g",
+        "--gradle-user-home",
+        "--console",
+        "--warning-mode",
+        "--max-workers",
+        "--tests",
+        "-D",
+        "-P",
+    }
+)
+_MVN_CHECK_GOALS = frozenset({"test", "verify", "compile", "test-compile", "check"})
+_MVN_GOAL_PRIORITY = ("verify", "test", "test-compile", "compile", "check")
+_MVN_VALUE_FLAGS = frozenset(
+    {
+        "-f",
+        "--file",
+        "-pl",
+        "--projects",
+        "-P",
+        "--activate-profiles",
+        "-s",
+        "--settings",
+        "-gs",
+        "--global-settings",
+        "-T",
+        "--threads",
+        "-l",
+        "--log-file",
+        "-D",
+    }
+)
+_MAKE_CHECK_TARGETS = _CHECK_SUBCOMMANDS | frozenset({"all", "compile"})
+_MAKE_TARGET_PRIORITY = (
+    "test",
+    "check",
+    "all",
+    "build",
+    "compile",
+    "lint",
+    "typecheck",
+    "clippy",
+    "vet",
+)
+_C_CPP_COMPILER_RE = re.compile(r"^(g\+\+|clang\+\+|gcc|clang|c\+\+|cc)(?:-\d+(?:\.\d+)?)?$")
+_C_CPP_VALUE_FLAGS = frozenset(
+    {
+        "-o",
+        "-I",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-L",
+        "-l",
+        "-D",
+        "-U",
+        "-x",
+        "-include",
+        "-imacros",
+        "-std",
+        "-MF",
+        "-MT",
+        "-MQ",
+        "-target",
+        "--target",
+        "-arch",
+        "-isysroot",
+        "--sysroot",
+    }
+)
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:$|[\\/])")
 _NARROW_FILTER_FLAGS = frozenset(
     {
@@ -99,6 +223,16 @@ _NARROW_FILTER_FLAGS = frozenset(
         "--test-skip-pattern",
         "--test-only",
         "--test-shard",
+        "-run",
+        "-R",
+        "--tests-regex",
+        "-E",
+        "--exclude-regex",
+        "-I",
+        "--tests-information",
+        "-L",
+        "--label-regex",
+        "--tests",
     }
 )
 _NON_NARROWING_VALUE_FLAGS = frozenset(
@@ -125,16 +259,254 @@ _NON_NARROWING_VALUE_FLAGS = frozenset(
         "--test-reporter",
         "--test-concurrency",
         "--test-timeout",
+        "--test-dir",
+        "-C",
+        "--build-config",
+        "-j",
+        "--parallel",
+        "--timeout",
+        "-timeout",
+        "-count",
+        "-tags",
     }
 )
 _SUITE_WIDE_TARGETS = frozenset(
     {"", ".", "./", "...", "./...", "tests", "./tests", "test", "./test", "src", "./src"}
 )
 _COMPOUND_OPERATORS = frozenset({"&&", ";"})
+_IMPLIED_LABELS: dict[str, frozenset[str]] = {
+    "gradle check": frozenset(
+        {
+            "gradle test",
+            "gradle compileTestJava",
+            "gradle compileJava",
+            "gradle compileKotlin",
+            "gradle compileTestKotlin",
+            "gradle classes",
+            "gradle testClasses",
+            "javac",
+        }
+    ),
+    "gradle build": frozenset(
+        {
+            "gradle check",
+            "gradle test",
+            "gradle compileTestJava",
+            "gradle compileJava",
+            "gradle compileKotlin",
+            "gradle compileTestKotlin",
+            "gradle classes",
+            "gradle testClasses",
+            "gradle assemble",
+            "javac",
+        }
+    ),
+    "gradle test": frozenset(
+        {
+            "gradle compileTestJava",
+            "gradle compileJava",
+            "gradle compileKotlin",
+            "gradle compileTestKotlin",
+            "gradle classes",
+            "gradle testClasses",
+            "javac",
+        }
+    ),
+    "gradle compileTestJava": frozenset({"gradle compileJava", "gradle classes", "javac"}),
+    "gradle compileJava": frozenset({"javac"}),
+    "gradle classes": frozenset({"gradle compileJava", "javac"}),
+    "gradle testClasses": frozenset(
+        {"gradle compileTestJava", "gradle compileJava", "gradle classes", "javac"}
+    ),
+    "mvn verify": frozenset({"mvn test", "mvn test-compile", "mvn compile", "javac"}),
+    "mvn test": frozenset({"mvn test-compile", "mvn compile", "javac"}),
+    "mvn test-compile": frozenset({"mvn compile", "javac"}),
+    "mvn compile": frozenset({"javac"}),
+    "cmake build": frozenset({"cmake configure", "g++", "clang++", "gcc", "clang"}),
+    "make build": frozenset({"g++", "clang++", "gcc", "clang"}),
+    "make all": frozenset({"make build", "g++", "clang++", "gcc", "clang"}),
+    "make compile": frozenset({"g++", "clang++", "gcc", "clang"}),
+    "make test": frozenset({"make build", "g++", "clang++", "gcc", "clang"}),
+    "make check": frozenset({"make build", "g++", "clang++", "gcc", "clang"}),
+    "ninja build": frozenset({"g++", "clang++", "gcc", "clang"}),
+    "ninja test": frozenset({"ninja build", "g++", "clang++", "gcc", "clang"}),
+    "go test": frozenset({"go build"}),
+    "cargo test": frozenset({"cargo check", "cargo build"}),
+    "cargo nextest": frozenset({"cargo check", "cargo build"}),
+    "cargo clippy": frozenset({"cargo check"}),
+    "compileall": frozenset({"py_compile"}),
+}
+_VALIDATION_LANGUAGE_CHECK_LABELS: dict[str, frozenset[str]] = {
+    "java": frozenset(
+        {
+            "gradle compileJava",
+            "gradle compileTestJava",
+            "gradle test",
+            "gradle check",
+            "gradle build",
+            "gradle classes",
+            "gradle testClasses",
+            "mvn compile",
+            "mvn test-compile",
+            "mvn test",
+            "mvn verify",
+            "mvn check",
+            "javac",
+        }
+    ),
+    "c++": frozenset(
+        {
+            "cmake build",
+            "make build",
+            "make all",
+            "make compile",
+            "make test",
+            "make check",
+            "ninja build",
+            "ninja test",
+            "ctest",
+            "g++",
+            "clang++",
+        }
+    ),
+    "c": frozenset(
+        {
+            "cmake build",
+            "make build",
+            "make all",
+            "make compile",
+            "make test",
+            "make check",
+            "ninja build",
+            "ninja test",
+            "ctest",
+            "gcc",
+            "clang",
+            "g++",
+            "clang++",
+        }
+    ),
+    "python": frozenset(
+        {
+            "pytest",
+            "unittest",
+            "mypy",
+            "pyright",
+            "basedpyright",
+            "ty",
+            "ruff",
+            "py_compile",
+            "compileall",
+            "tox",
+            "nox",
+        }
+    ),
+    "go": frozenset({"go test", "go vet", "go build", "golangci-lint"}),
+    "rust": frozenset({"cargo check", "cargo test", "cargo clippy", "cargo build", "cargo nextest"}),
+    "typescript": frozenset(
+        {
+            "tsc",
+            "jest",
+            "vitest",
+            "eslint",
+            "biome check",
+            "biome lint",
+            "biome ci",
+            "npm test",
+            "npm build",
+            "npm check",
+            "npm typecheck",
+            "npm lint",
+            "pnpm test",
+            "pnpm build",
+            "pnpm check",
+            "pnpm typecheck",
+            "pnpm lint",
+            "yarn test",
+            "yarn build",
+            "yarn check",
+            "yarn typecheck",
+            "yarn lint",
+            "bun test",
+            "bun build",
+            "bun check",
+            "bun typecheck",
+            "deno test",
+            "deno check",
+            "deno lint",
+            "node --test",
+        }
+    ),
+    "javascript": frozenset(
+        {
+            "jest",
+            "vitest",
+            "eslint",
+            "biome check",
+            "biome lint",
+            "biome ci",
+            "npm test",
+            "npm build",
+            "npm check",
+            "npm lint",
+            "pnpm test",
+            "pnpm build",
+            "pnpm check",
+            "pnpm lint",
+            "yarn test",
+            "yarn build",
+            "yarn check",
+            "yarn lint",
+            "bun test",
+            "bun build",
+            "bun check",
+            "deno test",
+            "deno check",
+            "deno lint",
+            "node --test",
+            "node --check",
+        }
+    ),
+    "kotlin": frozenset(
+        {
+            "gradle compileKotlin",
+            "gradle compileTestKotlin",
+            "gradle test",
+            "gradle check",
+            "gradle build",
+        }
+    ),
+    "ruby": frozenset({"rspec", "rubocop", "standardrb", "rake test"}),
+    "php": frozenset({"phpunit"}),
+    "swift": frozenset({"swift build", "swift test"}),
+    "zig": frozenset({"zig build", "zig test"}),
+    "c#": frozenset({"dotnet build", "dotnet test"}),
+    "elixir": frozenset({"mix compile", "mix test"}),
+    "gleam": frozenset({"gleam check", "gleam build", "gleam test"}),
+}
+_FILE_TARGETED_LABELS = frozenset(
+    {"javac", "g++", "clang++", "gcc", "clang", "py_compile", "node --check"}
+)
+_IGNORED_ARTIFACT_NAMES = frozenset(
+    {
+        ".coverage",
+        "coverage.xml",
+        "CMakeCache.txt",
+        "cmake_install.cmake",
+        "CTestTestfile.cmake",
+        "DartConfiguration.tcl",
+        "a.out",
+    }
+)
+_IGNORED_ARTIFACT_SUFFIXES = (".class", ".o", ".obj", ".pyc", ".pyo", ".gcda", ".gcno")
 
 
 def _is_ignored_artifact_name(name: str) -> bool:
-    return name in {".coverage", "coverage.xml"} or name.startswith(".coverage.")
+    return (
+        name in _IGNORED_ARTIFACT_NAMES
+        or name.startswith(".coverage.")
+        or name.endswith(_IGNORED_ARTIFACT_SUFFIXES)
+    )
 
 
 def _unwrap_single_check_tokens(raw_tokens: list[str]) -> list[str] | None:
@@ -232,6 +604,220 @@ def _safe_relative_cd_target(segment: list[str]) -> str | None:
     return target
 
 
+def _is_safe_relative_dir(target: str) -> bool:
+    if not target or target == "-":
+        return False
+    if target.startswith(("~", "/", "\\")) or _WINDOWS_DRIVE_RE.match(target):
+        return False
+    return not (".." in Path(target).parts or ".." in target.replace("\\", "/").split("/"))
+
+
+def _gradle_label(args: list[str]) -> str | None:
+    matched: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            break
+        flag = tok.split("=", 1)[0]
+        if flag in _GRADLE_VALUE_FLAGS:
+            idx += 1 if "=" in tok else 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        task = tok.rsplit(":", 1)[-1]
+        if task == "clean":
+            idx += 1
+            continue
+        if task in _GRADLE_CHECK_TASKS:
+            matched.append(task)
+            idx += 1
+            continue
+        return None
+    if not matched:
+        return None
+    for preferred in _GRADLE_TASK_PRIORITY:
+        if preferred in matched:
+            return f"gradle {preferred}"
+    return f"gradle {matched[-1]}"
+
+
+def _mvn_label(args: list[str]) -> str | None:
+    matched: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            break
+        flag = tok.split("=", 1)[0]
+        if flag in _MVN_VALUE_FLAGS:
+            idx += 1 if "=" in tok else 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok == "clean":
+            idx += 1
+            continue
+        if tok in _MVN_CHECK_GOALS:
+            matched.append(tok)
+            idx += 1
+            continue
+        return None
+    if not matched:
+        return None
+    for preferred in _MVN_GOAL_PRIORITY:
+        if preferred in matched:
+            return f"mvn {preferred}"
+    return f"mvn {matched[-1]}"
+
+
+def _cmake_label(args: list[str]) -> str | None:
+    if not args:
+        return None
+    for tok in args:
+        flag = tok.split("=", 1)[0]
+        if flag in {
+            "-E",
+            "-P",
+            "--install",
+            "--open",
+            "--system-information",
+            "--help-full",
+            "--help-command",
+            "--help-module",
+            "--help-policy",
+            "--help-property",
+            "--help-variable",
+        }:
+            return None
+    for idx, tok in enumerate(args):
+        if tok == "--build":
+            if idx + 1 >= len(args) or not args[idx + 1] or args[idx + 1].startswith("-"):
+                return None
+            return "cmake build"
+        if tok.startswith("--build="):
+            build_dir = tok.split("=", 1)[1]
+            return "cmake build" if build_dir else None
+    # Recognize safe configure invocations (e.g. `cmake -B build`, `cmake -S . -B build`, `cmake ..`).
+    if any(tok in {"-B", "-S"} or tok.startswith(("-B", "-S")) for tok in args) or any(
+        not tok.startswith("-") for tok in args
+    ):
+        return "cmake configure"
+    return None
+
+
+def _make_label(args: list[str]) -> str | None:
+    targets: list[str] = []
+    saw_clean = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-n", "--just-print", "--dry-run", "--recon"}:
+            return None
+        if tok.startswith("--directory="):
+            if not _is_safe_relative_dir(tok.split("=", 1)[1]):
+                return None
+            idx += 1
+            continue
+        if tok.startswith(("--file=", "--makefile=")):
+            if not _is_safe_relative_dir(tok.split("=", 1)[1]):
+                return None
+            idx += 1
+            continue
+        if tok in {"-C", "--directory", "-f", "--file", "--makefile"}:
+            if idx + 1 >= len(args) or not _is_safe_relative_dir(args[idx + 1]):
+                return None
+            idx += 2
+            continue
+        if tok in {"-j", "--jobs", "-l", "--load-average"}:
+            if idx + 1 < len(args) and re.fullmatch(r"\d+(?:\.\d+)?", args[idx + 1]):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if "=" in tok and not tok.startswith("-"):
+            return None
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok == "clean":
+            saw_clean = True
+            idx += 1
+            continue
+        if tok in _MAKE_CHECK_TARGETS:
+            targets.append(tok)
+            idx += 1
+            continue
+        return None
+    if not targets:
+        return None if saw_clean else "make build"
+    for preferred in _MAKE_TARGET_PRIORITY:
+        if preferred in targets:
+            return f"make {preferred}"
+    return f"make {targets[-1]}"
+
+
+def _ninja_label(args: list[str]) -> str | None:
+    targets: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-n", "--dry-run", "-t"} or tok.startswith("-t"):
+            return None
+        if tok == "-C":
+            if idx + 1 >= len(args) or not _is_safe_relative_dir(args[idx + 1]):
+                return None
+            idx += 2
+            continue
+        if tok in {"-j", "-k", "-l", "-f", "-d", "-w"}:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok in _MAKE_CHECK_TARGETS:
+            targets.append(tok)
+            idx += 1
+            continue
+        return None
+    if not targets:
+        return "ninja build"
+    if "test" in targets:
+        return "ninja test"
+    return "ninja build"
+
+
+def _c_cpp_compiler_label(executable: str, args: list[str]) -> str | None:
+    match = _C_CPP_COMPILER_RE.fullmatch(executable)
+    if match is None:
+        return None
+    if not args:
+        return None
+    base = match.group(1)
+    normalized = {"c++": "g++", "cc": "gcc"}.get(base, base)
+    saw_input = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-E", "-M", "-MM", "-dumpversion", "-dumpmachine", "-dumpfullversion"}:
+            return None
+        if tok == "-":
+            saw_input = True
+            idx += 1
+            continue
+        if tok in _C_CPP_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        saw_input = True
+        idx += 1
+    return normalized if saw_input else None
+
+
 def _label_for_tokens(tokens: list[str]) -> str | None:
     if not tokens:
         return None
@@ -253,22 +839,25 @@ def _label_for_tokens(tokens: list[str]) -> str | None:
     if executable == "golangci-lint" and tokens[1:2] == ["run"]:
         return "golangci-lint"
     if executable in {"gradle", "gradlew"}:
-        for arg in tokens[1:]:
-            if arg.startswith("-"):
-                continue
-            task = arg.rsplit(":", 1)[-1]
-            if task in {"test", "check"}:
-                return f"gradle {task}"
-            return None
-        return None
+        return _gradle_label(tokens[1:])
     if executable in {"mvn", "mvnw"}:
-        for arg in tokens[1:]:
-            if arg.startswith("-"):
-                continue
-            if arg in {"test", "verify", "compile", "test-compile", "check"}:
-                return f"mvn {arg}"
+        return _mvn_label(tokens[1:])
+    if executable == "javac":
+        if not tokens[1:] or any(
+            tok in {"-help", "--help", "-version", "--version", "-fullversion"}
+            for tok in tokens[1:]
+        ):
             return None
-        return None
+        return "javac"
+    if executable == "cmake":
+        return _cmake_label(tokens[1:])
+    if executable in {"make", "gmake"}:
+        return _make_label(tokens[1:])
+    if executable == "ninja":
+        return _ninja_label(tokens[1:])
+    compiler_label = _c_cpp_compiler_label(executable, tokens[1:])
+    if compiler_label is not None:
+        return compiler_label
     if executable == "deno":
         if any(
             part.lower().startswith(("http://", "https://", "data:", "npm:", "jsr:", "file:"))
@@ -287,6 +876,8 @@ def _label_for_tokens(tokens: list[str]) -> str | None:
         for arg in tokens[1:]:
             if arg == "--test":
                 return "node --test"
+            if arg in {"--check", "-c"}:
+                return "node --check"
             if arg in {"--experimental-strip-types", "--no-warnings", "--enable-source-maps"}:
                 continue
             return None
@@ -472,25 +1063,96 @@ def _is_suite_wide_tokens(tokens: list[str]) -> bool:
         if executable == "cargo" and first == "nextest" and args[:1] == ["run"]:
             args = args[1:]
     elif executable in {"gradle", "gradlew"}:
-        rest: list[str] = []
-        consumed_task = False
-        for arg in args:
-            if not consumed_task and not arg.startswith("-"):
-                if ":" in arg:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                break
+            flag = tok.split("=", 1)[0]
+            if flag in {"-x", "--exclude-task", "--tests"}:
+                return False
+            if flag in {"-p", "--project-dir"}:
+                val = (
+                    tok.split("=", 1)[1]
+                    if "=" in tok
+                    else (args[idx + 1] if idx + 1 < len(args) else "")
+                )
+                if val.rstrip("/") not in {"", "."}:
                     return False
-                consumed_task = True
+                idx += 1 if "=" in tok else 2
                 continue
-            rest.append(arg)
-        args = rest
+            if flag in _GRADLE_VALUE_FLAGS:
+                idx += 1 if "=" in tok else 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if ":" in tok:
+                return False
+            idx += 1
+        return True
     elif executable in {"mvn", "mvnw"}:
-        rest = []
-        consumed_goal = False
-        for arg in args:
-            if not consumed_goal and not arg.startswith("-"):
-                consumed_goal = True
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                break
+            flag = tok.split("=", 1)[0]
+            if flag in {"-pl", "--projects"}:
+                return False
+            if tok.startswith(("-Dtest=", "-Dit.test=", "-DskipTests", "-Dmaven.test.skip")):
+                return False
+            if flag in {"-f", "--file"}:
+                val = (
+                    tok.split("=", 1)[1]
+                    if "=" in tok
+                    else (args[idx + 1] if idx + 1 < len(args) else "")
+                )
+                if val not in {"pom.xml", "./pom.xml"}:
+                    return False
+                idx += 1 if "=" in tok else 2
                 continue
-            rest.append(arg)
-        args = rest
+            if flag in _MVN_VALUE_FLAGS:
+                idx += 1 if "=" in tok else 2
+                continue
+            idx += 1
+        return True
+    elif (
+        executable in {"javac", "py_compile"}
+        or _C_CPP_COMPILER_RE.fullmatch(executable)
+        or (executable in {"node", "nodejs"} and any(arg in {"--check", "-c"} for arg in args))
+    ):
+        return False
+    elif executable == "cmake":
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in {"--target", "-t"}:
+                target = args[idx + 1] if idx + 1 < len(args) else ""
+                if target not in {"all", "test"}:
+                    return False
+                idx += 2
+                continue
+            if tok.startswith("--target=") and tok.split("=", 1)[1] not in {"all", "test"}:
+                return False
+            idx += 1
+        return True
+    elif executable in {"make", "gmake", "ninja"}:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in {"-C", "--directory"}:
+                val = args[idx + 1] if idx + 1 < len(args) else ""
+                if val.rstrip("/") not in {"", ".", "build"}:
+                    return False
+                idx += 2
+                continue
+            if tok.startswith("--directory="):
+                val = tok.split("=", 1)[1]
+                if val.rstrip("/") not in {"", ".", "build"}:
+                    return False
+            idx += 1
+        return True
     elif executable in _SUBCOMMAND_RUNNERS:
         if executable in _JS_PACKAGE_RUNNERS and args[:1] == ["run"]:
             args = args[1:]
@@ -576,6 +1238,14 @@ def _is_suite_wide_check(command: str) -> bool:
     )
 
 
+def _split_label_parts(label: str) -> list[str]:
+    if " && " in label:
+        return [part.strip() for part in label.split(" && ") if part.strip()]
+    if "; " in label:
+        return [part.strip() for part in label.split("; ") if part.strip()]
+    return [label]
+
+
 def _verified_label_scopes(command: str) -> dict[str, bool]:
     """Map each guaranteed-passing label in ``command`` to whether it was suite-wide."""
     parsed = _split_check_segments_with_scope(command)
@@ -591,6 +1261,9 @@ def _verified_label_scopes(command: str) -> dict[str, bool]:
         if label is not None:
             is_wide = not narrowed_by_cd and _is_suite_wide_tokens(segment)
             scopes[label] = scopes.get(label, False) or is_wide
+            if is_wide:
+                for implied in _IMPLIED_LABELS.get(label, ()):
+                    scopes[implied] = True
     combined = check_label(command)
     if combined is not None:
         scopes[combined] = scopes.get(combined, False) or _is_suite_wide_check(command)
@@ -693,6 +1366,74 @@ class CheckRecord:
     end_revision: str | None = None
 
 
+@dataclass
+class ValidationIssue:
+    path: str
+    language: str
+    message: str
+    recorded_at: float
+    revision: str | None = None
+    source: str = "syntax"
+
+
+_ACTIVE_LEDGERS_LOCK = threading.Lock()
+_ACTIVE_LEDGERS: weakref.WeakSet[CheckLedger] = weakref.WeakSet()
+
+
+def _check_covers_validation_issue(command: str, issue: ValidationIssue) -> bool:
+    """Return True when a passing ``command`` verifies ``issue``'s language/file."""
+    lang = issue.language.strip().lower()
+    allowed_labels = _VALIDATION_LANGUAGE_CHECK_LABELS.get(lang)
+    if not allowed_labels:
+        return False
+    scopes = _verified_label_scopes(command)
+    if not scopes:
+        return False
+    issue_name = Path(issue.path).name
+    for label, is_wide in scopes.items():
+        if label not in allowed_labels:
+            continue
+        if is_wide and label not in _FILE_TARGETED_LABELS:
+            return True
+        if issue.path in command or (issue_name and issue_name in command):
+            return True
+    return False
+
+
+def notify_validation_error(
+    resolved: Path, *, language: str, message: str, source: str = "syntax"
+) -> None:
+    """Record a syntax/compile validation error on any active ledger owning ``resolved``."""
+    if not resolved.is_absolute():
+        return
+    try:
+        target = resolved.resolve()
+    except OSError:
+        target = resolved
+    with _ACTIVE_LEDGERS_LOCK:
+        ledgers = list(_ACTIVE_LEDGERS)
+    for ledger in ledgers:
+        if target.is_relative_to(ledger.root):
+            ledger.record_validation_error_sync(
+                target, language=language, message=message, source=source
+            )
+
+
+def notify_validation_passed(resolved: Path) -> None:
+    """Clear any recorded validation error for ``resolved`` on owning active ledgers."""
+    if not resolved.is_absolute():
+        return
+    try:
+        target = resolved.resolve()
+    except OSError:
+        target = resolved
+    with _ACTIVE_LEDGERS_LOCK:
+        ledgers = list(_ACTIVE_LEDGERS)
+    for ledger in ledgers:
+        if target.is_relative_to(ledger.root):
+            ledger.clear_validation_error_sync(target)
+
+
 class CheckLedger:
     """A bounded ledger shared by every agent operating on one checkout."""
 
@@ -702,7 +1443,11 @@ class CheckLedger:
         self.root = root.resolve()
         self.runtime = runtime
         self._lock = asyncio.Lock()
+        self._validation_lock = threading.Lock()
         self._records: deque[CheckRecord] = deque(maxlen=512)
+        self._validation_issues: dict[str, ValidationIssue] = {}
+        with _ACTIVE_LEDGERS_LOCK:
+            _ACTIVE_LEDGERS.add(self)
         if runtime is not None:
             try:
                 for row in runtime.get_state("verification_checks", [])[-512:]:
@@ -736,6 +1481,29 @@ class CheckLedger:
             except Exception as exc:  # Stored evidence must never prevent running tools.
                 self._records.clear()
                 logger.warning("Could not load verification checks (%s)", type(exc).__name__)
+            try:
+                raw_issues = runtime.get_state("verification_validation_issues", [])
+                if isinstance(raw_issues, list):
+                    for row in raw_issues[-128:]:
+                        if not isinstance(row, dict):
+                            continue
+                        issue = ValidationIssue(**row)
+                        if (
+                            all(
+                                isinstance(v, str)
+                                for v in (issue.path, issue.language, issue.message, issue.source)
+                            )
+                            and isinstance(issue.recorded_at, (int, float))
+                            and (issue.revision is None or isinstance(issue.revision, str))
+                        ):
+                            issue.message = safe_error_message(issue.message, limit=400)
+                            issue.source = safe_error_message(issue.source, limit=256)
+                            self._validation_issues[issue.path] = issue
+            except Exception as exc:
+                self._validation_issues.clear()
+                logger.warning(
+                    "Could not load verification validation issues (%s)", type(exc).__name__
+                )
 
     def _hash_paths(self, digest: Any, paths: set[str], *, repository: bool) -> bool:
         for relative in sorted(paths):
@@ -905,7 +1673,7 @@ class CheckLedger:
             for parent in self.root.parents:
                 try:
                     (parent / ".git").lstat()
-                except FileNotFoundError:
+                except OSError:
                     continue
                 repository = True
                 break
@@ -975,6 +1743,138 @@ class CheckLedger:
             except Exception as exc:  # Keep in-memory evidence even when storage is unavailable.
                 logger.warning("Could not persist verification checks (%s)", type(exc).__name__)
 
+    def _persist_validation_issues(self) -> None:
+        if self.runtime is not None:
+            try:
+                with self._validation_lock:
+                    payload = [asdict(item) for item in self._validation_issues.values()]
+                self.runtime.set_state("verification_validation_issues", payload)
+            except Exception as exc:
+                logger.warning(
+                    "Could not persist verification validation issues (%s)", type(exc).__name__
+                )
+
+    def _normalize_issue_path(self, path: Path | str) -> str | None:
+        raw = Path(path)
+        if raw.is_absolute():
+            try:
+                resolved = raw.resolve()
+            except OSError:
+                resolved = raw
+            if not resolved.is_relative_to(self.root):
+                return None
+            return str(resolved.relative_to(self.root))
+        clean = raw.as_posix().lstrip("./")
+        if not clean or ".." in Path(clean).parts:
+            return None
+        return clean
+
+    def record_validation_error_sync(
+        self,
+        path: Path | str,
+        *,
+        language: str,
+        message: str,
+        source: str = "syntax",
+    ) -> ValidationIssue | None:
+        """Record an unresolved syntax/compile validation error for a source file."""
+        rel = self._normalize_issue_path(path)
+        if rel is None:
+            return None
+        first_line = next(
+            (ln.strip() for ln in str(message).splitlines() if ln.strip()),
+            "validation failed",
+        )
+        issue = ValidationIssue(
+            path=rel,
+            language=language.strip() or "Source",
+            message=safe_error_message(first_line, limit=400),
+            recorded_at=time.time(),
+            revision=None,
+            source=safe_error_message(source, limit=256),
+        )
+        with self._validation_lock:
+            self._validation_issues[rel] = issue
+            if len(self._validation_issues) > 128:
+                oldest = min(
+                    self._validation_issues.items(), key=lambda kv: kv[1].recorded_at
+                )[0]
+                del self._validation_issues[oldest]
+        self._persist_validation_issues()
+        return issue
+
+    async def record_validation_error(
+        self,
+        path: Path | str,
+        *,
+        language: str,
+        message: str,
+        source: str = "syntax",
+    ) -> ValidationIssue | None:
+        """Async wrapper to record an unresolved syntax/compile validation error."""
+        async with self._lock:
+            issue = self.record_validation_error_sync(
+                path, language=language, message=message, source=source
+            )
+            if issue is not None:
+                issue.revision = await asyncio.to_thread(self._fingerprint)
+                await asyncio.to_thread(self._persist_validation_issues)
+            return issue
+
+    def clear_validation_error_sync(self, path: Path | str) -> bool:
+        """Clear a previously recorded validation error after a clean edit/check."""
+        rel = self._normalize_issue_path(path)
+        if rel is None:
+            return False
+        with self._validation_lock:
+            removed = self._validation_issues.pop(rel, None) is not None
+        if removed:
+            self._persist_validation_issues()
+        return removed
+
+    async def clear_validation_error(self, path: Path | str) -> bool:
+        """Async wrapper to clear a previously recorded validation error."""
+        async with self._lock:
+            return await asyncio.to_thread(self.clear_validation_error_sync, path)
+
+    def _cwd_covers_issue(self, cwd: str | None, issue: ValidationIssue) -> bool:
+        if cwd is None:
+            return True
+        try:
+            cwd_path = Path(cwd).resolve()
+        except OSError:
+            return False
+        if cwd_path == self.root:
+            return True
+        if (
+            cwd_path.is_relative_to(self.root)
+            and cwd_path.parent == self.root
+            and cwd_path.name in {"build", "_build", "cmake-build-debug", "cmake-build-release"}
+        ):
+            return True
+        issue_path = (self.root / issue.path).resolve()
+        return issue_path.is_relative_to(cwd_path)
+
+    def _clear_validation_issues_covered_by(self, record: CheckRecord) -> bool:
+        if (
+            record.returncode != 0
+            or record.start_revision is None
+            or record.end_revision != record.start_revision
+        ):
+            return False
+        removed = False
+        with self._validation_lock:
+            for key in list(self._validation_issues.keys()):
+                issue = self._validation_issues[key]
+                if (
+                    issue.recorded_at <= record.started_at
+                    and self._cwd_covers_issue(record.cwd, issue)
+                    and _check_covers_validation_issue(record.command, issue)
+                ):
+                    del self._validation_issues[key]
+                    removed = True
+        return removed
+
     async def begin(
         self,
         command: str,
@@ -1007,15 +1907,24 @@ class CheckLedger:
             record.end_revision = await asyncio.to_thread(self._fingerprint)
             record.returncode = returncode
             record.finished_at = time.time()
+            cleared_issues = self._clear_validation_issues_covered_by(record)
             await asyncio.to_thread(self._persist)
+            if cleared_issues:
+                await asyncio.to_thread(self._persist_validation_issues)
 
     async def snapshot(self, *, since: float = 0) -> list[dict[str, Any]]:
         async with self._lock:
             records = [record for record in self._records if record.started_at >= since]
-            if not records:
+            with self._validation_lock:
+                issues = [
+                    issue
+                    for issue in self._validation_issues.values()
+                    if issue.recorded_at >= since
+                ]
+            if not records and not issues:
                 return []
-            current = await asyncio.to_thread(self._fingerprint)
-            rows = []
+            current = await asyncio.to_thread(self._fingerprint) if records else None
+            rows: list[dict[str, Any]] = []
             for record in records:
                 if record.finished_at is None:
                     state = "running"
@@ -1028,6 +1937,30 @@ class CheckLedger:
                 else:
                     state = "passed" if record.returncode == 0 else "failed"
                 rows.append({**asdict(record), "state": state})
+            passing_rows = [row for row in rows if row["state"] == "passed"]
+            for issue in sorted(issues, key=lambda item: item.recorded_at):
+                if any(
+                    row["started_at"] >= issue.recorded_at
+                    and self._cwd_covers_issue(row["cwd"], issue)
+                    and _check_covers_validation_issue(row["command"], issue)
+                    for row in passing_rows
+                ):
+                    continue
+                rows.append(
+                    {
+                        "command": f"syntax/compile validation ({issue.language}): {issue.path}: {issue.message}",
+                        "label": f"syntax:{issue.language.lower()}",
+                        "source": issue.source,
+                        "started_at": issue.recorded_at,
+                        "start_revision": issue.revision,
+                        "cwd": str(self.root),
+                        "returncode": 1,
+                        "finished_at": issue.recorded_at,
+                        "end_revision": issue.revision,
+                        "state": "failed",
+                        "path": issue.path,
+                    }
+                )
             return rows
 
     async def revision(self) -> str | None:
@@ -1042,7 +1975,7 @@ class CheckLedger:
         subsequent suite-wide pass (or a pass after a CLI/collection error)
         for the same ``(label, cwd)`` clears earlier narrow or mistyped checks.
         Missing checks create no blocker; failed, stale, incomplete, unknown,
-        and active checks do.
+        unresolved syntax/compile validation errors, and active checks do.
         """
         latest: dict[tuple[str, str | None], dict[str, Any]] = {}
         for row in await self.snapshot(since=since):
@@ -1054,15 +1987,18 @@ class CheckLedger:
                     prev_key
                     for prev_key, prev_row in latest.items()
                     if prev_key != key
-                    and prev_row["label"] in scopes
                     and prev_row["cwd"] == row["cwd"]
                     and (
                         (
-                            scopes[prev_row["label"]]
+                            all(
+                                part in scopes and scopes[part]
+                                for part in _split_label_parts(prev_row["label"])
+                            )
                             and prev_row["state"] in {"failed", "stale", "incomplete"}
                         )
                         or (
-                            prev_row["state"] in {"failed", "stale"}
+                            prev_row["label"] in scopes
+                            and prev_row["state"] in {"failed", "stale"}
                             and prev_row.get("returncode") in {2, 4, 5}
                         )
                     )

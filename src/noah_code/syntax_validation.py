@@ -23,6 +23,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -32,12 +34,17 @@ from typing import Any
 import yaml
 
 from noah_code.credentials import scrubbed_subprocess_env
+from noah_code.verification import notify_validation_error, notify_validation_passed
 
 _MAX_XML_BYTES = 2 * 1024 * 1024
 _MAX_YAML_BYTES = 2 * 1024 * 1024
 _MAX_TIER2_BYTES = 512 * 1024
 _MAX_TIER3_BYTES = 512 * 1024
 _SUBPROCESS_TIMEOUT_SECONDS = 0.5
+_JAVA_COMPILER_TIMEOUT_SECONDS = 8.0
+_CPP_COMPILER_TIMEOUT_SECONDS = 5.0
+_MAX_GRADLE_CACHE_JARS = 150
+_GRADLE_CACHE_SCAN_BUDGET_SECONDS = 0.15
 
 _XML_EXTENSIONS = frozenset(
     {
@@ -124,6 +131,27 @@ _RE_QUOTED_SINGLE_LINE = re.compile(
     r'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|`(?:\\.|[^`\\\r\n])*`'
 )
 _RE_LINE_COMMENT = re.compile(r"//[^\r\n]*")
+_RE_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_RE_VALIDATION_LANG = re.compile(r"^([A-Za-z0-9+#/ ]+?)\s+syntax validation failed:")
+_RE_JAVA_PACKAGE = re.compile(r"(?m)^\s*package\s+([A-Za-z_][\w.]*)\s*;")
+_RE_JAVA_IMPORT = re.compile(
+    r"^\s*import\s+(static\s+)?([A-Za-z_][\w.]*(?:\.\*)?)\s*;"
+)
+_RE_JAVAC_DIAG = re.compile(r"^(?P<file>.+?):(?P<line>\d+):\s*(?P<kind>error|warning):\s*(?P<msg>.+)$")
+_RE_JAVAC_MISSING_PKG = re.compile(r"^package\s+([A-Za-z_][\w.]*)\s+does not exist$")
+_RE_JAVAC_SYMBOL = re.compile(
+    r"^symbol:\s+(?P<kind>class|interface|variable|method|constructor|package)\s+(?P<name>[A-Za-z_$][\w$]*)"
+)
+_RE_JAVAC_SUMMARY = re.compile(r"^\d+\s+(?:errors?|warnings?)$")
+_RE_CPP_DIAG = re.compile(
+    r"^(?P<file><stdin>|[^:\n]+):(?P<line>\d+):(?:(?P<col>\d+):)?\s*(?P<kind>fatal error|error):\s*(?P<msg>.+)$"
+)
+_RE_CPP_HEADER_INDICATORS = re.compile(
+    r"(?m)(?:^\s*(?:namespace\s+\w|class\s+\w|template\s*<|(?:public|private|protected)\s*:|#\s*include\s*<(?:string|string_view|vector|map|unordered_map|set|unordered_set|array|algorithm|iostream|memory|optional|variant|utility|functional|numeric|cmath|cstdint|stdexcept|sstream|fstream|tuple|deque|queue|stack|list|bitset|regex|chrono|thread|mutex|atomic|span|iomanip|limits|type_traits)>)|\bstd::|\bconstexpr\b|\bnullptr\b|\bnoexcept\b)"
+)
+_RE_CMAKE_CXX_STD = re.compile(r"(?:CMAKE_CXX_STANDARD\s+|cxx_std_)(20|23)\b")
+_RE_HASH_ERROR_LINE = re.compile(r"^\s*#\s*error\b")
+_CPP_ALWAYS_EXTENSIONS = frozenset({".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"})
 
 
 @dataclass(frozen=True)
@@ -185,6 +213,19 @@ def _format_validation_error(
     )
 
 
+def _notify_ledger_validation_error(resolved: Path, exc: ValueError) -> None:
+    msg = str(exc)
+    match = _RE_VALIDATION_LANG.match(msg)
+    language = match.group(1).strip() if match is not None else (resolved.suffix.lstrip(".") or "Source")
+    with contextlib.suppress(Exception):
+        notify_validation_error(resolved, language=language, message=msg)
+
+
+def _notify_ledger_validation_passed(resolved: Path) -> None:
+    with contextlib.suppress(Exception):
+        notify_validation_passed(resolved)
+
+
 def validate_source_postimage(
     resolved: Path,
     data: bytes,
@@ -194,6 +235,21 @@ def validate_source_postimage(
 ) -> None:
     """Validate source postimage bytes before writing; raise ``ValueError`` on syntax errors."""
     rel = display if display is not None else str(resolved)
+    try:
+        _validate_source_postimage_inner(resolved, data, rel, before=before)
+    except ValueError as exc:
+        _notify_ledger_validation_error(resolved, exc)
+        raise
+    _notify_ledger_validation_passed(resolved)
+
+
+def _validate_source_postimage_inner(
+    resolved: Path,
+    data: bytes,
+    rel: str,
+    *,
+    before: bytes | None = None,
+) -> None:
     suffix = resolved.suffix.lower()
 
     # Tier 1: Exact in-process grammar parsers.
@@ -216,7 +272,7 @@ def validate_source_postimage(
         _validate_xml(data, rel)
         return
 
-    # Tier 2: Pure-parse stdin subprocess validators (fail-open if missing/timed out).
+    # Tier 2: Pure-parse / compile-check subprocess validators (fail-open if missing/timed out).
     if suffix in _SHELL_EXTENSIONS:
         _validate_shell(resolved, data, rel, before=before)
         return
@@ -231,7 +287,7 @@ def validate_source_postimage(
         _validate_php(resolved, data, rel, before=before)
         return
 
-    # Tier 3: Fast language-aware lexical structural validator.
+    # Tier 3: Fast language-aware lexical structural validator (+ compiler checks for Java/C++).
     if suffix in {".jsx", ".tsx"}:
         return
     if suffix in _JS_TS_LEX_EXTENSIONS:
@@ -247,9 +303,14 @@ def validate_source_postimage(
     if suffix in _C_CPP_EXTENSIONS:
         lang = "C" if suffix in {".c", ".h"} else "C++"
         _validate_tier3(resolved, data, rel, mode="cpp", language=lang, before=before)
+        if suffix in _CPP_ALWAYS_EXTENSIONS or (
+            suffix == ".h" and _looks_like_cpp_header(resolved, data)
+        ):
+            _validate_cpp_compiler(resolved, data, rel, before=before)
         return
     if suffix == ".java":
         _validate_tier3(resolved, data, rel, mode="java", language="Java", before=before)
+        _validate_java_compiler(resolved, data, rel, before=before)
         return
     if suffix in {".kt", ".kts"}:
         _validate_tier3(resolved, data, rel, mode="kotlin", language="Kotlin", before=before)
@@ -932,6 +993,766 @@ def _validate_php(
             msg,
             lineno=lineno,
             column=1 if lineno is not None else None,
+            text=text,
+        )
+    )
+
+
+@dataclass(frozen=True)
+class _JavaImport:
+    lineno: int
+    is_static: bool
+    full_target: str
+    package_prefix: str
+    symbol: str
+    is_wildcard: bool
+
+
+@dataclass(frozen=True)
+class _JavaDiagnostic:
+    line: int
+    col: int
+    message: str
+    details: tuple[str, ...] = ()
+
+    def signature(self) -> tuple[str, str]:
+        key_detail = next(
+            (
+                detail
+                for detail in self.details
+                if detail.startswith(("symbol:", "required:", "found:"))
+            ),
+            "",
+        )
+        return (self.message, key_detail)
+
+    def formatted_message(self) -> str:
+        extras: list[str] = []
+        for detail in self.details:
+            if detail.startswith(("symbol:", "required:", "found:")):
+                extras.append(" ".join(detail.split()))
+        if extras:
+            return f"{self.message} ({'; '.join(extras[:2])})"
+        return self.message
+
+
+@dataclass(frozen=True)
+class _CppDiagnostic:
+    line: int
+    col: int
+    message: str
+
+    def signature(self) -> str:
+        return self.message
+
+
+def _strip_c_style_comments_preserve_lines(text: str) -> str:
+    """Replace ``//`` and ``/* */`` comments with spaces while preserving line numbers."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                sc = text[i]
+                out.append(sc)
+                i += 1
+                if sc == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif sc == quote or sc == "\n":
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] not in ("\n", "\r"):
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append(text[i] if text[i] in ("\n", "\r") else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_jdk_package(pkg: str) -> bool:
+    return pkg in {"java", "javax"} or pkg.startswith(("java.", "javax."))
+
+
+def _parse_java_package_and_imports(text: str) -> tuple[tuple[str, ...], list[_JavaImport]]:
+    cleaned = _strip_c_style_comments_preserve_lines(text)
+    pkg_match = _RE_JAVA_PACKAGE.search(cleaned)
+    pkg_parts = tuple(pkg_match.group(1).split(".")) if pkg_match is not None else ()
+    imports: list[_JavaImport] = []
+    for idx, raw_line in enumerate(cleaned.splitlines(), start=1):
+        imp_match = _RE_JAVA_IMPORT.match(raw_line)
+        if imp_match is None:
+            continue
+        is_static = bool(imp_match.group(1))
+        full_target = imp_match.group(2)
+        is_wildcard = full_target.endswith(".*")
+        trimmed = full_target[:-2] if is_wildcard else full_target
+        if is_wildcard:
+            package_prefix = trimmed
+            symbol = "*"
+        elif "." in trimmed:
+            package_prefix, symbol = trimmed.rsplit(".", 1)
+        else:
+            package_prefix = ""
+            symbol = trimmed
+        imports.append(
+            _JavaImport(
+                lineno=idx,
+                is_static=is_static,
+                full_target=full_target,
+                package_prefix=package_prefix,
+                symbol=symbol,
+                is_wildcard=is_wildcard,
+            )
+        )
+    return pkg_parts, imports
+
+
+def _discover_java_context(
+    resolved: Path, pkg_parts: tuple[str, ...], env: dict[str, str]
+) -> tuple[list[Path], list[str]]:
+    """Discover sibling source roots and bounded local/cached classpath entries."""
+    source_roots: list[Path] = []
+    classpath: list[str] = []
+    if not resolved.parent.is_dir():
+        return source_roots, classpath
+
+    parent = resolved.parent
+    file_src_root = parent
+    if pkg_parts and len(parent.parts) >= len(pkg_parts) and tuple(
+        parent.parts[-len(pkg_parts) :]
+    ) == pkg_parts:
+        file_src_root = parent.parents[len(pkg_parts) - 1]
+
+    project_root: Path | None = None
+    probe = parent
+    markers = ("build.gradle", "build.gradle.kts", "pom.xml", "gradlew", "mvnw", ".git")
+    for _ in range(9):
+        if any((probe / marker).exists() for marker in markers) or (
+            probe / "src" / "main" / "java"
+        ).is_dir():
+            project_root = probe
+            break
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+
+    def _add_root(candidate: Path) -> None:
+        if candidate.is_dir() and candidate not in source_roots:
+            source_roots.append(candidate)
+
+    _add_root(file_src_root)
+    if project_root is not None:
+        in_test_tree = False
+        try:
+            rel_parts = resolved.resolve().relative_to(project_root.resolve()).parts
+            in_test_tree = "test" in rel_parts[:3]
+        except (OSError, ValueError):
+            in_test_tree = False
+
+        _add_root(project_root / "src" / "main" / "java")
+        if in_test_tree:
+            _add_root(project_root / "src" / "test" / "java")
+        if any(entry.name.endswith(".java") for entry in os.scandir(project_root)):
+            _add_root(project_root)
+
+        cp_dirs = [
+            project_root / "build" / "classes" / "java" / "main",
+            project_root / "target" / "classes",
+        ]
+        if in_test_tree:
+            cp_dirs.extend(
+                [
+                    project_root / "build" / "classes" / "java" / "test",
+                    project_root / "target" / "test-classes",
+                ]
+            )
+        for cp_dir in cp_dirs:
+            if cp_dir.is_dir():
+                classpath.append(str(cp_dir))
+
+        for lib_dir in (
+            project_root / "libs",
+            project_root / "lib",
+            project_root / "build" / "libs",
+        ):
+            if not lib_dir.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                for entry in sorted(lib_dir.iterdir()):
+                    if (
+                        entry.is_file()
+                        and entry.suffix == ".jar"
+                        and not entry.name.endswith(("-sources.jar", "-javadoc.jar"))
+                    ):
+                        classpath.append(str(entry))
+                        if len(classpath) >= 64:
+                            break
+
+        if (project_root / "build.gradle").is_file() or (
+            project_root / "build.gradle.kts"
+        ).is_file():
+            gradle_home = Path(
+                env.get("GRADLE_USER_HOME") or str(Path.home() / ".gradle")
+            )
+            cache_dir = gradle_home / "caches" / "modules-2" / "files-2.1"
+            if cache_dir.is_dir():
+                cached_jars: list[str] = []
+                deadline = time.monotonic() + _GRADLE_CACHE_SCAN_BUDGET_SECONDS
+                aborted = False
+                for dirpath, _dirs, files in os.walk(cache_dir):
+                    if time.monotonic() > deadline:
+                        aborted = True
+                        break
+                    for fname in files:
+                        if fname.endswith(".jar") and not fname.endswith(
+                            ("-sources.jar", "-javadoc.jar")
+                        ):
+                            cached_jars.append(os.path.join(dirpath, fname))
+                            if len(cached_jars) > _MAX_GRADLE_CACHE_JARS:
+                                aborted = True
+                                break
+                    if aborted:
+                        break
+                if not aborted and cached_jars:
+                    classpath.extend(cached_jars)
+
+    return source_roots, classpath
+
+
+def _parse_javac_diagnostics(stderr: str, target_file: Path) -> list[_JavaDiagnostic]:
+    cleaned_err = _RE_ANSI_ESCAPE.sub("", stderr)
+    target_resolved = str(target_file.resolve()) if target_file.exists() else str(target_file)
+    target_str = str(target_file)
+
+    blocks: list[tuple[str, int, str, str, list[str]]] = []
+    current: tuple[str, int, str, str, list[str]] | None = None
+    for raw_line in cleaned_err.splitlines():
+        if _RE_JAVAC_SUMMARY.match(raw_line.strip()):
+            if current is not None:
+                blocks.append(current)
+                current = None
+            continue
+        match = _RE_JAVAC_DIAG.match(raw_line)
+        if match is not None:
+            if current is not None:
+                blocks.append(current)
+            current = (
+                match.group("file").strip(),
+                int(match.group("line")),
+                match.group("kind").strip(),
+                match.group("msg").strip(),
+                [],
+            )
+            continue
+        if current is not None:
+            current[4].append(raw_line)
+    if current is not None:
+        blocks.append(current)
+
+    diagnostics: list[_JavaDiagnostic] = []
+    for file_str, lineno, kind, msg, tail in blocks:
+        if kind != "error":
+            continue
+        same_target = file_str in (target_str, target_resolved) or (
+            Path(file_str).name == target_file.name
+            and (
+                str(target_file.parent) in file_str
+                or str(target_file.parent.resolve()) in file_str
+            )
+        )
+        if not same_target:
+            continue
+        col = 1
+        details: list[str] = []
+        for idx, extra_line in enumerate(tail):
+            stripped = extra_line.strip()
+            if idx >= 1 and stripped == "^":
+                col = extra_line.index("^") + 1
+                continue
+            if stripped.startswith(("symbol:", "location:", "required:", "found:", "reason:")):
+                details.append(stripped)
+        diagnostics.append(
+            _JavaDiagnostic(line=lineno, col=max(1, col), message=msg, details=tuple(details))
+        )
+    return diagnostics
+
+
+def _filter_java_diagnostics(
+    diagnostics: list[_JavaDiagnostic], text: str
+) -> list[_JavaDiagnostic]:
+    """Filter out missing external Gradle/Maven dependency errors while preserving local errors."""
+    if not diagnostics:
+        return []
+    _pkg_parts, imports = _parse_java_package_and_imports(text)
+    imports_by_line = {imp.lineno: imp for imp in imports}
+
+    missing_pkgs: set[str] = set()
+    missing_symbols: set[str] = set()
+    has_missing_wildcard = False
+    has_missing_static_wildcard = False
+
+    # Pass 1: Identify missing non-JDK packages and symbols originating from them.
+    for diag in diagnostics:
+        pkg_match = _RE_JAVAC_MISSING_PKG.match(diag.message)
+        if pkg_match is not None:
+            pkg = pkg_match.group(1)
+            if not _is_jdk_package(pkg):
+                missing_pkgs.add(pkg)
+                continue
+        imp = imports_by_line.get(diag.line)
+        if (
+            imp is not None
+            and not _is_jdk_package(imp.package_prefix)
+            and (
+                diag.message == "cannot find symbol"
+                or diag.message.startswith("static import only from")
+                or diag.message.startswith("package ")
+            )
+        ):
+                if imp.package_prefix:
+                    missing_pkgs.add(imp.package_prefix)
+                if imp.is_wildcard:
+                    if imp.is_static:
+                        has_missing_static_wildcard = True
+                    else:
+                        has_missing_wildcard = True
+                elif imp.symbol:
+                    missing_symbols.add(imp.symbol)
+
+    for imp in imports:
+        if _is_jdk_package(imp.package_prefix):
+            continue
+        matches_missing = any(
+            imp.full_target == pkg
+            or imp.full_target.startswith(pkg + ".")
+            or imp.package_prefix == pkg
+            or imp.package_prefix.startswith(pkg + ".")
+            for pkg in missing_pkgs
+        )
+        if matches_missing:
+            if imp.is_wildcard:
+                if imp.is_static:
+                    has_missing_static_wildcard = True
+                else:
+                    has_missing_wildcard = True
+            elif imp.symbol:
+                missing_symbols.add(imp.symbol)
+
+    missing_pkg_roots = {pkg.split(".", 1)[0] for pkg in missing_pkgs}
+    has_missing_supertype = False
+    if missing_symbols or has_missing_wildcard:
+        cleaned = _strip_c_style_comments_preserve_lines(text)
+        if re.search(r"\b(?:extends|implements)\b", cleaned) and (
+            has_missing_wildcard
+            or any(
+                re.search(rf"\b(?:extends|implements)\b[^{{]*\b{re.escape(sym)}\b", cleaned)
+                for sym in missing_symbols
+            )
+        ):
+            has_missing_supertype = True
+
+    # Pass 2: Keep every genuine local syntax/compile/type/definite-assignment error.
+    kept: list[_JavaDiagnostic] = []
+    for diag in diagnostics:
+        msg = diag.message
+        if "not supported in -source" in msg:
+            continue
+        pkg_match = _RE_JAVAC_MISSING_PKG.match(msg)
+        if pkg_match is not None and not _is_jdk_package(pkg_match.group(1)):
+            continue
+        imp = imports_by_line.get(diag.line)
+        if (
+            imp is not None
+            and not _is_jdk_package(imp.package_prefix)
+            and (
+                msg == "cannot find symbol"
+                or msg.startswith("static import only from")
+                or msg.startswith("package ")
+            )
+        ):
+            continue
+        if msg.startswith("cannot access ") and any(
+            "class file for " in detail and not detail.startswith("class file for java.")
+            for detail in diag.details
+        ):
+            continue
+        if (
+            has_missing_supertype
+            and msg == "method does not override or implement a method from a supertype"
+        ):
+            continue
+        if msg == "cannot find symbol":
+            sym_kind = ""
+            sym_name = ""
+            location = ""
+            for detail in diag.details:
+                sm = _RE_JAVAC_SYMBOL.match(detail)
+                if sm is not None:
+                    sym_kind = sm.group("kind")
+                    sym_name = sm.group("name")
+                elif detail.startswith("location:"):
+                    location = detail[len("location:") :].strip()
+            if sym_name and sym_name in missing_symbols:
+                continue
+            if sym_kind == "package" and sym_name and not _is_jdk_package(sym_name) and missing_pkgs:
+                continue
+            if sym_kind == "variable" and sym_name in missing_pkg_roots and missing_pkgs:
+                continue
+            if has_missing_wildcard and sym_kind in {"class", "interface"}:
+                continue
+            if has_missing_static_wildcard and sym_kind in {"method", "variable"} and (
+                not location or location.startswith("class ")
+            ):
+                continue
+        kept.append(diag)
+    return kept
+
+
+def _run_javac_check(
+    javac_bin: str,
+    resolved: Path,
+    data: bytes,
+    env: dict[str, str],
+) -> list[_JavaDiagnostic] | None:
+    text = data.decode("utf-8-sig", errors="replace")
+    pkg_parts, _imports = _parse_java_package_and_imports(text)
+    source_roots, classpath = _discover_java_context(resolved, pkg_parts, env)
+
+    with tempfile.TemporaryDirectory(prefix="noah-javac-") as tmpdir:
+        tmp_path = Path(tmpdir)
+        stage_root = tmp_path / "src"
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        stage_dir = stage_root.joinpath(*pkg_parts) if pkg_parts else stage_root
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_file = stage_dir / (resolved.name or "Main.java")
+        payload = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+        stage_file.write_bytes(payload)
+
+        sourcepath_entries = [str(stage_root), *(str(root) for root in source_roots)]
+        base_cmd = [
+            javac_bin,
+            "-proc:none",
+            "-Xlint:none",
+            "-Xprefer:source",
+            "-encoding",
+            "UTF-8",
+            "-d",
+            str(out_dir),
+            "-sourcepath",
+            os.pathsep.join(sourcepath_entries),
+        ]
+        if classpath:
+            base_cmd.extend(["-classpath", os.pathsep.join(classpath)])
+
+        cmd = [base_cmd[0], "-XDshould-stop.ifError=FLOW", *base_cmd[1:], str(stage_file)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=_JAVA_COMPILER_TIMEOUT_SECONDS,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+        if proc.returncode == 0:
+            return []
+
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+        if "invalid flag: -XDshould-stop.ifError=FLOW" in stderr:
+            try:
+                proc = subprocess.run(
+                    [*base_cmd, str(stage_file)],
+                    capture_output=True,
+                    timeout=_JAVA_COMPILER_TIMEOUT_SECONDS,
+                    env=env,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if proc.returncode == 0:
+                return []
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+
+        diagnostics = _parse_javac_diagnostics(stderr, stage_file)
+        return _filter_java_diagnostics(diagnostics, text)
+
+
+def _validate_java_compiler(
+    resolved: Path, data: bytes, display: str, *, before: bytes | None = None
+) -> None:
+    """Compile-check a Java postimage with ``javac`` into a temporary directory."""
+    if len(data) > _MAX_TIER2_BYTES or b"\x00" in data:
+        return
+    env = scrubbed_subprocess_env()
+    env["LC_ALL"] = "C"
+    javac_bin = shutil.which("javac", path=env.get("PATH"))
+    if javac_bin is None:
+        return
+
+    errors = _run_javac_check(javac_bin, resolved, data, env)
+    if not errors:
+        return
+
+    chosen = errors[0]
+    prev = _load_before(resolved, before)
+    if prev is not None and len(prev) <= _MAX_TIER2_BYTES and b"\x00" not in prev:
+        prev_errors = _run_javac_check(javac_bin, resolved, prev, env)
+        if prev_errors:
+            prev_sigs = {err.signature() for err in prev_errors}
+            new_errors = [err for err in errors if err.signature() not in prev_sigs]
+            if not new_errors:
+                return
+            chosen = new_errors[0]
+
+    text = data.decode("utf-8-sig", errors="replace")
+    raise ValueError(
+        _format_validation_error(
+            "Java",
+            display,
+            chosen.formatted_message(),
+            lineno=chosen.line,
+            column=chosen.col,
+            text=text,
+        )
+    )
+
+
+def _looks_like_cpp_header(resolved: Path, data: bytes) -> bool:
+    """Return True when a ``.h`` file belongs to a C++ project or uses C++ syntax."""
+    text = data.decode("utf-8-sig", errors="replace")
+    if _RE_CPP_HEADER_INDICATORS.search(text) is not None:
+        return True
+    if resolved.parent.is_dir():
+        if (resolved.parent / "CMakeLists.txt").is_file():
+            return True
+        with contextlib.suppress(OSError):
+            for idx, entry in enumerate(os.scandir(resolved.parent)):
+                if idx >= 64:
+                    break
+                if Path(entry.name).suffix.lower() in _CPP_ALWAYS_EXTENSIONS:
+                    return True
+    return False
+
+
+def _discover_cpp_context(resolved: Path) -> tuple[list[Path], str]:
+    """Discover include directories and preferred C++ standard for ``resolved``."""
+    include_dirs: list[Path] = []
+    std = "c++17"
+    if not resolved.parent.is_dir():
+        return include_dirs, std
+
+    def _add_inc(candidate: Path) -> None:
+        if candidate.is_dir() and candidate not in include_dirs:
+            include_dirs.append(candidate)
+
+    parent = resolved.parent
+    _add_inc(parent)
+
+    project_root: Path | None = None
+    probe = parent
+    markers = ("CMakeLists.txt", "Makefile", "meson.build", "compile_commands.json", ".git")
+    for _ in range(7):
+        if any((probe / marker).exists() for marker in markers):
+            project_root = probe
+            break
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+
+    if project_root is not None:
+        _add_inc(project_root)
+        for subdir in (
+            "include",
+            "inc",
+            "src",
+            "test",
+            "tests",
+            "lib",
+            "libs",
+            "third_party",
+            "external",
+            "vendor",
+        ):
+            _add_inc(project_root / subdir)
+
+        cmake_file = project_root / "CMakeLists.txt"
+        if cmake_file.is_file():
+            with contextlib.suppress(OSError):
+                if cmake_file.stat().st_size <= 65536:
+                    cmake_text = cmake_file.read_text(encoding="utf-8", errors="replace")
+                    std_match = _RE_CMAKE_CXX_STD.search(cmake_text)
+                    if std_match is not None:
+                        std = f"c++{std_match.group(1)}"
+
+        deps_dir = project_root / "build" / "_deps"
+        if deps_dir.is_dir():
+            with contextlib.suppress(OSError):
+                added_deps = 0
+                for dep in sorted(deps_dir.iterdir()):
+                    if not dep.is_dir():
+                        continue
+                    for inc_name in ("include", "single_include", "src"):
+                        cand = dep / inc_name
+                        if cand.is_dir():
+                            _add_inc(cand)
+                            added_deps += 1
+                    if added_deps >= 20:
+                        break
+
+    return include_dirs, std
+
+
+def _parse_and_filter_cpp_diagnostics(stderr: str, text: str) -> list[_CppDiagnostic] | None:
+    """Parse C++ compiler errors; return ``None`` if a third-party header is missing."""
+    cleaned_err = _RE_ANSI_ESCAPE.sub("", stderr)
+    source_lines = text.splitlines()
+    diagnostics: list[_CppDiagnostic] = []
+
+    for raw_line in cleaned_err.splitlines():
+        match = _RE_CPP_DIAG.match(raw_line)
+        if match is None:
+            continue
+        file_str = match.group("file").strip()
+        lineno = int(match.group("line"))
+        col = int(match.group("col")) if match.group("col") else 1
+        kind = match.group("kind")
+        msg = match.group("msg").strip()
+
+        # Gracefully fail-open when a third-party/unresolvable #include header is missing.
+        if ("file not found" in msg or "No such file or directory" in msg) and (
+            kind == "fatal error"
+            or (
+                file_str == "<stdin>"
+                and 1 <= lineno <= len(source_lines)
+                and "#include" in source_lines[lineno - 1]
+            )
+        ):
+            return None
+
+        if file_str != "<stdin>":
+            continue
+        if msg.startswith("#error"):
+            continue
+        if 1 <= lineno <= len(source_lines) and _RE_HASH_ERROR_LINE.match(source_lines[lineno - 1]):
+            continue
+        diagnostics.append(_CppDiagnostic(line=lineno, col=max(1, col), message=msg))
+
+    return diagnostics
+
+
+def _run_cpp_check(
+    compiler: str,
+    resolved: Path,
+    data: bytes,
+    env: dict[str, str],
+    include_dirs: list[Path],
+    std: str,
+) -> list[_CppDiagnostic] | None:
+    payload = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    text = data.decode("utf-8-sig", errors="replace")
+    include_flags: list[str] = []
+    for inc in include_dirs:
+        include_flags.extend(["-I", str(inc)])
+    cwd = str(resolved.parent) if resolved.parent.is_dir() else None
+
+    def _invoke(std_flag: str) -> subprocess.CompletedProcess[bytes] | None:
+        cmd = [compiler, "-fsyntax-only", f"-std={std_flag}", "-x", "c++", *include_flags, "-"]
+        try:
+            return subprocess.run(
+                cmd,
+                input=payload,
+                capture_output=True,
+                timeout=_CPP_COMPILER_TIMEOUT_SECONDS,
+                env=env,
+                cwd=cwd,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    proc = _invoke(std)
+    if proc is None:
+        return None
+    if proc.returncode == 0:
+        return []
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    if std != "c++17" and (
+        "unrecognized command-line option" in stderr
+        or "invalid value" in stderr
+        or "unknown argument" in stderr
+    ):
+        proc = _invoke("c++17")
+        if proc is None:
+            return None
+        if proc.returncode == 0:
+            return []
+        stderr = proc.stderr.decode("utf-8", errors="replace")
+
+    return _parse_and_filter_cpp_diagnostics(stderr, text)
+
+
+def _validate_cpp_compiler(
+    resolved: Path, data: bytes, display: str, *, before: bytes | None = None
+) -> None:
+    """Syntax/type-check a C++ postimage with ``g++`` or ``clang++`` via ``-fsyntax-only``."""
+    if len(data) > _MAX_TIER2_BYTES or b"\x00" in data:
+        return
+    env = scrubbed_subprocess_env()
+    env["LC_ALL"] = "C"
+    compiler = shutil.which("g++", path=env.get("PATH")) or shutil.which(
+        "clang++", path=env.get("PATH")
+    )
+    if compiler is None:
+        return
+
+    include_dirs, std = _discover_cpp_context(resolved)
+    errors = _run_cpp_check(compiler, resolved, data, env, include_dirs, std)
+    if not errors:
+        return
+
+    chosen = errors[0]
+    prev = _load_before(resolved, before)
+    if prev is not None and len(prev) <= _MAX_TIER2_BYTES and b"\x00" not in prev:
+        prev_errors = _run_cpp_check(compiler, resolved, prev, env, include_dirs, std)
+        if prev_errors:
+            prev_sigs = {err.signature() for err in prev_errors}
+            new_errors = [err for err in errors if err.signature() not in prev_sigs]
+            if not new_errors:
+                return
+            chosen = new_errors[0]
+
+    text = data.decode("utf-8-sig", errors="replace")
+    raise ValueError(
+        _format_validation_error(
+            "C++",
+            display,
+            chosen.message,
+            lineno=chosen.line,
+            column=chosen.col,
             text=text,
         )
     )

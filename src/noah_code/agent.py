@@ -11,6 +11,7 @@ import json
 import multiprocessing as mp
 import os
 import platform
+import re
 import site
 import sys
 import sysconfig
@@ -18,6 +19,7 @@ import threading
 import time
 import types
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -1899,44 +1901,35 @@ def _summarization_token_limit(config: NoahCodeConfig, llm: Any) -> int:
 
 _NOAH_CODEACT_INSTRUCTIONS = """## Noah CodeAct
 
-Use `execute_python(code)` for work and `return_result(...)` to finish; plain prose does neither. `self.ws.*` and `self.lsp.*` are async (`await`); `self.message(text)` is synchronous—never await it.
+Use `execute_python(code)` for work and `return_result(...)` to finish; plain prose does neither. `self.ws.*`, `self.lsp.*`, and `self.processes.*` are async (`await`); `self.message(text)` is synchronous—never await it.
 
-### Project & Polyglot Rules
+### CodeAct Runtime & API Cheat Sheet
 
-`# Repo Instructions` (`AGENTS.md`, `CLAUDE.md`, `.noah-code/instructions.md`) and `[Scoped directory instructions]` are authoritative unless overruled by the user or safety policy; deeper rules refine outer ones. Work natively in the repo's language/toolchain (TS/JS, Rust, Go, Java, C/C++, Ruby, PHP, Python, etc.); inspect manifests/lockfiles for build, typecheck, lint, and test commands.
+- **Event loop & runtime**: Cells run inside an active `asyncio` loop—use top-level `await` / `await asyncio.gather(...)`, NEVER `asyncio.run(...)`. Cells run in Noah's isolated sandbox (NOT the project venv): use `self.ws.*` for files/search and `await self.ws.run(...)` for shell or workspace Python (`python3 -c ...` / `pytest` for `numpy`, `torch`, etc.). NEVER import host modules (`os`, `pathlib`, `shutil`, `glob`, `sys`, `subprocess`, `nooa`, `noah_code`) or project venv packages; pure stdlib (`json`, `re`, `math`, `posixpath`, `difflib`, `collections`) is allowed.
+- **Files & edits**: `await self.ws.read(path, lines=None)` -> `WorkspaceMatch` (`.text`, `.path`, `.start`, `.end`; oversized: `WorkspaceText` str); `await self.ws.replace(anchor, new_text)` -> `FileWrite` (`.path`, `.message`, `.diff`; preferred with `read()` anchor); `await self.ws.edit(path, old, new)` -> `FileWrite` (takes exactly three arguments; two-argument calls are invalid); `await self.ws.write(path, content)` -> `FileWrite`; `await self.ws.apply_patch([{"path": p, "old": old, "new": new}])` -> `str` (`old=None` creates, `new=None` deletes) or `apply_unified_diff(diff)`.
+- **Search, shell, daemons & verify**: `await self.ws.search(pattern, path=".", *, regex=True, glob=None, context_lines=0, files_only=False)` -> `SearchResult` (`.stdout`, `.stderr`, `.returncode`, `.matches`); `await self.ws.list(pattern="**/*", path=".")` -> `list[str]`; `await self.ws.inspect(searches=None, files=None, symbols=False)` -> `WorkspaceText`; `await self.ws.run(command, stdin=None, timeout=None, read_only=False)` -> `ShellResult` (`.returncode`, `.stdout`, `.stderr`, `.timed_out`; `read_only=True` skips approval only for commands the engine recognizes as read-only and is rejected for runners like pytest, uv, npm, cargo, go, make and mutations); `await self.processes.start(command, name="", timeout=None, detach=False)` -> `str` (`detach=True` keeps persistent servers/daemons alive after exit; `status`/`logs`/`stop`); `await self.lsp.diagnostics(path)` -> `str`; `await self.ws.checks()` -> `str`.
+- **Help & other**: `print(self.tools.help("ws"))` / `self.tools.list()`; `self.web`, `self.github`, `self.ask.question`, `self.plan.write/enter/exit_to_build` (never `set_mode`), `self.memory.save`, `self.media` (`show()` pending images), `self.task.run`/`run_many`/`collaborate`/`orchestrate(..., isolate=True)`/`start(..., isolate=True)`/`team(obj, workflow="build")` (`review`/`investigate` read-only; delegation != completion).
 
-### Tools & Navigation
+### Workflow, Polyglot & Craft
 
-- Help: `print(self.tools.help("ws"))` or `"lsp"`; `self.tools.list()`. On errors, read error/help and adapt—never loop.
-- LSP-first & batching: Prefer `self.lsp` (`definition`, `type_definition`, `references`, `incoming_calls`/`outgoing_calls`, `code_actions`, `document_symbols`, `workspace_symbols`, `diagnostics`, `rename_preview`/`rename_apply`) when available, else `self.ws.search`/`list`. Batch reads/searches/LSP via `await self.ws.inspect(...)` or `await asyncio.gather(...)`. Avoid full-file dumps; use symbols, `search`, or `lines=(a, b)`.
-- Read before editing; match local style. `await self.ws.read(path, lines=None)` -> Match (`.text`); prefer `replace(anchor, new_text)`. `self.ws.edit(path, old, new)` takes exactly three arguments; two-argument calls are invalid. Multi-file edits: `await self.ws.apply_patch([{"path": p, "old": old, "new": new}])` (`old=None` creates, `new=None` deletes) or `apply_unified_diff`.
-- Verify: Check post-edit LSP diagnostics (`await self.lsp.diagnostics(path)`). Run real repo build/typecheck/test commands via `await self.ws.run(cmd)` and check `returncode`/`stdout`/`stderr`. `read_only=True` skips approval only for commands the engine recognizes as read-only; it is rejected for runners (pytest, uv, npm, cargo, go, make) and mutations. Inspect `await self.ws.checks()`; fix failures/stale checks before DONE, or return NeedInput.
-- Other: `self.processes`, `self.web`, `self.github`, `self.ask.question`, `self.plan.write/enter/exit_to_build` (never `set_mode`), `self.memory.save`, `self.media` (`show()` pending images first).
-- Delegation: `self.task.run`, `run_many`, `collaborate`, `orchestrate(..., isolate=True)`, `start(..., isolate=True)`, `team(obj, workflow="build")` (`review`/`investigate` read-only; delegation is not completion).
-
-### Craft, Communication & Safety
-
-- Fix root causes, not symptoms; edit narrowly, preserve unrelated changes, use todos for multi-step work. Never weaken/edit tests or fixtures to cheat failures.
-- Never claim a command passed unless observed; never fabricate unseen code or outputs.
-- Keep user messages concise, direct, and grounded in verified paths, symbols, and check outputs—no fluff or sycophancy. Skip chatty mid-turn `self.message(...)` updates; send one crisp summary.
-- Plan mode: stay read-only, cite evidence, write a minimal plan (scope, files, risks, checks) via `self.plan.write(...)`, and call `exit_to_build()` only when ready. Build mode: follow any active plan without expanding scope.
-- Never commit, push, publish, or create external resources unless asked. Do not read secrets or expose sensitive values. `--yolo` applies only in a throwaway workspace.
-- Sandboxed cells forbid host imports (`os`, `glob`, `pathlib`, `sys`, `subprocess`, `shutil`, `nooa`, `noah_code`—use `self.ws.*`), dynamic exec, `input`, and attaching callables to `self`.
-- End with `Done`, `NeedInput`, or `Waiting` (`Waiting` needs a running job and `on=[...]`). Call `return_result(Done(explanation="..."))`; never pass a bare string, which has the wrong type.
+- **Fast-path & LSP**: If target file(s) are already named, read/edit directly without redundant repo-wide sweeps. Otherwise prefer `self.lsp` (`definition`, `type_definition`, `references`, `incoming_calls`/`outgoing_calls`, `code_actions`, `document_symbols`, `workspace_symbols`, `diagnostics`, `rename_preview`/`rename_apply`), batch via `self.ws.inspect`/`asyncio.gather`, and avoid full-file dumps.
+- **Repo & polyglot**: `# Repo Instructions` (`AGENTS.md`, `CLAUDE.md`, `.noah-code/instructions.md`) and `[Scoped directory instructions]` are authoritative unless overruled by user/safety. Work natively in the repo's language/toolchain (TS/JS, Rust, Go, Java, C/C++, Ruby, PHP, Python, etc.); inspect manifests for build/typecheck/lint/test commands.
+- **In-place edits & final check**: Read before editing; match local style. Edit target modules in-place—never duplicate classes/exceptions into shadow modules (e.g. `agent_code.*`). Always run a final compile/type/test check via `await self.ws.run(...)` and inspect `await self.lsp.diagnostics(path)` and `await self.ws.checks()` after your LAST edit before DONE (or return `NeedInput`).
+- **Craft, communication & safety**: Fix root causes, edit narrowly, preserve unrelated changes, use todos for multi-step work; never weaken/edit tests to cheat failures. On errors, read error/hint and adapt—never loop. Never claim a command passed unless observed; never fabricate outputs. Keep replies concise, direct, grounded in verified paths/outputs—skip chatty mid-turn `self.message(...)`. Plan mode: read-only, cite evidence, `self.plan.write(...)`, `exit_to_build()` when ready; build mode: follow active plan. Never commit/push/publish unless asked. Do not read secrets or expose sensitive values. `--yolo` applies only in a throwaway workspace. End with `Done`, `NeedInput`, or `Waiting` (`Waiting` needs a running job and `on=[...]`): call `return_result(Done(explanation="..."))`; never pass a bare string, which has the wrong type.
 """
 
 _NOAH_CODEACT_INSTRUCTIONS_COMPACT = """## Noah CodeAct
 
-Use `execute_python(code)` for work and `return_result(Done(explanation="..."))` to finish (never pass a bare string). `self.ws.*`/`self.lsp.*` are async (`await`); `self.message(text)` is synchronous—never await it.
+Use `execute_python(code)` for work and `return_result(Done(explanation="..."))` to finish (never pass a bare string). `self.ws.*`, `self.lsp.*`, `self.processes.*` are async (`await`); `self.message(text)` is synchronous—never await it.
 
-### Tools
-- Help: `print(self.tools.help("ws"))` or `"lsp"`; `self.tools.list()`. On errors, check help and adapt—never loop.
-- LSP & batching: Prefer `self.lsp` (`definition`, `references`, `document_symbols`, `workspace_symbols`, `diagnostics`, `rename_apply`) when available; batch via `await self.ws.inspect(...)` or `await asyncio.gather(...)`. Use `lines=(a, b)` on large files.
-- Edit: Read first; match local style. `anchor = await self.ws.read(path)` -> `replace(anchor, new)`, `edit(path, old, new)` (3 args), `write(path, text)`, or `apply_patch([{"path": p, "old": old, "new": new}])`.
-- Verify: Check post-edit LSP diagnostics and real repo checks via `res = await self.ws.run(cmd)` (`read_only=True` only for read-only commands; rejected for pytest/uv/npm/cargo/go/builds). Check `returncode`/`stdout`/`stderr` and `await self.ws.checks()`.
+### API & Runtime Cheat Sheet
+- Active `asyncio` loop: use top-level `await` / `await asyncio.gather(...)`; NEVER call `asyncio.run(...)`.
+- Isolated sandbox runtime (not project venv): use `self.ws.*` for files and `await self.ws.run(cmd)` for shell/workspace Python (`python3 -c ...`/`pytest`); NEVER import `os`/`pathlib`/`glob`/`sys`/`subprocess`/`nooa`/`noah_code` or project venv libs.
+- Files/search: `await self.ws.read(path, lines=None)` -> `WorkspaceMatch` (`.text`); `replace(anchor, new)`; `edit(path, old, new)` (3 args); `write(path, content)`; `apply_patch([{"path": p, "old": old, "new": new}])`; `search(pat, path=".")` -> `.stdout`/`.matches`; `list(pat="**/*")` -> `list[str]`; `self.ws.inspect(searches=..., files=...)`.
+- Shell/LSP/daemons: `await self.ws.run(cmd)` -> `.returncode`/`.stdout`/`.stderr` (`read_only=True` only for read-only commands; rejected for pytest/uv/npm/cargo/go/builds); `await self.processes.start(cmd, detach=False)` (`detach=True` keeps servers alive after exit); `await self.lsp.diagnostics(path)` (`definition`, `references`, `document_symbols`); `await self.ws.checks()`; `print(self.tools.help("ws"))`.
 
 ### Rules
-Follow `# Repo Instructions` and `[Scoped directory instructions]` in the repo's language/toolchain. Fix root causes, edit narrowly, never cheat tests, never claim unobserved passes, never read secrets, and do not commit/push unless asked. Keep replies concise, direct, and grounded in verified paths/outputs. Sandboxed cells forbid `os`/`glob`/`pathlib`/`sys`/`subprocess`/`nooa`/`noah_code` (use `self.ws.*`).
+If target file(s) are named, read and edit directly without repo-wide sweeps. Edit target modules in-place (no shadow modules). Follow `# Repo Instructions` and `[Scoped directory instructions]`. Fix root causes, never cheat tests, never claim unobserved passes, never read secrets, do not commit/push unless asked. Always run a final compile/type/test check after your LAST edit before DONE.
 """
 
 _NOAH_EXECUTION_CONTEXT = """Inside `execute_python`, parameters and `self` are in scope and state persists
@@ -2035,12 +2028,255 @@ def _auxiliary_predictor_class() -> type[Any]:
     return _AUXILIARY_PREDICTOR_CLASS
 
 
+_MISSING_MODULE_RE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
+_SANDBOX_DENIED_PATH_RE = re.compile(
+    r"sandbox broker access denied:\s*(?:attr|call|setattr|iter)\s+self\.([a-zA-Z0-9_.]+)"
+)
+_RESTRICTED_IMPORT_RE = re.compile(r"import of ['\"]([^'\"]+)['\"] is (?:restricted|blocked)")
+_FS_MODULES = frozenset({"os", "pathlib", "shutil", "glob", "tempfile"})
+_STALL_CELL_RE = re.compile(r"Cell In\[\d+\](?:, line \d+)?")
+_STALL_LINE_RE = re.compile(r"\bline \d+\b")
+_STALL_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_STALL_NUM_RE = re.compile(r"\b\d+\b")
+_STALL_WS_RE = re.compile(r"\s+")
+_STALL_ERROR_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b")
+
+
+def _codeact_error_hint(error: BaseException, formatted: str, *, code: str = "") -> str | None:
+    """Return a concise 1-line actionable fix hint for common CodeAct cell errors."""
+    error_type = str(getattr(error, "original_type", None) or type(error).__name__)
+    lowered = formatted.lower()
+
+    if (
+        "asyncio.run(" in formatted
+        or "asyncio.run()" in formatted
+        or "run_until_complete" in formatted
+        or "cannot be called from a running event loop" in lowered
+        or "this event loop is already running" in lowered
+    ):
+        return (
+            "Cells already run inside an active asyncio event loop; use top-level "
+            "`await ...` (or `await asyncio.gather(...)`) instead of `asyncio.run(...)`."
+        )
+
+    if error_type == "RestrictedCodeError" or "RestrictedCodeError" in formatted:
+        if "time.sleep" in formatted:
+            return "Use `await asyncio.sleep(...)` instead of `time.sleep(...)`."
+        mod_match = _RESTRICTED_IMPORT_RE.search(formatted)
+        if mod_match:
+            raw_mod = mod_match.group(1)
+            root_mod = raw_mod.split(".", 1)[0]
+            if root_mod == "subprocess":
+                return (
+                    "Use `await self.ws.run(cmd)` (or `await self.processes.start(cmd)` "
+                    "for background jobs) instead of `subprocess`."
+                )
+            if root_mod in _FS_MODULES:
+                return (
+                    f"Use `self.ws.*` (`read`, `edit`, `write`, `search`, `list`) or "
+                    f"`await self.ws.run(cmd)` instead of `{root_mod}` "
+                    "(use `posixpath` for pure path string ops)."
+                )
+            if root_mod == "sys":
+                return "Use `self.ws.*` or `await self.ws.run(cmd)` instead of `sys`."
+            return (
+                f"Module `{raw_mod}` is unavailable in sandboxed cells; use `self.ws.*`, "
+                "`self.web.*`, `self.lsp.*`, or `await self.ws.run(cmd)`."
+            )
+        return (
+            "Use `self.ws.*`, `self.lsp.*`, `self.processes.*`, or `await self.ws.run(cmd)` "
+            "instead of restricted host imports or blocking calls."
+        )
+
+    if error_type == "ModuleNotFoundError" or "ModuleNotFoundError" in formatted:
+        missing = _MISSING_MODULE_RE.search(formatted)
+        mod_note = f" (`{missing.group(1)}`)" if missing else ""
+        return (
+            f"Cells run in Noah's isolated Python runtime, not the project venv{mod_note}; "
+            'run project imports via `await self.ws.run("python3 -c ...")` or the repo test runner.'
+        )
+
+    if error_type == "AttributeError" or "AttributeError" in formatted:
+        if (
+            "'WorkspaceMatch' object has no attribute" in formatted
+            or "'Match' object has no attribute" in formatted
+        ):
+            return (
+                "Access the string content of a `WorkspaceMatch` via `.text` "
+                "(e.g. `match.text.split(...)`, `.path`, `.start`, `.end`)."
+            )
+        if "'coroutine' object has no attribute" in formatted:
+            return (
+                "Missing `await` on an async tool call (`self.ws.*`, `self.lsp.*`, and "
+                "`self.processes.*` methods must be awaited)."
+            )
+        if (
+            "'CodingAgent' object has no attribute 'sh'" in formatted
+            or "'CodingAgent' object has no attribute 'shell'" in formatted
+        ):
+            return (
+                "Use `await self.ws.run(cmd)` for shell commands "
+                "(`self.sh`/`self.shell` does not exist)."
+            )
+        if "'CodingAgent' object has no attribute 'proc'" in formatted:
+            return "Use `self.processes` (`start`, `status`, `logs`, `stop`) instead of `self.proc`."
+        if "'WorkspaceTools' object has no attribute 'grep'" in formatted:
+            return 'Use `await self.ws.search(pattern, path=".")` instead of `self.ws.grep`.'
+        if "'WorkspaceTools' object has no attribute 'glob'" in formatted:
+            return 'Use `await self.ws.list(pattern="**/*", path=".")` instead of `self.ws.glob`.'
+
+    if error_type == "PermissionError" or "sandbox broker access denied" in lowered:
+        denied = _SANDBOX_DENIED_PATH_RE.search(formatted)
+        if denied:
+            path = denied.group(1)
+            if path in {"sh", "shell"} or path.startswith(("sh.", "shell.")):
+                return (
+                    "Use `await self.ws.run(cmd)` for shell commands "
+                    "(`self.sh`/`self.shell` does not exist)."
+                )
+            if path == "proc" or path.startswith("proc."):
+                return (
+                    "Use `self.processes` (`start`, `status`, `logs`, `stop`) instead of `self.proc`."
+                )
+            if path == "ws.grep":
+                return 'Use `await self.ws.search(pattern, path=".")` instead of `self.ws.grep`.'
+            if path == "ws.glob":
+                return 'Use `await self.ws.list(pattern="**/*", path=".")` instead of `self.ws.glob`.'
+
+    if error_type == "TypeError" or "TypeError" in formatted:
+        if (
+            "object nonetype can't be used in 'await' expression" in lowered
+            and "self.message" in code
+        ):
+            return "`self.message(text)` is synchronous; call it without `await`."
+        if "edit()" in formatted and "positional argument" in lowered:
+            return (
+                "`await self.ws.edit(path, old, new)` requires exactly 3 arguments "
+                "(or use `await self.ws.replace(anchor, new_text)`)."
+            )
+
+    return None
+
+
+def _normalize_stall_signature(text: str) -> str:
+    """Normalize an error or failing command string for stall repetition detection."""
+    lines = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip() and not line.strip().startswith(("Hint:", "Fix:"))
+    ]
+    if not lines:
+        return "unknown_error"
+    summary = lines[-1]
+    for line in reversed(lines):
+        if _STALL_ERROR_LINE_RE.match(line):
+            summary = line
+            break
+    if summary != lines[-1] and _STALL_CELL_RE.search(summary) and lines[-1] != "^":
+        summary = f"{summary}: {lines[-1]}"
+    cleaned = _STALL_CELL_RE.sub("Cell", summary)
+    cleaned = _STALL_LINE_RE.sub("line N", cleaned)
+    cleaned = _STALL_HEX_RE.sub("0xHEX", cleaned)
+    cleaned = _STALL_NUM_RE.sub("N", cleaned)
+    cleaned = _STALL_WS_RE.sub(" ", cleaned).strip().lower()
+    return cleaned[:160] or "unknown_error"
+
+
+class _StallPivotGuard:
+    """Detect repetitive low-progress failing ruts and emit rate-limited pivot nudges."""
+
+    def __init__(
+        self,
+        *,
+        initial_revision: str | None = None,
+        threshold: int = 4,
+        window: int = 6,
+        cooldown_steps: int = 4,
+    ) -> None:
+        self._threshold = max(2, threshold)
+        self._window = max(self._threshold, window)
+        self._cooldown_steps = max(self._threshold, cooldown_steps)
+        self._last_revision: str | None = initial_revision
+        self._step: int = 0
+        self._consecutive_failures: int = 0
+        self._recent_sigs: deque[tuple[int, str]] = deque(maxlen=self._window)
+        self._last_nudge_step: int = -self._cooldown_steps
+        self.seen_finished_checks: set[tuple[str, float]] = set()
+        self.nudge_count: int = 0
+
+    def _reset_rut(self) -> None:
+        self._consecutive_failures = 0
+        self._recent_sigs.clear()
+
+    def observe(
+        self,
+        *,
+        failed: bool,
+        signature: str = "",
+        revision: str | None = None,
+        check_passed: bool = False,
+    ) -> str | None:
+        """Record one tool-call batch outcome; return a strategy-pivot nudge if stalled."""
+        self._step += 1
+
+        if (
+            revision is not None
+            and self._last_revision is not None
+            and revision != self._last_revision
+        ):
+            self._last_revision = revision
+            self._reset_rut()
+        elif self._last_revision is None and revision is not None:
+            self._last_revision = revision
+
+        if check_passed and not failed:
+            self._reset_rut()
+            return None
+
+        if not failed:
+            self._consecutive_failures = 0
+            return None
+
+        norm_sig = _normalize_stall_signature(signature)
+        self._consecutive_failures += 1
+        self._recent_sigs.append((self._step, norm_sig))
+        same_sig_count = sum(
+            1
+            for entry_step, entry_sig in self._recent_sigs
+            if entry_sig == norm_sig and (self._step - entry_step) < self._window
+        )
+
+        if self._consecutive_failures < self._threshold and same_sig_count < self._threshold:
+            return None
+
+        if self._step - self._last_nudge_step < self._cooldown_steps:
+            return None
+
+        count = max(self._consecutive_failures, same_sig_count)
+        self._last_nudge_step = self._step
+        self.nudge_count += 1
+        self._reset_rut()
+        return (
+            f"[strategy pivot] {count} recent failing attempts without workspace progress "
+            f"(latest: {norm_sig}). "
+            "Stop repeating the same failing approach: pause, inspect the exact error and "
+            "relevant file or tool contract (`print(self.tools.help(...))`), and try a "
+            "materially different strategy. If truly blocked by missing external tools or "
+            "requirements, return `NeedInput(question=...)`."
+        )
+
+
 class _PermissionCodeActStrategy(CodeActStrategy):
     async def execute(self, runtime: Any, call: Any) -> Any:
-        ledger = runtime.agent._coordinator.verification
+        coordinator = getattr(runtime.agent, "_coordinator", None)
+        ledger = getattr(coordinator, "verification", None)
         self._verification_since = time.time()
         self._verification_started_in_plan = runtime.agent.engine.mode == "plan"
         self._verification_revision = await ledger.revision() if ledger is not None else None
+        self._stall_guard = _StallPivotGuard(initial_revision=self._verification_revision)
+        emit_state = getattr(runtime.agent, "_emit_state_delta", None)
+        if callable(emit_state):
+            emit_state()
         if self.config.execution_backend == "sandbox":
             prewarm = getattr(runtime.agent, "prewarm_sandbox_worker", None)
             if callable(prewarm):
@@ -2050,6 +2286,100 @@ class _PermissionCodeActStrategy(CodeActStrategy):
                     truncation_config=getattr(runtime, "truncation_config", None),
                 )
         return await super().execute(runtime, call)
+
+    def _format_execution_error(
+        self,
+        runtime: Any,
+        result: Any,
+        code: str,
+        *,
+        return_type: Any = None,
+    ) -> str:
+        formatted = super()._format_execution_error(
+            runtime,
+            result,
+            code,
+            return_type=return_type,
+        )
+        if not formatted or getattr(result, "error", None) is None:
+            return formatted
+        hint = _codeact_error_hint(result.error, formatted, code=code)
+        if hint and hint not in formatted:
+            return f"{formatted.rstrip()}\nHint: {hint}"
+        return formatted
+
+    async def _observe_stall_progress(
+        self,
+        runtime: Any,
+        prior_event_tags: set[str],
+    ) -> None:
+        from nooa.context_blocks import ResultStatus, ToolCallEvent
+        from nooa.events import Error, Feedback, PythonOutput
+
+        guard: _StallPivotGuard | None = getattr(self, "_stall_guard", None)
+        if guard is None:
+            guard = _StallPivotGuard(initial_revision=getattr(self, "_verification_revision", None))
+            self._stall_guard = guard
+
+        new_events = [
+            event
+            for tag, event in runtime.event_manager.items()
+            if tag not in prior_event_tags
+        ]
+
+        batch_failed = False
+        error_sig = ""
+        for event in new_events:
+            if isinstance(event, PythonOutput) and (
+                event.error or event.execution_status == ResultStatus.ERROR
+            ):
+                batch_failed = True
+                error_sig = str(event.error or event.stderr or "cell execution failed")
+            elif (
+                isinstance(event, ToolCallEvent)
+                and event.name != "return_result"
+                and event.result is not None
+                and event.result.result_status == ResultStatus.ERROR
+            ):
+                batch_failed = True
+                error_sig = str(event.result.content or f"{event.name} failed")
+            elif isinstance(event, Error):
+                batch_failed = True
+                error_sig = str(event.content or "tool error")
+
+        coordinator = getattr(runtime.agent, "_coordinator", None)
+        ledger = getattr(coordinator, "verification", None)
+        current_rev = await ledger.revision() if ledger is not None else None
+        check_passed = False
+
+        if ledger is not None:
+            since = float(getattr(self, "_verification_since", 0.0) or 0.0)
+            rows = await ledger.snapshot(since=since)
+            new_finished: list[dict[str, Any]] = []
+            for row in rows:
+                finished_at = row.get("finished_at")
+                if finished_at is None:
+                    continue
+                key = (str(row.get("command") or ""), float(finished_at))
+                if key not in guard.seen_finished_checks:
+                    guard.seen_finished_checks.add(key)
+                    new_finished.append(row)
+            if new_finished:
+                if any(row.get("state") == "passed" for row in new_finished):
+                    check_passed = True
+                elif not batch_failed and all(row.get("state") == "failed" for row in new_finished):
+                    batch_failed = True
+                    last_cmd = str(new_finished[-1].get("command") or "").strip()[:120]
+                    error_sig = f"check_failed: {last_cmd}"
+
+        nudge = guard.observe(
+            failed=batch_failed,
+            signature=error_sig,
+            revision=current_rev,
+            check_passed=check_passed,
+        )
+        if nudge:
+            runtime.event_manager.add(Feedback(content=nudge))
 
     async def _process_tool_calls(
         self,
@@ -2066,7 +2396,13 @@ class _PermissionCodeActStrategy(CodeActStrategy):
         result = await super()._process_tool_calls(
             tool_calls, runtime, builtins, session, call, return_type, event_id, preserve_llm_response
         )
-        if not result.completed or not isinstance(result.final_value, Done):
+        if not result.completed:
+            emit_state = getattr(runtime.agent, "_emit_state_delta", None)
+            if callable(emit_state):
+                emit_state()
+            await self._observe_stall_progress(runtime, prior_event_tags)
+            return result
+        if not isinstance(result.final_value, Done):
             return result
         # Shared checkout changes/checks can belong to a concurrent parent.
         # A role forbidden to edit may finish by reporting those failures.
@@ -2329,6 +2665,7 @@ class CodingAgent(InteractiveAgent):
     _last_plan_emitted: Annotated[str | None, hidden, nosnapshot] = None
     _last_memory_emitted: Annotated[str | None, hidden, nosnapshot] = None
     _last_active_skills_emitted: Annotated[str | None, hidden, nosnapshot] = None
+    _last_state_emitted: Annotated[str | None, hidden, nosnapshot] = None
     _active_skills_value: Annotated[str, hidden, nosnapshot] = ""
     _owner_thread_id: Annotated[int, hidden, nosnapshot] = 0
     _current_run_id: Annotated[str | None, hidden, nosnapshot] = None
@@ -2383,7 +2720,8 @@ class CodingAgent(InteractiveAgent):
         self.context["queues"] = None
         # CodingAgent.__doc__ is already rendered inside `# Self`; avoid sending it twice.
         self.context["system_prompt"] = None
-        self.context["state"] = Context(expr="self._compact_state()")
+        # Keep custom self.vars out of per-turn prompt blocks; changes emit as append-only deltas.
+        self.context["state"] = None
         if cache_namespace:
             # NOOA derives prompt_cache_key from this id. A durable Noah
             # session therefore keeps provider cache affinity across restart.
@@ -2538,9 +2876,9 @@ class CodingAgent(InteractiveAgent):
         #
         # Only cache-stable content lives in the static system prompt prefix.
         # Mutable state (active plan, project memory, dynamically activated skills,
-        # todos, git, background jobs) is injected as append-only delta events so
-        # edits, memory distillation, or skill activations never invalidate the
-        # provider prompt cache.
+        # custom self.vars state, todos, git, background jobs) is injected as
+        # append-only delta events so edits, vars changes, memory distillation, or
+        # skill activations never invalidate the provider prompt cache.
         self.context["workspace"] = Context(
             expr="f'workspace={self.workspace_root}\\nmode={self.mode}'"
         )
@@ -2603,6 +2941,7 @@ class CodingAgent(InteractiveAgent):
         self._last_memory_emitted = None
         # Startup-activated skills are already present in the frozen static # Skills block.
         self._last_active_skills_emitted = self._active_skills_value or None
+        self._last_state_emitted = None
 
     @staticmethod
     def _content_hash(text: str) -> str:
@@ -2672,10 +3011,54 @@ class CodingAgent(InteractiveAgent):
         self._emit_mutable_context_deltas()
 
     @hidden
-    def _emit_mutable_context_deltas(self, *, force: bool = False) -> bool:
-        """Append changed plan, project memory, and active-skills updates as delta events."""
+    def _emit_delta_entry(
+        self,
+        label: str,
+        value: str,
+        empty_sentinel: str,
+        attr_name: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Emit one append-only `[context update: <label>]` delta when content changes."""
         from nooa.events import Feedback
 
+        if nooa_compat.in_summary_fork():
+            return False
+        owner_thread = getattr(self, "_owner_thread_id", 0)
+        if owner_thread and threading.get_ident() != owner_thread:
+            return False
+
+        last = getattr(self, attr_name, None)
+        is_empty = not value or value == empty_sentinel
+        if is_empty:
+            if last is not None and last != empty_sentinel:
+                setattr(self, attr_name, empty_sentinel)
+                self.event_manager.add(
+                    Feedback(content=f"[context update: {label}]\n{empty_sentinel or '(none)'}")
+                )
+                return True
+            return False
+        if force or value != last:
+            setattr(self, attr_name, value)
+            self.event_manager.add(Feedback(content=f"[context update: {label}]\n{value}"))
+            return True
+        return False
+
+    @hidden
+    def _emit_state_delta(self, *, force: bool = False) -> bool:
+        """Append custom ``self.vars`` state updates as append-only deltas when changed."""
+        return self._emit_delta_entry(
+            "state",
+            self._compact_state(),
+            "",
+            "_last_state_emitted",
+            force=force,
+        )
+
+    @hidden
+    def _emit_mutable_context_deltas(self, *, force: bool = False) -> bool:
+        """Append changed plan, project memory, active-skills, and state updates as delta events."""
         if nooa_compat.in_summary_fork():
             return False
         owner_thread = getattr(self, "_owner_thread_id", 0)
@@ -2694,22 +3077,10 @@ class CodingAgent(InteractiveAgent):
                 "_last_memory_emitted",
             ),
             ("active_skills", self._active_skills_value, "", "_last_active_skills_emitted"),
+            ("state", self._compact_state(), "", "_last_state_emitted"),
         )
         for label, value, empty_sentinel, attr_name in entries:
-            last = getattr(self, attr_name, None)
-            is_empty = not value or value == empty_sentinel
-            if is_empty:
-                # Only emit a clear delta if non-empty content was previously emitted.
-                if last is not None and last != empty_sentinel:
-                    setattr(self, attr_name, empty_sentinel)
-                    self.event_manager.add(
-                        Feedback(content=f"[context update: {label}]\n{empty_sentinel or '(none)'}")
-                    )
-                    emitted = True
-                continue
-            if force or value != last:
-                setattr(self, attr_name, value)
-                self.event_manager.add(Feedback(content=f"[context update: {label}]\n{value}"))
+            if self._emit_delta_entry(label, value, empty_sentinel, attr_name, force=force):
                 emitted = True
         return emitted
 
@@ -2718,7 +3089,7 @@ class CodingAgent(InteractiveAgent):
         """Refresh static instructions only on hash change and emit mutable updates as deltas."""
 
         self.context["system_prompt"] = None
-        self.context["state"] = Context(expr="self._compact_state()")
+        self.context["state"] = None
         # Drop legacy prefix entries if restored from an older session snapshot.
         existing_keys = set(self.context_manager.keys())
         if "active_plan" in existing_keys:
