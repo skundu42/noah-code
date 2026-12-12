@@ -655,10 +655,19 @@ class ProcessTools(Skill):
         """Bounded live context for the agent; never includes process output."""
         if not self._jobs:
             return "(no background jobs)"
-        running = [job for job in self._jobs.values() if job.state in {"running", "stopping"}]
-        recent = list(self._jobs.values())[-5:]
-        lines = [f"background_jobs running={len(running)} total={len(self._jobs)}"]
-        lines.extend(self._status_line(job) for job in recent)
+        # A long-lived job can predate many completed commands. Keep it in
+        # view, and leave ticking durations to explicit status() requests.
+        active: list[BackgroundJob] = []
+        finished: list[BackgroundJob] = []
+        for job in self._jobs.values():
+            if job.state in {"running", "stopping"}:
+                active.append(job)
+            else:
+                finished.append(job)
+        finished.sort(key=lambda job: job.finished_at or job.started_at, reverse=True)
+        lines = [f"background_jobs running={len(active)} total={len(self._jobs)}"]
+        for job in (active + finished)[:5]:
+            lines.append(self._status_line(job, show_elapsed=False))
         return "\n".join(lines)
 
     @hidden
@@ -1146,12 +1155,13 @@ class ProcessTools(Skill):
         return self._jobs[selected]
 
     @staticmethod
-    def _status_line(job: BackgroundJob) -> str:
+    def _status_line(job: BackgroundJob, *, show_elapsed: bool = True) -> str:
+        duration = f" · {job.elapsed:.1f}s" if show_elapsed else ""
         exit_text = "" if job.returncode is None else f" exit={job.returncode}"
         kind = "terminal · " if job.kind == "terminal" else ""
         detached_text = " · detached" if job.detached else ""
         return (
-            f"{job.id} [{job.state}] {kind}{job.name} · {job.elapsed:.1f}s"
+            f"{job.id} [{job.state}] {kind}{job.name}{duration}"
             f"{exit_text}{detached_text}"
         )
 

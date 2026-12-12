@@ -34,6 +34,7 @@ class ModelCapabilities:
     context_window: int | None = None
     max_output_tokens: int | None = None
     supports_reasoning: bool = False
+    supports_sampling: bool = True
     supported_reasoning_efforts: tuple[str, ...] = ()
     supports_function_calling: bool = True
     supports_stream_options: bool = True
@@ -86,12 +87,18 @@ def _entry(
 _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
     # Featured Coding & Agentic Flagships (Last 12 Months) — Ranks 1..65
     ("openrouter/auto-code", 2_000_000, "★ Coding router · auto-selects top coding model", 1, True),
-    ("anthropic/claude-sonnet-5.5", 200_000, "★ Coding flagship · Anthropic Claude Sonnet 5.5", 2, True),
-    ("anthropic/claude-opus-5.5", 200_000, "★ Coding & architecture · Anthropic Claude Opus 5.5", 3, True),
+    ("anthropic/claude-sonnet-5.5", 1_000_000, "★ Coding flagship · Anthropic Claude Sonnet 5.5", 2, True),
+    ("anthropic/claude-opus-5.5", 1_000_000, "★ Coding & architecture · Anthropic Claude Opus 5.5", 3, True),
     ("openai/gpt-5.3-codex", 400_000, "★ Agentic coding · OpenAI GPT-5.3 Codex", 4, True),
-    ("openai/gpt-6.1-terra-pro", 1_050_000, "★ Frontier reasoning & code · OpenAI GPT-6.1 Terra Pro", 5, True),
-    ("openai/gpt-6.1-terra", 1_050_000, "★ Frontier coding · OpenAI GPT-6.1 Terra", 6, True),
-    ("anthropic/claude-sonnet-5", 200_000, "★ Coding workhorse · Anthropic Claude Sonnet 5", 7, True),
+    ("openai/gpt-6.3-astra", 1_050_000, "★ Complex coding · OpenAI GPT-6.3 Astra", 5, True),
+    ("openai/gpt-6.2-sol", 1_050_000, "★ Everyday coding · OpenAI GPT-6.2 Sol", 6, True),
+    ("google/gemini-4-neon", 1_048_576, "★ Fast coding · Google Gemini 4 Neon", 7, True),
+    ("openai/gpt-6.2-astra", 1_050_000, "OpenAI GPT-6.2 Astra", 38, False),
+    ("openai/gpt-6.2-astra-pro", 1_050_000, "OpenAI GPT-6.2 Astra Pro", 39, False),
+    ("openai/gpt-6.2-sol-pro", 1_050_000, "OpenAI GPT-6.2 Sol Pro", 40, False),
+    ("openai/gpt-6.1-terra-pro", 1_050_000, "★ Frontier reasoning & code · OpenAI GPT-6.1 Terra Pro", 41, False),
+    ("openai/gpt-6.1-terra", 1_050_000, "★ Frontier coding · OpenAI GPT-6.1 Terra", 42, True),
+    ("anthropic/claude-sonnet-5", 200_000, "★ Coding workhorse · Anthropic Claude Sonnet 5", 43, False),
     ("anthropic/claude-opus-5", 200_000, "★ Deep reasoning & code · Anthropic Claude Opus 5", 8, True),
     ("anthropic/claude-sonnet-4.6", 1_000_000, "★ Coding workhorse · Anthropic Claude Sonnet 4.6", 9, True),
     ("anthropic/claude-opus-4.8", 200_000, "★ Deep refactoring · Anthropic Claude Opus 4.8", 10, True),
@@ -123,8 +130,8 @@ _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
     ("openrouter/auto", 2_000_000, "OpenRouter dynamic model router", 36, False),
     ("openrouter/free", 200_000, "OpenRouter free-tier model router", 37, False),
     # Complete Anthropic Lineup on OpenRouter — Ranks 70..95
-    ("anthropic/claude-haiku-5.5", 200_000, "Anthropic Claude Haiku 5.5 · fast coding", 70, False),
-    ("anthropic/claude-fable-5.2", 200_000, "Anthropic Claude Fable 5.2", 71, False),
+    ("anthropic/claude-haiku-5.5", 1_000_000, "Anthropic Claude Haiku 5.5 · fast coding", 70, False),
+    ("anthropic/claude-fable-5.2", 1_000_000, "Anthropic Claude Fable 5.2", 71, True),
     ("anthropic/claude-fable-5.1", 200_000, "Anthropic Claude Fable 5.1", 72, False),
     ("anthropic/claude-fable-5", 200_000, "Anthropic Claude Fable 5", 73, False),
     ("anthropic/claude-opus-4.7", 200_000, "Anthropic Claude Opus 4.7", 74, False),
@@ -220,7 +227,7 @@ _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
     ("deepseek/deepseek-r1-0528", 163_840, "DeepSeek R1 (0528) reasoning", 183, False),
     ("deepseek/deepseek-r1", 163_840, "DeepSeek R1 reasoning", 184, False),
     ("deepseek/deepseek-chat-v3-0324", 163_840, "DeepSeek V3 (0324)", 185, False),
-    ("google/gemini-4-carbon", 1_048_576, "Google Gemini 4 Carbon · 1M context", 186, False),
+    ("google/gemini-4-carbon", 1_048_576, "Google Gemini 4 Carbon · 1M context", 186, True),
     ("google/gemini-4-argon", 1_048_576, "Google Gemini 4 Argon · 1M context", 187, False),
     ("google/gemini-3.7-flash", 1_048_576, "Google Gemini 3.7 Flash · 1M context", 188, False),
     ("google/gemini-3.6-flash", 1_048_576, "Google Gemini 3.6 Flash · 1M context", 189, False),
@@ -266,11 +273,11 @@ _OPENROUTER_SPECS: tuple[tuple[str, int, str, int, bool], ...] = (
 
 _DIRECT_PROVIDER_SPECS: tuple[CuratedModelSpec, ...] = (
     # Anthropic Direct
-    CuratedModelSpec("anthropic", "claude-sonnet-5-5", 200_000, "★ Coding flagship · Claude Sonnet 5.5", 1, True),
-    CuratedModelSpec("anthropic", "claude-opus-5-5", 200_000, "★ Architecture & deep code · Claude Opus 5.5", 2, True),
+    CuratedModelSpec("anthropic", "claude-sonnet-5-5", 1_000_000, "★ Coding flagship · Claude Sonnet 5.5", 1, True),
+    CuratedModelSpec("anthropic", "claude-opus-5-5", 1_000_000, "★ Architecture & deep code · Claude Opus 5.5", 2, True),
     CuratedModelSpec("anthropic", "claude-sonnet-5", 200_000, "★ Coding workhorse · Claude Sonnet 5", 3, True),
     CuratedModelSpec("anthropic", "claude-opus-5", 200_000, "★ Frontier reasoning · Claude Opus 5", 4, True),
-    CuratedModelSpec("anthropic", "claude-haiku-5-5", 200_000, "★ Fast coding · Claude Haiku 5.5", 5, False),
+    CuratedModelSpec("anthropic", "claude-haiku-5-5", 1_000_000, "★ Fast coding · Claude Haiku 5.5", 5, False),
     CuratedModelSpec("anthropic", "claude-sonnet-4-6", 1_000_000, "★ Coding workhorse · Claude Sonnet 4.6", 6, True),
     CuratedModelSpec("anthropic", "claude-opus-4-8", 200_000, "★ Deep refactoring · Claude Opus 4.8", 7, False),
     CuratedModelSpec("anthropic", "claude-opus-4-7", 200_000, "Claude Opus 4.7", 8, False),
@@ -278,45 +285,49 @@ _DIRECT_PROVIDER_SPECS: tuple[CuratedModelSpec, ...] = (
     CuratedModelSpec("anthropic", "claude-sonnet-4-5", 200_000, "Claude Sonnet 4.5", 10, False),
     CuratedModelSpec("anthropic", "claude-opus-4-5", 200_000, "Claude Opus 4.5", 11, False),
     CuratedModelSpec("anthropic", "claude-haiku-4-5", 200_000, "Claude Haiku 4.5 · fast & compact", 12, False),
-    CuratedModelSpec("anthropic", "claude-fable-5-2", 200_000, "Claude Fable 5.2", 13, False),
+    CuratedModelSpec("anthropic", "claude-fable-5-2", 1_000_000, "Claude Fable 5.2", 13, True),
     CuratedModelSpec("anthropic", "claude-fable-5-1", 200_000, "Claude Fable 5.1", 14, False),
     CuratedModelSpec("anthropic", "claude-fable-5", 200_000, "Claude Fable 5", 15, False),
     # OpenAI Direct
     CuratedModelSpec("openai", "gpt-5.3-codex", 400_000, "★ Agentic coding · GPT-5.3 Codex", 1, True, mode="responses"),
-    CuratedModelSpec("openai", "gpt-6.1-terra-pro", 1_050_000, "★ Frontier reasoning & code · GPT-6.1 Terra Pro", 2, True),
-    CuratedModelSpec("openai", "gpt-6.1-terra", 1_050_000, "★ Frontier coding · GPT-6.1 Terra", 3, True),
-    CuratedModelSpec("openai", "gpt-6.1-sol", 1_050_000, "★ Fast frontier coding · GPT-6.1 Sol", 4, False),
-    CuratedModelSpec("openai", "gpt-6-astra", 1_050_000, "GPT-6 Astra · 1M context", 5, False),
-    CuratedModelSpec("openai", "gpt-6-sol", 1_050_000, "GPT-6 Sol · 1M context", 6, False),
-    CuratedModelSpec("openai", "gpt-6-luna", 1_050_000, "GPT-6 Luna · 1M context", 7, False),
-    CuratedModelSpec("openai", "gpt-5.6-terra", 1_050_000, "GPT-5.6 Terra", 8, False),
-    CuratedModelSpec("openai", "gpt-5.6-sol", 1_050_000, "GPT-5.6 Sol", 9, False),
-    CuratedModelSpec("openai", "gpt-5.5", 1_050_000, "★ Frontier coding · GPT-5.5", 10, True),
-    CuratedModelSpec("openai", "gpt-5.5-pro", 1_050_000, "GPT-5.5 Pro", 11, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5.4", 1_050_000, "★ Coding & tool use · GPT-5.4", 12, True),
-    CuratedModelSpec("openai", "gpt-5.4-pro", 1_050_000, "GPT-5.4 Pro", 13, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5.4-mini", 400_000, "★ Fast coding · GPT-5.4 Mini", 14, False),
-    CuratedModelSpec("openai", "gpt-5.4-nano", 400_000, "GPT-5.4 Nano", 15, False),
-    CuratedModelSpec("openai", "gpt-5.2-codex", 400_000, "★ Agentic coding · GPT-5.2 Codex", 16, True, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5.2", 400_000, "GPT-5.2", 17, False),
-    CuratedModelSpec("openai", "gpt-5.1-codex-max", 400_000, "★ Long-horizon coding · GPT-5.1 Codex Max", 18, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5.1-codex", 400_000, "GPT-5.1 Codex", 19, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5.1-codex-mini", 400_000, "GPT-5.1 Codex Mini", 20, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5-codex", 400_000, "GPT-5 Codex", 21, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-5", 400_000, "GPT-5", 22, False),
-    CuratedModelSpec("openai", "gpt-5-mini", 400_000, "GPT-5 Mini", 23, False),
-    CuratedModelSpec("openai", "codex-mini-latest", 200_000, "Codex Mini (latest)", 24, False, mode="responses"),
-    CuratedModelSpec("openai", "o4-mini", 200_000, "o4-mini reasoning", 25, False),
-    CuratedModelSpec("openai", "o3", 200_000, "o3 reasoning", 26, False),
-    CuratedModelSpec("openai", "o3-pro", 200_000, "o3-pro reasoning", 27, False, mode="responses"),
-    CuratedModelSpec("openai", "gpt-4.1", 1_047_576, "GPT-4.1 · 1M context", 28, False),
-    CuratedModelSpec("openai", "gpt-4.1-mini", 1_047_576, "GPT-4.1 Mini · 1M context", 29, False),
-    CuratedModelSpec("openai", "gpt-4o", 128_000, "GPT-4o", 30, False),
-    CuratedModelSpec("openai", "gpt-4o-mini", 128_000, "GPT-4o Mini", 31, False),
+    CuratedModelSpec("openai", "gpt-6.3-astra", 922_000, "★ Complex coding & visual design · GPT-6.3 Astra", 2, True, mode="responses"),
+    CuratedModelSpec("openai", "gpt-6.2-sol", 922_000, "★ Everyday coding · GPT-6.2 Sol", 3, True, mode="responses"),
+    CuratedModelSpec("openai", "gpt-6.2-astra", 922_000, "GPT-6.2 Astra", 4, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-6.1-terra-pro", 1_050_000, "★ Frontier reasoning & code · GPT-6.1 Terra Pro", 5, True),
+    CuratedModelSpec("openai", "gpt-6.1-terra", 1_050_000, "★ Frontier coding · GPT-6.1 Terra", 6, True),
+    CuratedModelSpec("openai", "gpt-6.1-sol", 1_050_000, "★ Fast frontier coding · GPT-6.1 Sol", 7, False),
+    CuratedModelSpec("openai", "gpt-6-astra", 1_050_000, "GPT-6 Astra · 1M context", 8, False),
+    CuratedModelSpec("openai", "gpt-6-sol", 1_050_000, "GPT-6 Sol · 1M context", 9, False),
+    CuratedModelSpec("openai", "gpt-6-luna", 1_050_000, "GPT-6 Luna · 1M context", 10, False),
+    CuratedModelSpec("openai", "gpt-5.6-terra", 1_050_000, "GPT-5.6 Terra", 11, False),
+    CuratedModelSpec("openai", "gpt-5.6-sol", 1_050_000, "GPT-5.6 Sol", 12, False),
+    CuratedModelSpec("openai", "gpt-5.5", 1_050_000, "★ Frontier coding · GPT-5.5", 13, True),
+    CuratedModelSpec("openai", "gpt-5.5-pro", 1_050_000, "GPT-5.5 Pro", 14, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.4", 1_050_000, "★ Coding & tool use · GPT-5.4", 15, True),
+    CuratedModelSpec("openai", "gpt-5.4-pro", 1_050_000, "GPT-5.4 Pro", 16, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.4-mini", 400_000, "★ Fast coding · GPT-5.4 Mini", 17, False),
+    CuratedModelSpec("openai", "gpt-5.4-nano", 400_000, "GPT-5.4 Nano", 18, False),
+    CuratedModelSpec("openai", "gpt-5.2-codex", 400_000, "★ Agentic coding · GPT-5.2 Codex", 19, True, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.2", 400_000, "GPT-5.2", 20, False),
+    CuratedModelSpec("openai", "gpt-5.1-codex-max", 400_000, "★ Long-horizon coding · GPT-5.1 Codex Max", 21, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.1-codex", 400_000, "GPT-5.1 Codex", 22, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5.1-codex-mini", 400_000, "GPT-5.1 Codex Mini", 23, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5-codex", 400_000, "GPT-5 Codex", 24, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-5", 400_000, "GPT-5", 25, False),
+    CuratedModelSpec("openai", "gpt-5-mini", 400_000, "GPT-5 Mini", 26, False),
+    CuratedModelSpec("openai", "codex-mini-latest", 200_000, "Codex Mini (latest)", 27, False, mode="responses"),
+    CuratedModelSpec("openai", "o4-mini", 200_000, "o4-mini reasoning", 28, False),
+    CuratedModelSpec("openai", "o3", 200_000, "o3 reasoning", 29, False),
+    CuratedModelSpec("openai", "o3-pro", 200_000, "o3-pro reasoning", 30, False, mode="responses"),
+    CuratedModelSpec("openai", "gpt-4.1", 1_047_576, "GPT-4.1 · 1M context", 31, False),
+    CuratedModelSpec("openai", "gpt-4.1-mini", 1_047_576, "GPT-4.1 Mini · 1M context", 32, False),
+    CuratedModelSpec("openai", "gpt-4o", 128_000, "GPT-4o", 33, False),
+    CuratedModelSpec("openai", "gpt-4o-mini", 128_000, "GPT-4o Mini", 34, False),
     # Google Gemini Direct
     CuratedModelSpec("gemini", "gemini-4-hydrogen", 1_048_576, "★ 1M-ctx coding · Gemini 4 Hydrogen", 1, True),
-    CuratedModelSpec("gemini", "gemini-4-carbon", 1_048_576, "★ 1M-ctx coding · Gemini 4 Carbon", 2, False),
-    CuratedModelSpec("gemini", "gemini-4-argon", 1_048_576, "Gemini 4 Argon · 1M context", 3, False),
+    CuratedModelSpec("gemini", "gemini-4-carbon", 1_048_576, "★ 1M-ctx coding · Gemini 4 Carbon", 2, True),
+    CuratedModelSpec("gemini", "gemini-4-neon", 1_048_576, "★ Fast coding · Gemini 4 Neon", 3, True),
+    CuratedModelSpec("gemini", "gemini-4-argon", 1_048_576, "Gemini 4 Argon · legacy alias for Carbon", 18, False),
     CuratedModelSpec("gemini", "gemini-3.8-flash", 1_048_576, "★ Fast 1M-ctx coding · Gemini 3.8 Flash", 4, True),
     CuratedModelSpec("gemini", "gemini-3.7-flash", 1_048_576, "Gemini 3.7 Flash · 1M context", 5, False),
     CuratedModelSpec("gemini", "gemini-3.6-flash", 1_048_576, "Gemini 3.6 Flash · 1M context", 6, False),
@@ -749,6 +760,14 @@ def _resolve_client_type(
     return "chat"
 
 
+_GPT_ASTRA_SOL = frozenset({"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"})
+_CLAUDE_ADAPTIVE = frozenset({
+    "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"
+})
+_GEMINI_4 = frozenset({"gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"})
+_EXTENDED_EFFORTS = ("low", "medium", "high", "xhigh")
+
+
 def _resolve_reasoning_profile(
     provider: str,
     family_vendor: str,
@@ -775,6 +794,8 @@ def _resolve_reasoning_profile(
         return True, ("low", "medium", "high", "xhigh"), None
 
     if family_vendor == "openai":
+        if lower.removesuffix("-pro") in _GPT_ASTRA_SOL:
+            return True, _EXTENDED_EFFORTS, DEFAULT_MIN_REASONING_MAX_TOKENS
         if lower.startswith(("gpt-4", "gpt-3.5", "chatgpt-")) or "-chat" in lower:
             return False, (), None
         if re.match(r"^o[134](?:$|-)", lower):
@@ -800,12 +821,16 @@ def _resolve_reasoning_profile(
             return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
 
     if family_vendor == "anthropic":
+        if lower.replace(".", "-") in _CLAUDE_ADAPTIVE:
+            return True, _EXTENDED_EFFORTS, DEFAULT_MIN_REASONING_MAX_TOKENS
         if re.match(r"^claude-(?:3(?:\.5)?-(?:opus|sonnet|haiku))", lower):
             return False, (), None
         if lower.startswith("claude-"):
             return True, ("low", "medium", "high"), DEFAULT_MIN_REASONING_MAX_TOKENS
 
     if family_vendor == "gemini":
+        if lower in {"gemini-4-neon", "gemini-4-hydrogen"}:
+            return True, _EXTENDED_EFFORTS, DEFAULT_MIN_REASONING_MAX_TOKENS
         if re.match(r"^gemini-(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)", lower):
             if "flash" in lower:
                 efforts = ("none", "low", "medium", "high")
@@ -890,6 +915,7 @@ def _resolve_model_tier(provider: str, family_model: str) -> ModelTier:
         return "small"
     frontier_tokens = (
         "opus",
+        "fable",
         "sonnet-4",
         "sonnet-5",
         "gpt-5",
@@ -902,6 +928,7 @@ def _resolve_model_tier(provider: str, family_model: str) -> ModelTier:
         "gemini-3-pro",
         "gemini-4-hydrogen",
         "gemini-4-carbon",
+        "gemini-4-neon",
         "deepseek-v4-pro",
         "deepseek-r1",
         "deepseek-reasoner",
@@ -975,9 +1002,18 @@ def resolve_model_capabilities(
         elif provider in _LOCAL_PROVIDERS:
             context_window = DEFAULT_LOCAL_CONTEXT_WINDOW
 
+    # The synchronous Gemini endpoint has a smaller output limit than long decode.
+    # OpenAI's 1.05M total window reserves 128k for output on direct routes.
+    modern_gpt = provider == "openai" and family_model in _GPT_ASTRA_SOL
+    modern_claude = provider == "anthropic" and family_model in _CLAUDE_ADAPTIVE
+    modern_gemini = provider == "gemini" and family_model in _GEMINI_4
     max_output_tokens: int | None = None
     if runtime_meta is not None and runtime_meta.max_output_tokens is not None:
         max_output_tokens = runtime_meta.max_output_tokens
+    elif modern_gemini:
+        max_output_tokens = 65_536
+    elif modern_gpt or modern_claude:
+        max_output_tokens = 128_000
     elif litellm_meta:
         raw_max_out = litellm_meta.get("max_output_tokens") or litellm_meta.get("max_tokens")
         if isinstance(raw_max_out, int) and raw_max_out > 0:
@@ -1010,6 +1046,7 @@ def resolve_model_capabilities(
         context_window=context_window,
         max_output_tokens=max_output_tokens,
         supports_reasoning=supports_reasoning,
+        supports_sampling=not (modern_gpt or modern_claude or modern_gemini),
         supported_reasoning_efforts=supported_efforts,
         supports_function_calling=supports_function_calling,
         supports_stream_options=supports_stream_options,

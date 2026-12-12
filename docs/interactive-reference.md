@@ -79,12 +79,15 @@ terminal polarity (`daylight` or `atom-one-dark`), and support for custom user J
 preview** as you move the highlight; press `Enter` to persist or `Esc` to revert to your prior
 palette. Dialogs, inline diffs, reasoning panels, and tool output all share the active palette.
 
-The sidebar appears automatically at 128 columns and 24 rows or larger,
-prioritizing the current action, changed filenames, and the active plan. Empty work sections
-stay hidden. `F8` (or `Ctrl+X b`) toggles the sidebar and remembers that choice for the app run;
-below 100 columns it stays hidden. Narrow terminals keep the full conversation width. Terminals 25
-rows high or shorter use compact spacing. Model and mode remain in the header; `/status`,
-`/tokens`, and the existing inspectors provide full metadata.
+The welcome screen keeps the composer focused. Press `Ctrl+O` to resume work, `Ctrl+D` to
+review changes, or `F9` to start a team. Click the change count in the header to review files
+or the mode to switch between Build and Plan.
+
+At 128 columns and 24 rows or larger, the sidebar opens automatically when the conversation
+starts or a plan, tasks, agents, or running jobs are already present. Press `F8` or `Ctrl+X b`
+to show or hide it for the rest of the app run. Below 100 columns the sidebar stays hidden
+and `F7` opens context details. Terminals 25 rows high or shorter use compact spacing.
+Use `/status` and `/tokens` for full session metadata.
 
 The line below the composer keeps clickable, focused-pane keyboard guidance on the left and, when space permits,
 session input/output tokens, cache hit rate, and estimated cost on the right. This telemetry remains
@@ -96,12 +99,11 @@ renders inside visually **separated reasoning panels** distinct from the final a
 Markdown code blocks include per-block headers (`lang · N lines · Copy #i`), and `Ctrl+F`
 highlights search matches inline across the transcript.
 
-While a turn is active, a single unified live turn bar shows the animated indicator, the current
-concrete action (such as `Read src/auth.ts`, `LSP references src/auth.ts`, or `Run pytest -q`),
-elapsed time, and the active todo item (`▸ …`) without leaking internal `execute_python` plumbing.
-Streamed shell output opens in a compact two-line drawer only when chunks arrive; press `Ctrl+T`
-to expand it in place, and `F2` retains bounded captured output after the command finishes
-(explicitly marking omitted middle output when the capture limit is reached).
+During a turn, the status line shows the action, elapsed time, progress, and active task.
+When a shell command produces output, a drawer shows up to two lines. Press `Ctrl+T` or
+click the drawer title's shortcut to expand or collapse it. Scroll up to pause automatic
+following. Press `Ctrl+]` to return to the latest output. After the command finishes,
+`F2` opens the captured output with any omissions marked.
 
 Type `/` in the composer to open the inline command list; the list remains visible and filters
 continuously. Use `Up`/`Down` to highlight a command, then press `Enter` or click once to run it
@@ -518,6 +520,10 @@ follows a bounded number of redirects and accepts only public HTTP(S) destinatio
 loopback, link-local, and mixed public/private DNS results are rejected at every hop. Search uses
 Tavily, Brave, or Exa automatically when `TAVILY_API_KEY`, `BRAVE_API_KEY`, or `EXA_API_KEY` is
 set (override with `NOAH_SEARCH_PROVIDER`), and falls back to DuckDuckGo HTML without an API key.
+Use `source="issues"` or `source="repositories"` to search public GitHub content.
+After `noah browser setup`, `await self.browse.open(url)` returns the page tree.
+Use `print(self.tools.help("browse"))` to inspect actions. [Desktop access](browser.md#desktop-control)
+requires a separate opt-in and one-time approvals.
 `self.ask.question(header, prompt, options)` pauses the turn for a structured choice.
 
 ### Fuzzy `@` mentions (`@file`, `@agent`, `@sym:`)

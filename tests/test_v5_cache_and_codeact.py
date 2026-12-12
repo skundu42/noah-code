@@ -652,3 +652,28 @@ async def test_strategy_no_false_positive_pivot_when_edits_make_progress(tmp_pat
     assert isinstance(agent._config, object)
     # Sanity check strategy helper is still clean and does not leak stale state across runs.
     assert hasattr(_PermissionCodeActStrategy, "_observe_stall_progress")
+
+
+async def test_successful_read_cells_do_not_rescan_the_workspace(tmp_path: Path, monkeypatch) -> None:
+    llm = _RecordingLLM([
+        _exec_response("a", "print((await self.ws.read('a.txt')).text)"),
+        _exec_response("b", "print((await self.ws.read('b.txt')).text)"),
+        _done_response("done", "read both"),
+    ])
+    agent = _make_agent(tmp_path, llm)
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / "repo" / name).write_text(name)
+    ledger = agent._coordinator.verification
+    scans = []
+
+    def fingerprint():
+        scans.append(True)
+        return "unchanged"
+
+    monkeypatch.setattr(ledger, "_fingerprint", fingerprint)
+    try:
+        result = await agent.handle({"user_messages": ["Read both files"]})
+        assert result.explanation == "read both"
+        assert len(scans) == 2  # Entry and completion only.
+    finally:
+        await agent.close_tools()

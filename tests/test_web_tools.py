@@ -788,3 +788,45 @@ def test_open_pinned_connection_selects_scheme_without_connecting() -> None:
     assert isinstance(
         _open_pinned_connection(https_target, "93.184.216.34", 0.1), _PinnedHTTPSConnection
     )
+
+
+@pytest.mark.parametrize("limit", [0, 9, True, 1.5])
+async def test_search_validates_limit_before_network(limit):
+    transport = _FakeTransport({})
+    with pytest.raises(ValueError, match="limit"):
+        await _web(transport=transport).search("python", limit=limit)
+    assert transport.calls == []
+
+
+async def test_search_detects_challenge_without_silent_provider_fallback():
+    url = "https://html.duckduckgo.com/html/?q=x"
+    transport = _FakeTransport({url: ("text/html", '<form action="/anomaly.js">')})
+    with pytest.raises(RuntimeError, match="human verification"):
+        await _web(transport=transport).search("x")
+    assert transport.calls == [url]
+
+
+async def test_explicit_provider_never_forwards_queries_to_a_different_service(monkeypatch):
+    monkeypatch.setenv("NOAH_SEARCH_PROVIDER", "brave")
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="BRAVE_API_KEY"):
+        await _web().search("private query")
+
+
+@pytest.mark.parametrize("source", ["issues", "repositories"])
+async def test_github_search_uses_explicit_public_source_and_caps_results(monkeypatch, source):
+    import json
+
+    def reply(conn):
+        assert conn.target.host == "api.github.com"
+        items = [
+            {"html_url": link, "title": link, "body": "Example"}
+            for link in ["file:///etc/test", "https://github.com/a/b", "https://github.com/c/d"]
+        ]
+        return 200, {"Content-Type": "application/json"}, json.dumps({"items": items}).encode()
+
+    observed = _install_scripted_http(monkeypatch, reply)
+    result = await _web().search("repo:a/b fix", limit=1, source=source)
+    assert observed[0][0] == f"/search/{source}?q=repo%3Aa%2Fb+fix&per_page=1"
+    assert "github.com/a/b" in result and "Example" in result
+    assert "file:" not in result and "github.com/c/d" not in result

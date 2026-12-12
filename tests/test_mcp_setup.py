@@ -377,6 +377,13 @@ async def test_stdio_mcp_pools_persistent_session_reconnects_on_pipe_error_and_c
     assert connect_exits == 1
     assert third == {"session": 2, "history": ["get_page:https://c.test"]}
 
+    # A transport failure may come after an effective click. Never issue it twice.
+    fail_next = True
+    engine.auto_approve = True
+    with pytest.raises(BrokenPipeError):
+        await agent.playwright._call_tool("browser_click", {"target": "e1"})
+    assert connect_entries == 2
+
     # Closing from a separate task cleanly exits the anyio task group without error!
     await asyncio.create_task(close_mcp_servers(agent))
     assert connect_exits == 2

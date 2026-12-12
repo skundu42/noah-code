@@ -1209,6 +1209,9 @@ async def test_live_output_pauses_following_and_reports_new_lines(tmp_path: Path
             if not log.is_vertical_scroll_end:
                 break
         assert not log.is_vertical_scroll_end
+        await pilot.press("ctrl+t", "ctrl+t")
+        await pilot.pause()
+        assert log.scroll_y == 0
 
         ui.render(
             HostEvent(
@@ -1370,7 +1373,7 @@ async def test_agent_turn_ends_with_compact_receipt(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_activity_drawer_replaces_busy_banner_without_cluttering_chat(
+async def test_activity_drawer_complements_banner_without_repeating_status(
     tmp_path: Path,
 ) -> None:
     host = _fake_host(tmp_path)
@@ -1405,7 +1408,9 @@ async def test_activity_drawer_replaces_busy_banner_without_cluttering_chat(
         await pilot.pause()
         assert live.styles.display == "block"
         title = _rendered_text(app.query_one("#activity-title").content)
-        assert "Inspecting repository" in title
+        assert "Inspecting repository" in _working_banner_text(app)
+        assert "Inspecting repository" not in title
+        assert "Ctrl+T expand" in title
         assert not any(frame in title for frame in WORKING_COMET_FRAMES)
 
         ui.render(
@@ -1521,8 +1526,7 @@ async def test_tui_paints_before_host_start_and_queues_first_prompt(tmp_path: Pa
         await pilot.pause()
         welcome = _rendered_text(app.query_one("#welcome").content)
         assert "NOAH" in welcome
-        assert "agent at work" in welcome
-        assert len(welcome.splitlines()) >= 4
+        assert "Resume work" in welcome and "Review changes" in welcome
         assert "Starting agent" not in welcome
         assert "Starting" in _rendered_text(app.query_one("#context-rail-content").content)
         host.start.assert_awaited_once()
@@ -1782,6 +1786,7 @@ async def test_at_mention_suggestions_complete_in_place(tmp_path: Path, prefix: 
         await pilot.pause()
         rendered = _rendered_text(app.query_one("#command-suggestions").content)
         assert "@src/parser.py" in rendered
+        assert "Enter insert" in app.query_one("#context-hint").content.plain
         await pilot.press("enter")
         assert composer.text == f"{prefix} @src/parser.py "
         host.handle_line.assert_not_awaited()
@@ -2413,7 +2418,10 @@ async def test_adaptive_layout_breakpoints(
     compact: bool,
 ) -> None:
     app = NoahCodeApp(_fake_host(tmp_path), TextualUI())
-    async with app.run_test(size=size):
+    async with app.run_test(size=size) as pilot:
+        assert not app.query_one("#context-rail").display
+        app._append_entry(textual_app_module.TranscriptEntry("YOU", "Review this change"))
+        await pilot.pause()
         assert app.screen.has_class("wide") is wide
         assert app.screen.has_class("compact") is compact
         expected = "block" if wide else "none"
@@ -2596,18 +2604,21 @@ async def test_live_tool_output_stays_compact_until_expanded(tmp_path: Path) -> 
             while "five" not in _log_text(output):
                 await pilot.pause()
 
-        live = app.query_one("#live-activity")
-        assert live.styles.height.value == 6
+        assert output.size.height == 2
         assert "Ctrl+T expand" in _rendered_text(app.query_one("#activity-title").content)
 
         await pilot.press("ctrl+t")
         await pilot.pause()
 
-        assert live.styles.height.value == 8
+        assert output.size.height == 5
         assert "Ctrl+T collapse" in _rendered_text(app.query_one("#activity-title").content)
 
-        await pilot.press("ctrl+t")
-        assert live.styles.height.value == 6
+        title = app.query_one("#activity-title")
+        offset = title.content_region.offset - title.region.offset
+        await pilot.click(title, offset=(offset.x + title.content.plain.index("Ctrl+T"), offset.y))
+        await pilot.pause()
+        assert output.size.height == 2
+        assert output.is_vertical_scroll_end
 
 
 @pytest.mark.asyncio
@@ -2918,7 +2929,7 @@ async def test_reasoning_attaches_to_activity_title_without_duplicate_banner(
         status_text = _rendered_text(app.query_one("#working-status").content)
         assert "↳ Check the export path first" in status_text
         assert app.query_one("#live-activity").styles.display == "none"
-        # When live output opens the drawer, reasoning also attaches to #activity-title.
+        # The status stays in one place as output arrives.
         ui.render(
             HostEvent(
                 HostEventKind.SHELL_CHUNK,
@@ -2928,7 +2939,8 @@ async def test_reasoning_attaches_to_activity_title_without_duplicate_banner(
         )
         await pilot.pause()
         title = _rendered_text(app.query_one("#activity-title").content)
-        assert "↳ Check the export path first" in title
+        assert "↳ Check the export path first" in _working_banner_text(app)
+        assert "Check the export path first" not in title
         # Reasoning stays out of the transcript when show_reasoning is off.
         transcript = _log_text(app.query_one("#conversation"))
         assert "Thinking:" not in transcript
@@ -3246,7 +3258,7 @@ async def test_tool_progress_shows_tool_aware_result_count(tmp_path: Path) -> No
             )
         )
         await pilot.pause(0.08)
-        assert "3 results" in _rendered_text(app.query_one("#activity-title").content)
+        assert "3 results" not in _rendered_text(app.query_one("#activity-title").content)
         assert "3 results" in _working_banner_text(app)
 
 
@@ -3622,7 +3634,7 @@ async def test_recount_transcript_rows_uses_lru_cache_and_debounces_resize(
         assert app._recount_transcript_rows() is True
         assert render_calls == 0  # O(1) cache hit for every unchanged entry!
 
-        # Rapid resize bursts coalesce via _resize_timer instead of synchronous rerender per event.
+        # Rapid resize bursts coalesce via _transcript_resize_timer instead of synchronous rerender per event.
         rerenders = 0
         real_rerender = app._rerender_transcript
 
@@ -3635,7 +3647,7 @@ async def test_recount_transcript_rows_uses_lru_cache_and_debounces_resize(
         app._apply_layout(104, 32)
         app._apply_layout(108, 32)
         app._apply_layout(112, 32)
-        assert app._resize_timer is not None
+        assert app._transcript_resize_timer is not None
         assert rerenders == 0
 
 

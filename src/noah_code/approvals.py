@@ -131,6 +131,7 @@ class ApprovalBroker:
                             choice = await handler(request)
                             if (
                                 choice == ApprovalChoice.SESSION
+                                and decision.remember_pattern
                                 and not fut.done()
                             ):
                                 self._engine.add_session_rule(

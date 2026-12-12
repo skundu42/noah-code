@@ -646,3 +646,27 @@ def test_resilient_llm_sync_recovers_rejected_media(monkeypatch) -> None:
     assert resilient.media_recovery_count == 1
     assert len(recoveries) == 1
     assert recoveries[0]["kind"] == "image"
+
+
+@pytest.mark.parametrize(
+    "route", ["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "gemini/gemini-4-neon"]
+)
+def test_frontier_clients_accept_images_and_drop_unsupported_sampling(monkeypatch, route):
+    from noah_code.llm import get_llm_client
+
+    requests = []
+
+    def capture(name, **params):
+        requests.append(params)
+        return type("Client", (), {"context_window": None})()
+
+    monkeypatch.setattr("nooa.unifiedllm.get_registry_config", lambda _: {})
+    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", capture)
+    get_llm_client(route, temperature=0.2, top_p=0.9, seed=42, reasoning_effort="xhigh")
+    assert {"temperature", "top_p", "seed"}.isdisjoint(requests[0])
+    assert requests[0]["reasoning_effort"] == "xhigh"
+    assert "image" in requests[0]["media_inputs"]
+    get_llm_client(route, media_inputs=[])
+    assert requests[1]["media_inputs"] == []
+    get_llm_client(route, api_base="http://localhost:1234", api_key="dummy", temperature=0)
+    assert requests[2]["temperature"] == 0 and "media_inputs" not in requests[2]

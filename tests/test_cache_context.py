@@ -683,3 +683,50 @@ async def test_build_and_plan_static_system_prompt_is_byte_identical_and_within_
     assert build_tokens == plan_tokens
     # Includes v5 static ~300-400 token CodeAct Runtime & API Cheat Sheet.
     assert build_tokens <= 1800
+
+
+def test_large_git_status_leaves_room_for_tasks_and_jobs(tmp_path: Path, monkeypatch) -> None:
+    agent = _agent(tmp_path)
+    agent._git_summary_value = "## main\n" + " M src/a.py\n" * 500
+    agent.todos.add("Fix parser")
+    monkeypatch.setattr(agent.processes, "summary", lambda: "running=1\njob-123")
+    assert agent.inject_status_snapshot()
+    content = agent.events[agent.events.keys()[-1]].content
+    assert "## main" in content and "Fix parser" in content and "job-123" in content
+    assert len(content.removeprefix("[workspace status]\n")) <= 2000
+    assert not agent.inject_status_snapshot()
+    agent.todos.add("Run tests")
+    assert agent.inject_status_snapshot()
+    assert "Run tests" in agent.events[agent.events.keys()[-1]].content
+
+
+def test_last_todo_clears_previous_status_once(tmp_path: Path) -> None:
+    agent = _agent(tmp_path)
+    agent.todos.add("Review")
+    assert agent.inject_status_snapshot()
+    agent.todos.clear()
+    assert agent.inject_status_snapshot()
+    assert agent.events[agent.events.keys()[-1]].content == "[workspace status]\n(none)"
+    assert not agent.inject_status_snapshot()
+
+
+async def test_turn_refresh_reads_each_mutable_source_once(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    agent = _agent(tmp_path)
+    plan = Mock(return_value="Plan version 1")
+    memory = Mock(return_value="Remember this")
+    monkeypatch.setattr(agent, "_active_plan", plan)
+    monkeypatch.setattr(agent, "_project_memory", memory)
+    try:
+        await agent.refresh_turn_context()
+        plan.assert_called_once_with()
+        memory.assert_called_once_with()
+        events = [getattr(event, "content", "") for event in agent.event_manager.values()]
+        assert any("Plan version 1" in event for event in events)
+        assert any("Remember this" in event for event in events)
+        count = len(events)
+        await agent.refresh_turn_context()
+        assert len(agent.event_manager.values()) == count
+    finally:
+        await agent.close_tools()

@@ -126,3 +126,47 @@ def test_provider_tiers_reasoning_and_function_calling_profiles() -> None:
     assert codex_caps.supports_reasoning is True
     assert "xhigh" in codex_caps.supported_reasoning_efforts
     assert codex_caps.min_reasoning_max_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("route", "input_tokens", "output_tokens", "effort"),
+    [
+        ("openai/gpt-6.3-astra", 922_000, 128_000, "xhigh"),
+        ("openai/gpt-6.2-astra", 922_000, 128_000, "xhigh"),
+        ("openai/gpt-6.2-sol", 922_000, 128_000, "xhigh"),
+        ("anthropic/claude-sonnet-5-5", 1_000_000, 128_000, "xhigh"),
+        ("anthropic/claude-opus-5-5", 1_000_000, 128_000, "xhigh"),
+        ("anthropic/claude-haiku-5-5", 1_000_000, 128_000, "xhigh"),
+        ("anthropic/claude-fable-5-2", 1_000_000, 128_000, "xhigh"),
+        ("gemini/gemini-4-neon", 1_048_576, 65_536, "xhigh"),
+        ("gemini/gemini-4-hydrogen", 1_048_576, 65_536, "xhigh"),
+        ("gemini/gemini-4-carbon", 1_048_576, 65_536, "high"),
+    ],
+)
+def test_current_model_routes_and_safe_reasoning(route, input_tokens, output_tokens, effort):
+    from noah_code.llm import reasoning_overrides
+    from noah_code.provider_discovery import catalog_models
+
+    provider, model = route.split("/")
+    assert model in {entry.id for entry in catalog_models(provider)}
+    caps = resolve_model_capabilities(route)
+    assert caps.context_window == known_context_window(route) == input_tokens
+    assert caps.max_output_tokens == output_tokens
+    assert caps.supports_function_calling and "image" in caps.media_inputs
+    assert not caps.supports_sampling
+    assert caps.client_type == ("responses" if provider == "openai" else "chat")
+    assert reasoning_overrides("xhigh", model=route)["reasoning_effort"] == effort
+    assert reasoning_overrides("minimal", model=route)["reasoning_effort"] == "low"
+    assert reasoning_overrides("none", model=route) == {}
+
+
+def test_latest_openrouter_routes_preserve_gateway_transport():
+    overlay = curated_catalog_overlay()
+    for suffix in ("openai/gpt-6.3-astra", "openai/gpt-6.2-sol", "anthropic/claude-fable-5.2",
+                   "google/gemini-4-neon"):
+        route = "openrouter/" + suffix
+        assert overlay[route]["mode"] == "chat"
+        caps = resolve_model_capabilities(route)
+        assert caps.client_type == "chat"
+        assert "xhigh" in caps.supported_reasoning_efforts
+        assert "image" in caps.media_inputs

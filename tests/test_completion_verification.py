@@ -186,3 +186,28 @@ async def test_build_session_cannot_bypass_failed_check_by_switching_to_plan(tmp
         )
     finally:
         await agent.close_tools()
+
+
+async def test_wait_keeps_verification_until_done_then_resets_for_new_turn(tmp_path):
+    agent, command = _setup(tmp_path, [
+        _code("await self.ws.write('note.txt', 'still bad')", "edit"),
+        _finish("WAIT", key="wait"),
+        _finish(key="premature"),
+        _finish("NEED_INPUT", key="blocked"),
+        _finish(key="separate-turn"),
+    ])
+    try:
+        waiting = await agent.handle({"user_messages": ["Edit and wait for the check"]})
+        assert isinstance(waiting, Waiting)
+        ledger = agent.ws._verification
+        check = await ledger.begin(command, cwd=tmp_path)
+        await ledger.finish(check, 1)
+        resumed = await agent.handle({"user_messages": ["The background job finished"]})
+        assert isinstance(resumed, NeedInput)
+        assert any(
+            isinstance(event, Feedback) and "Completion deferred" in event.content
+            for event in agent.event_manager.values()
+        )
+        assert isinstance(await agent.handle({"user_messages": ["Explain the failure"]}), Done)
+    finally:
+        await agent.close_tools()

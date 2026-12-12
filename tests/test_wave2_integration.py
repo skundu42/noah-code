@@ -1027,3 +1027,31 @@ async def test_wave1_modals_use_nc_theme_tokens_and_live_preview_retints_rows(
         assert len(hint_plain) <= diff_hint.content_size.width
         await pilot.press("escape")
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_google_account_picker_uses_agent_instead_of_key_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("noah_code.config._user_config_path", lambda: tmp_path / "config.toml")
+    host = _fake_host(tmp_path)
+    host.meta.reasoning_effort = "default"
+    host.list_provider_infos.return_value = [
+        SimpleNamespace(key="antigravity", label="Google AI Account", configured=True),
+    ]
+    app = NoahCodeApp(host, TextualUI())
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.press("ctrl+l")
+        await pilot.pause()
+        assert isinstance(app.screen, QuickModelPickerModal)
+        app.screen.query_one("#model-picker-filter", Input).value = "antigravity"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, modals_module.ConfirmationModal)
+        host.configure_provider.assert_not_awaited()
+        await pilot.press("y")
+        await pilot.pause()
+        host.configure_provider.assert_awaited_once_with(
+            "antigravity", "auto", reasoning_effort="default"
+        )

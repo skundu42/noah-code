@@ -379,3 +379,8 @@ async def test_event_bridge_attaches_compact_edit_diff_metadata_on_tool_finish(t
         assert direct_finish.meta["removed_lines"] == 1
     finally:
         await ws.close()
+
+
+def test_visual_action_labels_omit_typed_values():
+    assert _describe_code_activity('await self.computer.type_text("sample")') == "Computer type text"
+    assert _describe_code_activity('await self.browse.fill("e2", "sample")') == "Browser fill"

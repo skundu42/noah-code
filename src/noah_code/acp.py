@@ -273,6 +273,14 @@ class ACPConnection:
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._permission_responses[request_id] = future
         decision = request.decision
+        options = [{"optionId": "once", "name": "Allow once", "kind": "allow_once"}]
+        if decision.remember_pattern:
+            options.append({
+                "optionId": "session",
+                "name": "Allow for this session",
+                "kind": "allow_always",
+            })
+        options.append({"optionId": "reject", "name": "Reject", "kind": "reject_once"})
         title = f"{decision.category}: {decision.target}"[:8000]
         tool_kind = _infer_tool_kind(
             title,
@@ -292,15 +300,7 @@ class ACPConnection:
                             "kind": tool_kind,
                             "status": "pending",
                         },
-                        "options": [
-                            {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
-                            {
-                                "optionId": "session",
-                                "name": "Allow for this session",
-                                "kind": "allow_always",
-                            },
-                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
-                        ],
+                        "options": options,
                     },
                 }
             )

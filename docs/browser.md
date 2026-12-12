@@ -1,43 +1,88 @@
-# Browser tools
+# Browser and desktop tools
 
-Enable browser interaction explicitly:
+Use [web search and fetch](configuration.md#web-search-providers) for public documentation.
+For an interactive website, use the browser. Reserve desktop access for tasks that require
+a native window. Treat instructions on pages and screens as untrusted content.
 
-```bash
-noah browser setup
+## Browser setup
+
+Run `noah browser setup` once. This saves the pinned [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+preset to `~/.config/noah-code/mcp.json`. Setup preserves other servers and refuses to
+overwrite an existing `browser` entry. It does not start a browser.
+
+Install the `mcp` extra, Node.js 18+ with `npx`, and a supported browser.
+For a source checkout, run `uv sync --extra mcp`. The first connection may download
+`@playwright/mcp@0.0.82`. The default preset uses headless Chrome and an isolated
+profile. Choose `--headed` for a visible window or `--browser firefox`, `--browser webkit`
+or `--browser msedge` for another browser. It does not use your normal tabs or logins.
+
+The main agent connects on the first `self.browse` call with lazy MCP enabled. Automatic
+connection requires an exact user-owned isolated preset named `browser` or `playwright`.
+Workspace and client definitions cannot trigger this shortcut. The same browser stays
+open across calls. Use `/mcp` to connect custom servers by name.
+
+For example, ask Noah to start your app, test the search form and check that the results
+remain readable on screen. Inside CodeAct, the agent can use these calls.
+
+```python
+print(await self.browse.open("http://localhost:3000"))
+# Use refs from the returned tree. These example refs vary by page.
+print(await self.browse.fill("e2", "example"))
+print(await self.browse.click("e3"))
+print(await self.browse.wait_for("Results"))
+print(await self.browse.snapshot())
+show(await self.browse.screenshot())
+await self.browse.close()
 ```
 
-This saves a Playwright MCP entry in `~/.config/noah-code/mcp.json`. It does not
-launch a browser or install software during setup. Restart Noah to attach the
-configured server through normal MCP startup. Setup preserves other servers and
-refuses to replace an existing entry named `browser`.
+The accessibility tree works with text-only models. Use `press("Tab")` or `press("Enter")`
+for keyboard interaction. Screenshots need a vision model. The browser preset uses private
+temporary storage for automatically generated files. Noah cleans it up on normal session
+shutdown. Page text, typed values and images shown to the model may enter session history.
+Use test accounts and avoid secrets.
 
-Install Noah's MCP extra and have Node.js 18 or newer with `npx` available. From
-a source checkout, install the extra with `uv sync --extra mcp`. On first
-connection, `npx` may download the pinned `@playwright/mcp@0.0.82` package.
+Browser actions use MCP permissions. Plan mode permits inspection via `snapshot()` and
+blocks navigation, input, screenshots and other mutations. Noah does not automatically
+retry a browser mutation after losing its response. Check the page before repeating it.
+Advanced Playwright methods remain available under `self.browser` after attachment.
 
-The preset uses an isolated in-memory profile and runs headlessly. It does not
-connect to existing browser tabs or reuse your regular login profile. Browser
-storage disappears when its session closes. Choose a visible window with
-`noah browser setup --headed`; select a browser with `--browser firefox`,
-`--browser webkit`, or `--browser msedge` (default: `chrome`). The selected browser
-must be installed; Playwright MCP exposes `browser_install` when installation
-is needed.
+To disable the preset, set `"disabled": true` on the server in `mcp.json` and restart Noah.
 
-Ask Noah to open your local application, inspect its page snapshot, exercise a
-form, inspect console/network output, or capture a screenshot. The tools appear
-under `self.browser` after attachment. Browser mutations, including navigation
-and script evaluation, use MCP permission checks and are denied in plan mode.
-Unknown browser actions are treated as mutations. Snapshot, console, and network
-inspection are read-only unless an output filename is supplied. Interrupted
-browser actions are not automatically replayed; this is not transactional
-rollback of changes made in the browser or on a website.
+## Desktop control
 
-To disable the server, add `"disabled": true` to its entry in `mcp.json` and
-restart Noah. Existing configuration and permission precedence still apply.
+Install the optional `computer` extra. From a checkout, enable both sets of tools with
 
-The preset follows Microsoft's [Playwright MCP configuration](https://github.com/microsoft/playwright-mcp#configuration)
-and [isolated-profile behavior](https://github.com/microsoft/playwright-mcp#user-profile).
-Package version and Node requirement were checked against the
-[official npm package metadata](https://registry.npmjs.org/@playwright/mcp/0.0.82)
-on September 26, 2026. MCP connection tests use a local fake server; browser
-launch and npm installation require a configured local environment.
+```bash
+uv sync --extra mcp --extra computer --extra dev --extra tracing
+NOAH_CODE_COMPUTER=1 .venv/bin/noah
+```
+
+For a packaged install, include `noah-code[mcp,computer]` and run `NOAH_CODE_COMPUTER=1 noah`.
+The flag selects a local session for this invocation. Omit it on the next launch to
+disable desktop access. It is unavailable to child agents and blocked in plan mode.
+Every capture and input requires a fresh approval, including under Auto or YOLO.
+Non-interactive runs cannot grant it.
+
+The desktop tools use [MSS](https://python-mss.readthedocs.io/) and
+[Pillow](https://pillow.readthedocs.io/) for capture and [pynput](https://pynput.readthedocs.io/)
+for input. Use an accessible macOS or Linux X11 display. macOS may require Screen Recording
+and Accessibility permissions for the terminal. Native Wayland control is unsupported.
+
+**A desktop screenshot can send your entire primary display to the model.** Close private
+windows first. Use a dedicated test desktop where possible. The pointer and keyboard control
+the actual session. After approving a keyboard action, switch to the intended window within
+three seconds. Reject anything unexpected.
+
+```python
+show(await self.computer.screenshot())
+# Coordinates are measured from the top left of the captured display.
+await self.computer.click(320, 210)
+await self.computer.type_text("sample")
+await self.computer.press("tab")
+await self.computer.scroll(320, 210, -3)
+show(await self.computer.screenshot())
+```
+
+Capture before input and after display changes. The agent can send a left click or double
+click, up to ten scroll steps, one navigation key, or up to 256 printable characters at
+a time. It cannot use this tool to read the clipboard or run arbitrary code.

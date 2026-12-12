@@ -1764,10 +1764,9 @@ class CheckLedger:
             if not resolved.is_relative_to(self.root):
                 return None
             return str(resolved.relative_to(self.root))
-        clean = raw.as_posix().lstrip("./")
-        if not clean or ".." in Path(clean).parts:
+        if not raw.parts or ".." in raw.parts:
             return None
-        return clean
+        return raw.as_posix()
 
     def record_validation_error_sync(
         self,
@@ -1913,6 +1912,13 @@ class CheckLedger:
                 await asyncio.to_thread(self._persist_validation_issues)
 
     async def snapshot(self, *, since: float = 0) -> list[dict[str, Any]]:
+        _, rows = await self.snapshot_with_revision(since=since)
+        return rows
+
+    async def snapshot_with_revision(
+        self, *, since: float = 0, require_revision: bool = False
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Evaluate all evidence against one fresh revision, skipping unneeded scans."""
         async with self._lock:
             records = [record for record in self._records if record.started_at >= since]
             with self._validation_lock:
@@ -1921,9 +1927,10 @@ class CheckLedger:
                     for issue in self._validation_issues.values()
                     if issue.recorded_at >= since
                 ]
-            if not records and not issues:
-                return []
-            current = await asyncio.to_thread(self._fingerprint) if records else None
+            current = (
+                await asyncio.to_thread(self._fingerprint)
+                if records or require_revision else None
+            )
             rows: list[dict[str, Any]] = []
             for record in records:
                 if record.finished_at is None:
@@ -1961,14 +1968,16 @@ class CheckLedger:
                         "path": issue.path,
                     }
                 )
-            return rows
+            return current, rows
 
     async def revision(self) -> str | None:
         """Return current workspace metadata evidence, or None when unavailable."""
         async with self._lock:
             return await asyncio.to_thread(self._fingerprint)
 
-    async def completion_blockers(self, since: float = 0) -> list[dict[str, Any]]:
+    async def completion_blockers(
+        self, since: float = 0, *, initial_revision: str | None = None
+    ) -> list[dict[str, Any]]:
         """Latest observed check per command/cwd since an epoch timestamp.
 
         A successful rerun supersedes that command's previous failure, and a
@@ -1977,8 +1986,15 @@ class CheckLedger:
         Missing checks create no blocker; failed, stale, incomplete, unknown,
         unresolved syntax/compile validation errors, and active checks do.
         """
+        # A read-only investigation can report failures. When only validation
+        # issues exist, we still need a revision to distinguish it from an edit.
+        current, rows = await self.snapshot_with_revision(
+            since=since, require_revision=initial_revision is not None
+        )
+        if initial_revision is not None and current == initial_revision:
+            return []
         latest: dict[tuple[str, str | None], dict[str, Any]] = {}
-        for row in await self.snapshot(since=since):
+        for row in rows:
             key = (row["command"], row["cwd"])
             latest[key] = row
             if row["state"] == "passed":

@@ -122,13 +122,16 @@ class ConsoleUI:
             Panel(
                 Text.assemble(
                     (str(d.category), "yellow"),
-                    f" {d.target}\n{d.reason}\nremember pattern: {d.remember_pattern}",
+                    f" {d.target}\n{d.reason}",
+                    f"\nremember pattern: {d.remember_pattern}" if d.remember_pattern else "",
                 ),
                 title=f"Approval {request.id[:8]}",
                 border_style="yellow",
             )
         )
-        self.console.print("[1] once  [2] session  [3] reject")
+        self.console.print(
+            "[1] once  [2] session  [3] reject" if d.remember_pattern else "[1] once  [3] reject"
+        )
         while True:
             try:
                 choice = await asyncio.to_thread(input, "approve> ")
@@ -140,11 +143,11 @@ class ConsoleUI:
                 raise
             if choice in {"1", "once", "o", "y", "yes"}:
                 return ApprovalChoice.ONCE
-            if choice in {"2", "session", "s"}:
+            if d.remember_pattern and choice in {"2", "session", "s"}:
                 return ApprovalChoice.SESSION
             if choice in {"3", "reject", "r", "n", "no"}:
                 return ApprovalChoice.REJECT
-            self.console.print("Enter 1/2/3")
+            self.console.print("Enter 1/2/3" if d.remember_pattern else "Enter 1/3")
 
     async def ask_questions(self, prompts: list[QuestionPrompt]) -> QuestionAnswer:
         self._stop_live()

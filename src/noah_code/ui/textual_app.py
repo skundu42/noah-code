@@ -21,6 +21,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from rich.cells import cell_len
 from rich.console import Group
 from rich.padding import Padding
 from rich.segment import Segment
@@ -218,7 +219,7 @@ def _text_area_theme(theme: ThemePalette) -> TextAreaTheme:
         name=theme.name,
         base_style=Style(color=theme.text, bgcolor=theme.surface),
         cursor_style=Style(color=theme.canvas, bgcolor=theme.accent),
-        cursor_line_style=Style(bgcolor=theme.raised),
+        cursor_line_style=Style(bgcolor=theme.surface),
         bracket_matching_style=Style(color=theme.warning, bold=True),
         selection_style=Style(color=theme.canvas, bgcolor=theme.accent),
     )
@@ -468,8 +469,8 @@ def _format_activity_files(paths: list[str], extra: int = 0) -> str:
     return text
 
 
-_IDLE_COMPOSER_PLACEHOLDER = "Ask Noah anything, @file, or / for commands"
-_BUSY_COMPOSER_PLACEHOLDER = "Queue a follow-up or steer Noah… (Enter queues · Ctrl+C stops)"
+_IDLE_COMPOSER_PLACEHOLDER = "Ask Noah anything or mention @files"
+_BUSY_COMPOSER_PLACEHOLDER = "Queue a follow-up or steer Noah"
 _RAW_STREAM_TOOL_RE = re.compile(
     r"^(?:Streaming|Calling)\s+(?P<tool>[A-Za-z0-9_.-]+)(?:\s*\([^)]*\))?\.{0,3}…*$",
     re.IGNORECASE,
@@ -509,18 +510,18 @@ def _compact_working_label(label: str, limit: int) -> str:
     """Shorten a long active tool label while preserving the verb (and LSP/Git subverb)."""
 
     compact = " ".join(label.split())
-    if len(compact) <= limit:
+    if cell_len(compact) <= limit:
         return compact
     parts = compact.split(" ", 2)
     if len(parts) == 3 and parts[0] in {"LSP", "Git", "Process"}:
         prefix = f"{parts[0]} {parts[1]} "
-        if len(prefix) + 8 <= limit:
-            return prefix + _truncate_middle(parts[2], limit - len(prefix))
+        if cell_len(prefix) + 8 <= limit:
+            return prefix + _truncate_middle(parts[2], limit - cell_len(prefix))
     elif len(parts) >= 2:
         prefix = f"{parts[0]} "
         rest = compact[len(prefix) :]
-        if len(prefix) + 8 <= limit:
-            return prefix + _truncate_middle(rest, limit - len(prefix))
+        if cell_len(prefix) + 8 <= limit:
+            return prefix + _truncate_middle(rest, limit - cell_len(prefix))
     return _truncate_middle(compact, limit)
 
 
@@ -739,55 +740,42 @@ def _welcome_renderable(
     theme: ThemePalette,
     *,
     compact: bool = False,
-    context_line: str = "",
+    width: int = 80,
 ) -> Group:
-    """Pair Noah's mark with workspace context and clean horizontal first actions."""
+    """Keep each shortcut intact even when the terminal is narrower than the row."""
 
-    shortcuts = Text(justify="center")
-    for idx, (key, label, action) in enumerate(
-        (
-            ("Ctrl+O", "Resume work", "sessions"),
-            ("Ctrl+D", "Review changes", "review_changes"),
-            ("F9", "Start a team", "team_setup"),
+    rows: list[Text] = []
+    if compact or width < len(NOAH_WORDMARK[0]):
+        rows.append(Text("◆ NOAH", style=f"bold {theme.accent}", justify="center"))
+    else:
+        rows.extend(
+            Text(line, style=f"bold {theme.accent}", justify="center") for line in NOAH_WORDMARK
         )
-    ):
-        if idx > 0:
-            shortcuts.append("   ", style=theme.muted)
-        click_meta = {"@click": f"app.{action}"}
+    rows.append(Text(""))
+    actions = (
+        ("Ctrl+O", "Resume work", "sessions"),
+        ("Ctrl+D", "Review changes", "review_changes"),
+        ("F9", "Start a team", "team_setup"),
+    )
+    stacked = width < sum(len(key) + len(label) + 3 for key, label, _ in actions) + 6
+    shortcuts = Text(justify="center")
+    for key, label, action in actions:
+        meta = {"@click": f"app.{action}"}
+        if shortcuts:
+            shortcuts.append("   ")
         shortcuts.append(
             f" {key} ",
-            style=Style(
-                color=theme.accent,
-                bgcolor=theme.raised,
-                bold=True,
-                underline=False,
-                meta=click_meta,
-            ),
+            style=Style(color=theme.accent, bgcolor=theme.raised, bold=True, meta=meta),
         )
         shortcuts.append(
             f" {label}",
-            style=Style(
-                color=theme.text,
-                underline=False,
-                meta=click_meta,
-            ),
+            style=Style(color=theme.text, meta=meta),
         )
-
-    rows: list[Text] = []
-    if compact:
-        rows.append(Text("◆ NOAH", style=f"bold {theme.accent}", justify="center"))
-        rows.append(Text("agent at work", style=theme.muted, justify="center"))
-    else:
-        rows.extend(Text(line, style=f"bold {theme.text}", justify="center") for line in NOAH_WORDMARK)
-        tagline = Text(justify="center")
-        tagline.append("◆ NOAH", style=f"bold {theme.accent}")
-        tagline.append(" · agent at work", style=theme.muted)
-        rows.append(tagline)
-    if context_line:
-        rows.append(Text(""))
-        rows.append(Text(context_line, style=theme.muted, justify="center"))
-    rows.append(Text(""))
-    rows.append(shortcuts)
+        if stacked:
+            rows.append(shortcuts)
+            shortcuts = Text(justify="center")
+    if shortcuts:
+        rows.append(shortcuts)
     return Group(*rows)
 
 
@@ -1015,6 +1003,15 @@ def _command_insertion(invocation: str) -> str:
     if " [" in invocation:
         return invocation.split(" [", 1)[0] + " "
     return invocation
+
+
+def _runs_on_selection(invocation: str) -> bool:
+    """Mentions, skills and commands requiring input stay in the composer."""
+    return (
+        invocation.startswith("/")
+        and not invocation.endswith(" ")
+        and _command_insertion(invocation).strip() != "/attach"
+    )
 
 
 def _cursor_index(text: str, cursor_location: tuple[int, int] | None = None) -> int:
@@ -1609,7 +1606,9 @@ class NoahCodeApp(App[None]):
         self._header_text = ""
         self._rail_text: Text | str = ""
         self._rail_dirty = True
-        self._sidebar_visible: bool | None = None
+        self._sidebar_preference: bool | None = None
+        self._rail_has_work = False
+        self._sidebar_width = 0
         self._repository_snapshot: RepositorySnapshot | None = None
         self._repository_status_loaded = False
         self._repository_refreshed_at = 0.0
@@ -1629,7 +1628,7 @@ class NoahCodeApp(App[None]):
         self._stream_timer: Timer | None = None
         self._notice_timer: Timer | None = None
         self._leader_timeout_timer: Timer | None = None
-        self._resize_timer: Timer | None = None
+        self._transcript_resize_timer: Timer | None = None
         self._last_notice_title = "Notice"
         self._last_notice_detail = ""
         self._notice_queue: deque[tuple[str, str, bool, str | None]] = deque(maxlen=8)
@@ -1753,7 +1752,7 @@ class NoahCodeApp(App[None]):
                     yield Static("", id="working-loader")
                     yield Static("", id="working-status")
                 with Vertical(id="live-activity"):
-                    yield Static("", id="activity-title")
+                    yield ActionStatic("", id="activity-title")
                     yield SelectableRichLog(
                         id="activity-output",
                         markup=False,
@@ -1787,6 +1786,8 @@ class NoahCodeApp(App[None]):
     def on_mount(self) -> None:
         self._app_mounted = True
         self.ui.bind_app(self)
+        self.query_one("#conversation", RichLog).anchor()
+        self.query_one("#activity-output", RichLog).anchor()
         self._apply_layout(self.size.width, self.size.height)
         composer = self.query_one("#composer", ComposerTextArea)
         for theme in TEXT_AREA_THEMES:
@@ -1845,7 +1846,7 @@ class NoahCodeApp(App[None]):
             self._model_preview_timer,
             self._notice_timer,
             self._leader_timeout_timer,
-            self._resize_timer,
+            self._transcript_resize_timer,
         ):
             if timer is not None:
                 timer.stop()
@@ -1855,7 +1856,7 @@ class NoahCodeApp(App[None]):
         self._model_preview_timer = None
         self._notice_timer = None
         self._leader_timeout_timer = None
-        self._resize_timer = None
+        self._transcript_resize_timer = None
         self._stream_fragments.clear()
 
     def _schedule_workspace_index_refresh(self, *, force: bool = False) -> None:
@@ -2433,13 +2434,9 @@ class NoahCodeApp(App[None]):
     def _apply_layout(self, width: int, height: int) -> None:
         self._layout_width = width
         self._layout_height = height
-        visible = (
-            width >= WIDE_MIN_COLUMNS and height >= 24
-            if self._sidebar_visible is None
-            else self._sidebar_visible and width >= 100
-        )
         with contextlib.suppress(Exception):
-            self.screen.set_class(visible, "wide")
+            self._sync_sidebar()
+            self._resize_activity_output()
             self.screen.set_class(height <= COMPACT_MAX_ROWS, "compact")
             self.screen.set_class(width < 100, "narrow")
         self._resize_composer(
@@ -2450,17 +2447,34 @@ class NoahCodeApp(App[None]):
             if self._conversation_width == 0:
                 self.call_after_refresh(self._sync_conversation_width)
             else:
-                if self._resize_timer is not None:
-                    self._resize_timer.stop()
-                self._resize_timer = self.set_timer(
+                if self._transcript_resize_timer is not None:
+                    self._transcript_resize_timer.stop()
+                self._transcript_resize_timer = self.set_timer(
                     RESIZE_DEBOUNCE_SECONDS, self._on_debounced_resize
                 )
             if self._suggestion_matches:
                 self.call_after_refresh(self._render_suggestions)
 
+    def _sync_sidebar(self) -> None:
+        """Leave launch uncluttered. Keep existing work and manual F8 choices visible."""
+        conversation = self.query_one_optional("#conversation", SelectableRichLog)
+        if conversation is None:
+            return
+        width = self._layout_width
+        if self._sidebar_preference is None:
+            show = (
+                width >= WIDE_MIN_COLUMNS
+                and self._layout_height >= 24
+                and (self._rail_has_work or conversation.display)
+            )
+        else:
+            show = self._sidebar_preference and width >= 100
+        self._sidebar_width = 32 if show else 0
+        conversation.screen.set_class(show, "wide")
+
     def _on_debounced_resize(self) -> None:
-        self._resize_timer = None
-        self._sync_conversation_width()
+        self._transcript_resize_timer = None
+        self.call_after_refresh(self._sync_conversation_width)
 
     def _sync_conversation_width(self) -> None:
         with contextlib.suppress(Exception):
@@ -2474,10 +2488,10 @@ class NoahCodeApp(App[None]):
                 self._rerender_transcript()
 
     def action_toggle_context_rail(self) -> None:
-        self._sidebar_visible = not self.screen.has_class("wide")
-        if self._sidebar_visible and self.size.width < 100:
-            self._sidebar_visible = False
+        if self.size.width < 100:
             self._show_notice("Sidebar needs 100 columns. F7 opens context details.")
+            return
+        self._sidebar_preference = not self.screen.has_class("wide")
         self._apply_layout(self.size.width, self.size.height)
         if not self.screen.has_class("wide"):
             self.query_one("#composer", ComposerTextArea).focus()
@@ -2772,43 +2786,19 @@ class NoahCodeApp(App[None]):
         return f"{done}/{total}", _truncate_middle(title, title_limit)
 
     def _refresh_welcome(self, *, force: bool = False) -> None:
-        """Keep the workspace-aware welcome card synced with height, repo, model, and theme."""
-
-        with contextlib.suppress(Exception):
-            welcome = self.query_one_optional("#welcome", Static)
-            if welcome is None:
-                return
-            if not force and welcome.styles.display == "none":
-                return
-            palette = self.theme_palette
-            meta = self.host.meta
-            repository = self.host.workspace.root.name or str(self.host.workspace.root)
-            if meta and meta.worktree_name:
-                repository = f"{repository} · {meta.worktree_name}"
-            branch = self._repository_snapshot.branch if self._repository_snapshot else ""
-            view_width = self._layout_width or self.size.width
-            view_height = self._layout_height or self.size.height
-            raw_model = str(meta.model if meta else self.host.config.model)
-            display_model = (
-                raw_model.split("/", 1)[-1]
-                if view_width < 95 and "/" in raw_model
-                else raw_model
-            )
-            parts = [repository]
-            if branch:
-                parts.append(branch)
-            if display_model:
-                parts.append(display_model)
-            context_line = _truncate_middle(" · ".join(parts), max(40, view_width - 10))
-            compact = view_height <= COMPACT_MAX_ROWS
-            signature = (palette.name, compact, context_line)
-            if not force and signature == self._welcome_signature:
-                return
+        """The header already shows the repo, branch, model and mode."""
+        welcome = self.query_one_optional("#welcome", Static)
+        if welcome is None or not welcome.display:
+            return
+        height = self._layout_height or self.size.height
+        width = (self._layout_width or self.size.width) - (4 if height <= COMPACT_MAX_ROWS else 8)
+        width -= self._sidebar_width
+        compact = height <= COMPACT_MAX_ROWS
+        palette = self.theme_palette
+        signature = (palette.name, compact, width)
+        if force or signature != self._welcome_signature:
             self._welcome_signature = signature
-            welcome.update(
-                _welcome_renderable(palette, compact=compact, context_line=context_line),
-                layout=False,
-            )
+            welcome.update(_welcome_renderable(palette, compact=compact, width=width))
 
     def _update_working_banner(self) -> None:
         """Keep the unified animated turn bar visible throughout the entire active turn."""
@@ -2926,10 +2916,17 @@ class NoahCodeApp(App[None]):
     def _update_working_status(self) -> None:
         palette = self.theme_palette
         label, elapsed, progress, todo_summary, thought = self._working_status_content()
-        narrow = (self._layout_width or self.size.width) < 95
-        display_label = (
-            _compact_working_label(label, 34) if narrow and todo_summary and len(label) > 34 else label
-        )
+        width = self._layout_width or self.size.width
+        # Leave elapsed time and progress visible even for long commands and paths.
+        available = width - self._sidebar_width - 4
+        available -= 12 if self.host.config.ui.animations else 2
+        if elapsed:
+            available -= cell_len(elapsed) + 2
+        if progress:
+            available -= cell_len(progress) + 4
+        if todo_summary and width < 95:
+            available = min(34, available)
+        display_label = _compact_working_label(label, max(8, available))
         signature = (display_label, elapsed, progress, todo_summary, thought, palette.name)
         if signature == self._working_status_signature:
             return
@@ -2949,53 +2946,43 @@ class NoahCodeApp(App[None]):
         self.query_one("#working-status", Static).update(status, layout=False)
         self._working_status_signature = signature
 
+    def _resize_activity_output(self) -> None:
+        """Show the last two lines by default and keep room for chat when expanded."""
+        record = self._activities.get(self._active_activity_id or "")
+        if record is None:
+            return
+        live = self.query_one_optional("#live-activity", Vertical)
+        if live is None or not live.display:
+            return
+        limit = min(12, max(3, self._layout_height // 2)) if self._activity_expanded else 3
+        height = min(limit, max(2, record.line_count + 1))
+        if live.styles.height is None or live.styles.height.value != height:
+            live.styles.height = height
+
     def _update_activity_title(self) -> None:
         if not self._app_mounted:
             return
-        palette = self.theme_palette
-        activity_id = self._active_activity_id
-        if not activity_id or activity_id not in self._activities:
+        record = self._activities.get(self._active_activity_id or "")
+        if record is None or record.label in _HIDDEN_ACTIVITY:
             return
-        record = self._activities[activity_id]
-        if record.label in _HIDDEN_ACTIVITY:
-            return
-        seconds = int(record.duration)
-        elapsed = f"  {seconds}s" if seconds >= 1 else ""
-        progress = self._activity_progress(record)
-        progress_text = f"  · {progress}" if progress else ""
         unread = (
-            f"  · {self._activity_unread_lines} new · Ctrl+] latest"
-            if self._activity_unread_lines
-            else ""
+            f"{self._activity_unread_lines} new · Ctrl+] latest"
+            if self._activity_unread_lines else ""
         )
-        thought = " ".join(record.thought.splitlines()[-1].split()) if record.thought else ""
-        thought_text = f"  ↳ {_truncate_middle(thought, 40)}" if thought else ""
-        toggle = "  · Ctrl+T collapse" if self._activity_expanded else "  · Ctrl+T expand"
-        signature = (
-            activity_id,
-            record.label,
-            elapsed,
-            progress_text,
-            thought_text,
-            unread,
-            toggle,
-        )
+        toggle = "Ctrl+T collapse" if self._activity_expanded else "Ctrl+T expand"
+        palette = self.theme_palette
+        signature = (palette.name, unread, toggle)
         if signature == self._activity_title_signature:
             return
         title_widget = self.query_one_optional("#activity-title", Static)
         if title_widget is None:
             return
-        title_widget.update(
-            Text.assemble(
-                (record.label, palette.text),
-                (elapsed, palette.muted),
-                (progress_text, palette.accent),
-                (thought_text, palette.muted),
-                (unread, palette.warning),
-                (toggle, palette.muted),
-            ),
-            layout=False,
-        )
+        title = Text("Output  ·  ", style=palette.muted)
+        if unread:
+            title.append(unread, style=Style(color=palette.warning, meta={"@click": "app.scroll_live"}))
+            title.append("  ·  ")
+        title.append(toggle, style=Style(meta={"@click": "app.toggle_activity_output"}))
+        title_widget.update(title, layout=False)
         self._activity_title_signature = signature
 
     def _update_working_loader(self) -> None:
@@ -3048,6 +3035,9 @@ class NoahCodeApp(App[None]):
         loader = self.query_one_optional("#working-loader", Static)
         if loader is None:
             return
+        loader_width = 12 if animations_enabled else 2
+        if loader.styles.width is None or loader.styles.width.value != loader_width:
+            loader.styles.width = loader_width
         loader.update(
             Text.assemble(
                 *((character, loader_styles[character]) for character in frame),
@@ -3078,11 +3068,12 @@ class NoahCodeApp(App[None]):
             if snapshot is not None
             else 0
         )
-        state = (
-            _STATE_LABELS[self._agent_state]
-            if self._agent_state != AgentDisplayState.READY
-            else ""
-        )
+        state = "" if self._agent_state == AgentDisplayState.READY else _STATE_LABELS[self._agent_state]
+        if (
+            self._agent_state in {AgentDisplayState.RUNNING, AgentDisplayState.THINKING}
+            and self._working_state_visible()
+        ):
+            state = ""
         unread = f"{self._unread_count} new" if self._unread_count else ""
         queued = self._steer_queued_label()
         view_width = self._layout_width or self.size.width
@@ -3108,7 +3099,7 @@ class NoahCodeApp(App[None]):
         )
         if force or header_signature != self._header_text:
             self._header_text = header_signature
-            available = max(view_width - 4, 24)
+            available = max(view_width - 4, 1)
 
             # Build right-aligned status, model, effort, and subtle clickable mode pill.
             right = Text(no_wrap=True)
@@ -3146,28 +3137,27 @@ class NoahCodeApp(App[None]):
                         meta={"@click": "app.scroll_live"},
                     ),
                 )
-            if view_width >= 70 and display_model:
+            dirty_suffix = f" ●{dirty_count}" if dirty_count > 0 else ""
+            mode_label = f" {mode.upper()} "
+            # Leave room for the mode and repository before adding optional metadata.
+            room = available - right.cell_len - cell_len(mode_label + dirty_suffix) - 22
+            if view_width >= 70 and display_model and room >= 8:
                 _sep_right()
-                model_budget = 44 if view_width >= 105 else 24
-                shown_model = _truncate_middle(display_model, model_budget)
+                show_effort = effort_label != "auto" and view_width >= 95 and room >= 24
+                if show_effort:
+                    room -= cell_len(effort_label) + 3
+                shown_model = _truncate_middle(display_model, min(room, 44 if view_width >= 105 else 24))
                 right.append(
                     shown_model,
-                    style=Style(
-                        color=palette.muted,
-                        underline=False,
-                        meta={"@click": "app.model_setup"},
-                    ),
+                    style=Style(color=palette.muted, meta={"@click": "app.model_setup"}),
                 )
-                if effort_label != "auto" and view_width >= 95:
+                if show_effort:
                     right.append(" · ", style=palette.muted)
                     right.append(
                         effort_label,
-                        style=Style(
-                            color=palette.muted,
-                            underline=False,
-                            meta={"@click": "app.reasoning_setup"},
-                        ),
+                        style=Style(color=palette.muted, meta={"@click": "app.reasoning_setup"}),
                     )
+            right.truncate(max(0, available - cell_len(mode_label) - 2), overflow="ellipsis")
             _sep_right()
             mode_style = Style(
                 color=palette.accent if mode == "plan" else palette.muted,
@@ -3176,24 +3166,28 @@ class NoahCodeApp(App[None]):
                 underline=False,
                 meta={"@click": "app.toggle_mode"},
             )
-            right.append(f" {mode.upper()} ", style=mode_style)
+            right.append(mode_label, style=mode_style)
 
             # Build left-aligned mark + repo · branch [●N], bounded so right never clips.
             left = Text(no_wrap=True)
-            left.append("◆ NOAH", style=f"bold {palette.accent}")
-            dirty_suffix = f" ●{dirty_count}" if dirty_count > 0 else ""
-            loc_budget = max(8, available - right.cell_len - left.cell_len - len(dirty_suffix) - 4)
+            budget = available - right.cell_len - cell_len(dirty_suffix) - 2
+            if budget >= 14:
+                left.append("◆ NOAH  ", style=f"bold {palette.accent}")
+            loc_budget = budget - left.cell_len
             location = f"{repository} · {branch}" if branch else repository
-            if len(location) <= loc_budget:
-                left.append(f"  {repository}", style=palette.text)
+            if cell_len(location) <= loc_budget:
+                left.append(repository, style=palette.text)
                 if branch:
                     left.append(f" · {branch}", style=palette.muted)
-            else:
-                left.append(f"  {_truncate_middle(location, loc_budget)}", style=palette.text)
-            if dirty_suffix:
-                left.append(dirty_suffix, style=palette.warning)
+            elif loc_budget > 0:
+                left.append(_truncate_middle(location, loc_budget), style=palette.text)
+            if dirty_suffix and budget >= 0:
+                left.append(
+                    dirty_suffix,
+                    style=Style(color=palette.warning, meta={"@click": "app.review_changes"}),
+                )
 
-            gap = max(available - left.cell_len - right.cell_len, 2)
+            gap = max(available - left.cell_len - right.cell_len, 0)
             header = Text(no_wrap=True, overflow="ellipsis")
             header.append_text(left)
             header.append(" " * gap, style=palette.muted)
@@ -3211,10 +3205,10 @@ class NoahCodeApp(App[None]):
             if composer.placeholder != target_placeholder:
                 composer.placeholder = target_placeholder
 
-        self._refresh_welcome(force=force)
-
         focused = getattr(self.focused, "id", None)
-        if focused == "conversation":
+        if focused == "composer" and self.suggestions_open:
+            hint = self._suggestion_hint()
+        elif focused == "conversation":
             hint = "Conversation · ↑/↓ scroll · Ctrl+] latest · Tab next pane"
         elif focused == "activity-output":
             hint = "Tool output · ↑/↓ scroll · Ctrl+T resize · F2 history · Tab next pane"
@@ -3235,8 +3229,10 @@ class NoahCodeApp(App[None]):
             if force or rail != self._rail_text:
                 self._rail_text = rail
                 with contextlib.suppress(Exception):
-                    self.query_one("#context-rail-content", Static).update(rail, layout=False)
+                    self.query_one("#context-rail-content", Static).update(rail)
             self._rail_dirty = False
+            self._sync_sidebar()
+        self._refresh_welcome(force=force)
         if force:
             self._input_context_signature = None
         self._update_input_context()
@@ -3246,8 +3242,9 @@ class NoahCodeApp(App[None]):
         """Render contextual keys with pi-style session telemetry, compacting left hints on narrow terminals."""
 
         palette = self.theme_palette
+        view_width = self._layout_width or self.size.width
         if self._leader_keys.is_pending:
-            hint = self._leader_keys.pending_hint(max_width=max(20, self.size.width - 8))
+            hint = self._leader_keys.pending_hint(max_width=max(20, view_width - 8))
         ctx_label = ""
         ctx_compact_label = ""
         ctx_style: Style | None = None
@@ -3291,8 +3288,8 @@ class NoahCodeApp(App[None]):
                 short_usage = f"↑{prompt_tokens:,} ↓{completion_tokens:,} ${cost:.4f}"
                 cost_only = f"${cost:.4f}"
 
-        available = max(self.size.width - 6, 0)
-        is_narrow = self.size.width < 90
+        available = max(view_width - 6, 0)
+        is_narrow = view_width < 90
         candidates: list[Text] = []
         if ctx_span is not None and ctx_style is not None and full_usage:
             for extra in (full_usage, short_usage, cost_only):
@@ -3327,7 +3324,7 @@ class NoahCodeApp(App[None]):
                 hint_variants.append(" · ".join(hint_segments[:keep]))
             hint_variants.append("")
 
-        chosen_hint = hint
+        chosen_hint = next((h for h in hint_variants if cell_len(h) <= available), hint)
         telemetry_renderable: Text | None = None
         gap = 0
         min_gap = 2 if is_narrow else 3
@@ -3338,15 +3335,15 @@ class NoahCodeApp(App[None]):
             else candidates
         )
         for cand in primary_cands:
-            if available - len(hint) - cand.cell_len >= min_gap:
+            if available - cell_len(hint) - cand.cell_len >= min_gap:
                 telemetry_renderable = cand
-                gap = available - len(hint) - cand.cell_len
+                gap = available - cell_len(hint) - cand.cell_len
                 chosen_hint = hint
                 break
         if telemetry_renderable is None and is_narrow and primary_cands:
             for h_variant in hint_variants[1:]:
                 for cand in primary_cands:
-                    cand_gap = available - len(h_variant) - cand.cell_len
+                    cand_gap = available - cell_len(h_variant) - cand.cell_len
                     if cand_gap >= min_gap:
                         chosen_hint = h_variant
                         telemetry_renderable = cand
@@ -3357,7 +3354,7 @@ class NoahCodeApp(App[None]):
         if telemetry_renderable is None and candidates:
             for h_variant in hint_variants if is_narrow else (hint,):
                 for cand in candidates:
-                    cand_gap = available - len(h_variant) - cand.cell_len
+                    cand_gap = available - cell_len(h_variant) - cand.cell_len
                     if cand_gap >= min_gap:
                         chosen_hint = h_variant
                         telemetry_renderable = cand
@@ -3368,6 +3365,9 @@ class NoahCodeApp(App[None]):
 
         actions = {
             "Enter send": "submit", "Enter queue": "submit",
+            "Enter run": f"select_suggestion({self._suggestion_index})",
+            "Enter insert": "edit_suggestion", "Tab edit": "edit_suggestion",
+            "Esc close": "close_suggestions",
             "/ commands": "palette", "Ctrl+P commands": "palette",
             "Ctrl+D review": "review_changes", "F1 help": "show_help",
             "F5 queue": "queue_manager", "F5 manage": "queue_manager",
@@ -3375,7 +3375,7 @@ class NoahCodeApp(App[None]):
             "F8 hide": "toggle_context_rail", "F2 history": "activity_history",
             "Ctrl+T resize": "toggle_activity_output", "Tab next pane": "focus_next",
             "Alt+Enter expand": "expand_composer",
-            "F9 team": "team_setup",
+            "F9 team": "team_setup", "Ctrl+B mode": "toggle_mode",
         }
         content = Text(style=palette.muted)
         sep_style = Style(color=palette.muted, dim=True)
@@ -3652,6 +3652,7 @@ class NoahCodeApp(App[None]):
             for item in (work.get("jobs", []) if isinstance(work, dict) else [])
             if item.get("state") in {"running", "stopping"}
         ]
+        self._rail_has_work = bool(todos or plan_text or sidebar_agents or jobs)
         if sidebar_agents:
             text.append("\n\nAgents\n", style=f"bold {palette.accent}")
             running_cnt = sum(
@@ -3734,8 +3735,13 @@ class NoahCodeApp(App[None]):
                 ),
             )
         text.append(
-            "\n\nF7 context · F8 hide sidebar",
-            style=Style(color=palette.muted),
+            "\n\nF7 context",
+            style=Style(color=palette.muted, meta={"@click": "app.context_visibility"}),
+        )
+        text.append(" · ", style=palette.muted)
+        text.append(
+            "F8 hide",
+            style=Style(color=palette.muted, meta={"@click": "app.toggle_context_rail"}),
         )
         return text
 
@@ -3885,8 +3891,11 @@ class NoahCodeApp(App[None]):
         """Swap the centered launch state for the conversation exactly once."""
 
         with contextlib.suppress(Exception):
-            self.query_one("#welcome", Static).styles.display = "none"
-            self.query_one("#conversation", RichLog).styles.display = "block"
+            welcome = self.query_one("#welcome", Static)
+            if welcome.display:
+                welcome.display = False
+                self.query_one("#conversation", RichLog).display = True
+                self._sync_sidebar()
 
     def _rerender_transcript(self) -> None:
         log = self.query_one("#conversation", SelectableRichLog)
@@ -4434,10 +4443,9 @@ class NoahCodeApp(App[None]):
         live = self.query_one("#live-activity", Vertical)
         if live.styles.display != "block":
             live.styles.display = "block"
-            live.styles.height = 6
         stream = str(event.meta.get("stream", "stdout"))
         record.append(event.text, self.host.config.max_output_chars)
-        self._activity_title_signature = None
+        self._resize_activity_output()
         self._working_status_signature = None
         self._update_activity_title()
         self._update_working_status()
@@ -4470,17 +4478,11 @@ class NoahCodeApp(App[None]):
             color = self.theme_palette.error if stream == "stderr" else self.theme_palette.text
             chunk = "".join(fragments)
             new_lines += chunk.count("\n") + (0 if chunk.endswith("\n") else 1)
-            log.write(Text(chunk, style=color), scroll_end=follow)
+            # RichLog already ends each write with a line break.
+            log.write(Text(chunk.removesuffix("\n"), style=color), scroll_end=follow)
         if not follow:
             self._activity_unread_lines += new_lines
             self._update_activity_title()
-        if self._active_activity_id and self._active_activity_id in self._activities:
-            live = self.query_one_optional("#live-activity", Vertical)
-            if live is not None:
-                lines = self._activities[self._active_activity_id].line_count
-                live.styles.height = (
-                    min(max(lines + 3, 6), 12) if self._activity_expanded else 6
-                )
 
     def _finish_activity(self, event: HostEvent) -> None:
         activity_id = self._activity_id(event)
@@ -4914,10 +4916,11 @@ class NoahCodeApp(App[None]):
             widget.styles.display = "none"
             self.update_chrome()
             return
-        # The panel's border and vertical padding leave room for a heading plus
-        # five rows (three in compact mode). Keep the paging window within that
-        # visible area so the active row can never move into clipped content.
-        window_size = 3 if self.screen.has_class("compact") else 5
+        # Reserve space for the menu heading, composer, footer and some transcript.
+        window_size = min(
+            3 if self.screen.has_class("compact") else 5,
+            max(1, self.size.height - self._composer_rows - 6),
+        )
         widget.update(command_menu_renderable(
             self._suggestion_matches,
             self._suggestion_index,
@@ -4925,12 +4928,22 @@ class NoahCodeApp(App[None]):
             window_size=window_size,
             palette=self.theme_palette,
             query=self._active_suggestion_query,
-            show_category_pills=True,
+            show_category_pills=not self._suggestion_matches[0].invocation.startswith("/"),
         ))
         widget.styles.display = "block"
-        self._update_context_hint(
-            "↑/↓ choose · Enter/click run · Tab edit · Esc close"
-        )
+        self._update_context_hint(self._suggestion_hint())
+
+    def _suggestion_hint(self) -> str:
+        invocation = self._suggestion_matches[self._suggestion_index].invocation
+        if _runs_on_selection(invocation):
+            return "Enter run · Esc close · ↑/↓ choose · Tab edit"
+        return "Enter insert · Esc close · ↑/↓ choose"
+
+    def action_edit_suggestion(self) -> None:
+        self.accept_suggestion()
+
+    def action_close_suggestions(self) -> None:
+        self.close_suggestions()
 
     def move_suggestion(self, delta: int) -> None:
         if not self._suggestion_matches:
@@ -4979,11 +4992,7 @@ class NoahCodeApp(App[None]):
 
     def _submit_command_choice(self, invocation: str) -> None:
         """Run chosen commands; leave mentions and required arguments editable."""
-        if (
-            invocation.startswith("/")
-            and not invocation.endswith(" ")
-            and _command_insertion(invocation).strip() != "/attach"
-        ):
+        if _runs_on_selection(invocation):
             self.action_submit()
 
     def close_suggestions(self) -> None:
@@ -6147,6 +6156,8 @@ class NoahCodeApp(App[None]):
     async def action_providers(self) -> None:
         """Open searchable, secret-free model-provider setup."""
 
+        from noah_code.providers import provider_status
+
         if not await self._ensure_permission_mode():
             return
         try:
@@ -6157,10 +6168,7 @@ class NoahCodeApp(App[None]):
                 key=lambda info: (not info.active, not info.configured, info.label.lower()),
             )
             for info in ordered_infos:
-                state = (
-                    "active" if info.active else "ready" if info.configured
-                    else "sign-in needed" if info.key == "codex" else "key missing"
-                )
+                state = provider_status(info)
                 rows.append(
                     (
                         f"provider:{info.key}",
@@ -6185,6 +6193,9 @@ class NoahCodeApp(App[None]):
             if not choice:
                 return
             provider = choice.removeprefix("provider:")
+            if provider == "antigravity":
+                await self._select_google_account(infos)
+                return
             if provider == "custom":
                 alias = await self.push_screen_wait(
                     TextPromptModal(
@@ -6612,6 +6623,12 @@ class NoahCodeApp(App[None]):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(save_user_recent_models, self.host.config.ui.recent_models)
 
+    async def _select_google_account(self, infos: list[Any]) -> bool:
+        return await self._apply_quick_model_entry(
+            ModelPickerEntry(model_id="auto", provider="antigravity", display_name="Google AI Account"),
+            infos,
+        )
+
     async def _apply_quick_model_entry(
         self,
         entry: ModelPickerEntry,
@@ -6632,6 +6649,19 @@ class NoahCodeApp(App[None]):
             else (entry.configured or _credentials_ready(preset))
         )
         credential_result = None
+        if entry.provider == "antigravity":
+            if not is_configured:
+                self._show_notice("Install Antigravity CLI, then run agy acp --login", kind="error")
+                return False
+            if not await self.push_screen_wait(
+                ConfirmationModal(
+                    "Use Google AI Account?",
+                    "Antigravity runs in this workspace with its own tools and permissions. "
+                    "Sign in first with agy acp --login. This saves antigravity/auto as your default.",
+                    "Use Antigravity",
+                )
+            ):
+                return False
         if entry.provider == "codex" and not is_configured and not await self.push_screen_wait(
             CodexLoginScreen(self.host)
         ):
@@ -6699,6 +6729,17 @@ class NoahCodeApp(App[None]):
                 tag="Sign in with ChatGPT · no API key needed",
                 configured=codex_ready,
                 active=active_raw in {"codex/gpt-5.3-codex", "codex:gpt-5.3-codex"},
+                section="Configured/Local",
+                local=True,
+            ),
+            ModelPickerEntry(
+                model_id="auto",
+                provider="antigravity",
+                provider_label="Google AI Account",
+                display_name="Google AI Account (Antigravity)",
+                tag="Gemini · Antigravity CLI via ACP · agy acp --login",
+                configured="antigravity" in (configured_providers or set()),
+                active=active_raw == "antigravity/auto",
                 section="Configured/Local",
                 local=True,
             ),
@@ -6773,7 +6814,7 @@ class NoahCodeApp(App[None]):
     async def _run_provider_model_wizard(self, infos: list[Any] | None = None) -> bool:
         """Full provider, API-key/Codex login, model, and reasoning wizard."""
 
-        from noah_code.providers import provider_preset
+        from noah_code.providers import provider_preset, provider_status
 
         if infos is None:
             infos = list(await asyncio.to_thread(self.host.list_provider_infos))
@@ -6781,7 +6822,7 @@ class NoahCodeApp(App[None]):
             info
             for info in infos
             if info.key not in {"azure", "bedrock"}
-            and (provider_preset(info.key).api_key_env is not None or info.key in {"codex", "ollama"})
+            and (provider_preset(info.key).api_key_env is not None or info.key in {"codex", "ollama", "antigravity"})
         ]
         ordered_infos = sorted(
             quick_infos,
@@ -6789,10 +6830,7 @@ class NoahCodeApp(App[None]):
         )
         rows = []
         for info in ordered_infos:
-            state = (
-                "active" if info.active else "ready" if info.configured
-                else "sign-in needed" if info.key == "codex" else "key needed"
-            )
+            state = provider_status(info)
             rows.append(
                 (
                     f"provider:{info.key}",
@@ -6830,6 +6868,8 @@ class NoahCodeApp(App[None]):
             return False
 
         provider = choice.removeprefix("provider:")
+        if provider == "antigravity":
+            return await self._select_google_account(infos)
         info = next(item for item in infos if item.key == provider)
         preset = provider_preset(provider)
         credential_result = None
@@ -8392,20 +8432,11 @@ class NoahCodeApp(App[None]):
         if not activity_id or activity_id not in self._activities:
             return
         live = self.query_one("#live-activity", Vertical)
-        record = self._activities[activity_id]
-        if live.styles.display != "block":
-            live.styles.display = "block"
-            live.styles.height = (
-                min(max(record.line_count + 3, 6), 12) if self._activity_expanded else 6
-            )
-            self._activity_title_signature = None
-            self._update_activity_title()
-            return
-        self._activity_expanded = not self._activity_expanded
-        live.styles.height = (
-            min(max(record.line_count + 3, 6), 12) if self._activity_expanded else 6
-        )
-        self._activity_title_signature = None
+        if live.display:
+            self._activity_expanded = not self._activity_expanded
+        else:
+            live.display = True
+        self._resize_activity_output()
         self._update_activity_title()
 
     def action_recall_queued_prompt(self) -> None:

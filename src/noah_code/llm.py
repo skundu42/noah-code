@@ -128,6 +128,13 @@ def get_llm_client(name: str, **overrides: Any) -> Any:
     placeholder so LiteLLM never consults the OpenAI environment fallback.
     """
 
+    if name.startswith("antigravity/"):
+        from noah_code.antigravity import ROUTE, AntigravitySession
+
+        if name != ROUTE:
+            raise ValueError(f"Use {ROUTE} and choose your model in Antigravity CLI")
+        return AntigravitySession()
+
     if name.startswith("codex/"):
         from noah_code.codex_client import CodexClient
 
@@ -180,6 +187,18 @@ def get_llm_client(name: str, **overrides: Any) -> Any:
         and capabilities.client_type == "responses"
     ):
         overrides["client_type"] = "responses"
+
+    if not capabilities.supports_sampling:
+        for parameter in ("temperature", "top_p", "seed", "top_k", "logprobs", "top_logprobs"):
+            overrides.pop(parameter, None)
+
+    # NOOA defaults to text-only. Respect explicit alias restrictions and avoid
+    # inferring media support for custom endpoints from a similar model name.
+    if not has_custom_base and not config and "media_inputs" not in overrides:
+        from noah_code.model_catalog import known_context_window
+
+        if capabilities.media_inputs and known_context_window(effective_model):
+            overrides["media_inputs"] = list(capabilities.media_inputs)
 
     if "reasoning_effort" in overrides:
         raw_effort = overrides.pop("reasoning_effort")

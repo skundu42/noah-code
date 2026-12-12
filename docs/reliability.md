@@ -53,8 +53,10 @@ waiting for user input stays paused; the next user message continues that run in
 new one. Completed, failed, cancelled, and explicitly rejected work is never auto-resumed.
 
 When an agent returns `WAIT`, Noah requires at least one live managed job. The host sleeps without
-spending model calls, wakes when a job reaches a terminal state or steering arrives, injects a
-fresh process-status snapshot, and continues the same journaled turn.
+spending model calls and wakes when a job reaches a terminal state or steering arrives. On a
+job wakeup, Noah refreshes workspace context and sends changed status to the model. Running
+jobs take priority over older finished jobs. Use `self.processes.status()` for durations and
+the complete list.
 
 ## File and external-effect safety
 
@@ -201,8 +203,10 @@ the check records show the evidence available for its changes.
 
 When the workspace changes during a CodeAct execution, Noah defers `DONE` if the latest observed
 attempt for any command/directory in that execution is failed, stale, incomplete, running, or
-unknown. It asks the model to repair and rerun the check within the existing iteration and budget
-limits, or return `NEED_INPUT` with the blocker. Read-only investigations may report failures and
+unknown. A `WAIT` and its in-process continuation share the original workspace fingerprint
+and check history, including checks that finish during the pause. Noah asks the model to repair
+and rerun the check within the existing iteration and budget limits, or return `NEED_INPUT`
+with the blocker. Read-only investigations may report failures and
 finish, including read-only children sharing a parent's failed checks. Simple edits with no
 recorded checks are not blocked. This guard does not invent tests or
 guarantee task correctness. Common test commands, including `python -m unittest`, are recorded.

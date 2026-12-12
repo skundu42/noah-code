@@ -1910,7 +1910,7 @@ async def _run_subagent_in_context(
                     guard.enforce()
                 raise
             wake.clear()
-            child.inject_status_snapshot(force=True)
+            await child.refresh_turn_context()
             nooa_compat.queue_system_message(
                 child,
                 "A background process changed state. Inspect its status and logs, "

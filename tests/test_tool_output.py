@@ -211,3 +211,12 @@ def test_bound_truncation_preserves_verbatim_head_and_tail(tmp_path: Path) -> No
     assert bounded.text.startswith(lines[0])
     assert bounded.text.endswith(lines[-1])
     assert f"[{200 - 4 - 3} lines omitted" in bounded.text
+
+
+def test_output_reads_bound_single_long_lines_and_preserve_range(tmp_path: Path, monkeypatch):
+    store = ToolOutputStore(tmp_path / "outputs")
+    output_id = store.store("a" * 150_000 + "\n" + "b" * 150_000 + "\nlast\n")
+    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: pytest.fail("unbounded read"))
+    assert store.read(output_id, max_chars=4).startswith("aaaa\n...[output slice truncated")
+    assert store.read(output_id, (2, 3), max_chars=4).startswith("bbbb\n...[output slice truncated")
+    assert store.read(output_id, (3, 3), max_chars=5) == "last\n"

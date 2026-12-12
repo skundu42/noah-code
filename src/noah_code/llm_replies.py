@@ -15,6 +15,7 @@ from nooa.llm_types import AssistantReasoning, AssistantText, LLMResponse, ToolC
 from nooa.unifiedllm.unifiedllm import UnifiedLLM
 
 from noah_code import nooa_compat
+from noah_code.tool_contracts import INTERACTION_PATHS
 
 _RECOVERY_HEADER = "[Noah host recovery notice; not model output]"
 
@@ -28,6 +29,8 @@ _AGENT_SKILL_ROOTS: frozenset[str] = frozenset(
         "proc",
         "processes",
         "lsp",
+        "browse",
+        "computer",
         "web",
         "task",
         "tools",
@@ -98,6 +101,7 @@ _KNOWN_NESTED_SKILL_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("media", "pending"),
         ("ask", "question"),
         ("ask", "questions"),
+        *INTERACTION_PATHS,
         ("web", "fetch"),
         ("web", "search"),
         ("task", "list"),
@@ -325,6 +329,8 @@ def _format_kwargs(kwargs: Mapping[str, Any]) -> str | None:
 
 
 def _render_result_printer(path: tuple[str, ...], call_expr: str) -> str:
+    if path in {("browse", "screenshot"), ("computer", "screenshot")}:
+        return f"show({call_expr})"
     if path == ("message",):
         return call_expr
     if path == ("ws", "read"):
@@ -708,7 +714,8 @@ def translate_tool_call_to_python(
         query = _first_str(args, "query", "q")
         if not query:
             return None
-        kw = _format_kwargs({"query": query})
+        options = {k: args[k] for k in ("limit", "source") if k in args}
+        kw = _format_kwargs({"query": query, **options})
         return (
             _render_result_printer(("web", "search"), f"await self.web.search({kw})") if kw else None
         )

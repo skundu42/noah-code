@@ -24,6 +24,8 @@ class PermissionCategory(StrEnum):
     SKILL = "skill"
     MCP = "mcp"
     LSP = "lsp"
+    COMPUTER = "computer"
+    ANTIGRAVITY = "antigravity"
     WEBFETCH = "webfetch"
     WEBSEARCH = "websearch"
     QUESTION = "question"
@@ -335,6 +337,32 @@ class PermissionEngine:
         return replace(decision, tool=tool) if tool else decision
 
     def _decide(self, category: str, target: str) -> PermissionDecision:
+        if category in {PermissionCategory.COMPUTER, PermissionCategory.ANTIGRAVITY}:
+            # Actions outside the native tool broker must never inherit
+            # automatic approval, wildcard allows or remembered session grants.
+            denied = next(
+                (
+                    rule
+                    for rule in [*self.rules, *self._session_rules]
+                    if rule.action == "deny" and _match_rule(rule, category, target)
+                ),
+                None,
+            )
+            blocked = self.mode == "plan" or denied is not None
+            scope = "Antigravity tool" if category == "antigravity" else "Desktop access"
+            return PermissionDecision(
+                category=category,
+                target=target,
+                action="deny" if blocked else "ask",
+                matching_rule=denied,
+                reason=(
+                    f"{scope} blocked by mode or policy" if blocked
+                    else "Antigravity requests one-time approval" if category == "antigravity"
+                    else "This action affects the host desktop and requires one-time approval"
+                ),
+                remember_pattern="",
+                elevated_floor=True,
+            )
         if self.yolo:
             return PermissionDecision(
                 category=category,

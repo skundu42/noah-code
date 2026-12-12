@@ -1,0 +1,219 @@
+.evaluation {
+  --opencode: #72c9dd;
+  padding-bottom: 80px;
+}
+
+[data-theme="noah-ocean"] .evaluation { --opencode: #b5afff; }
+[data-theme="daylight"] .evaluation { --opencode: #08736a; }
+
+.evaluation .container { max-width: 1010px; }
+.eval-intro {
+  position: relative;
+  isolation: isolate;
+  padding: 60px 0 50px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.eval-intro::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: url("./assets/nightscape.png") right -44px / clamp(1000px, 100%, 1490px) auto no-repeat;
+  image-rendering: pixelated;
+  mask-image: linear-gradient(to right, transparent 42%, black 85%);
+}
+.eval-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--font-mono);
+  font-size: .83rem;
+  color: var(--nc-accent);
+}
+.eval-meta time {
+  border-right: 1px solid var(--border-strong);
+  padding-right: 14px;
+}
+.evaluation h1 {
+  margin: 16px 0;
+  font-size: clamp(2.6rem, 4.3vw, 3.75rem);
+  font-weight: 610;
+  letter-spacing: -.05em;
+  line-height: 1.12;
+}
+.evaluation h1 span { font-weight: 430; color: var(--nc-muted); }
+.evaluation p {
+  max-width: 72ch;
+  font-size: 1rem;
+  margin: 0;
+  color: var(--text-secondary);
+}
+.eval-intro p {
+  max-width: min(59ch, 70%);
+  font-size: 1.06rem;
+}
+.results { padding-top: 40px; }
+.results-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.evaluation h2 {
+  margin: 0;
+  font-size: clamp(1.5rem, 2.2vw, 2rem);
+  font-weight: 570;
+  letter-spacing: -.04em;
+  line-height: 1.25;
+}
+.round-picker {
+  display: flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 4px;
+  margin: 0;
+  gap: 4px;
+}
+.round-picker span {
+  display: block;
+  padding: 6px 16px;
+  font-size: .89rem;
+  font-weight: 550;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.round-picker span:hover { color: var(--text-primary); }
+.round-picker :checked + span { color: var(--nc-accent); background: var(--accent-soft); }
+.round-picker :focus-visible + span { outline: 2px solid var(--nc-accent); }
+
+/* Each report remains readable without scripting. */
+.results:has([value="6"]:checked) #round-5,
+.results:has([value="5"]:checked) #round-6 { display: none; }
+
+.evaluation .builds {
+  font-size: .92rem;
+  margin: 6px 0 24px;
+}
+.builds code { padding: 1px 5px; }
+.builds a:hover code { border-color: var(--nc-accent); }
+.scoreboard {
+  background: var(--nc-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.evaluation table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: .95rem;
+  text-align: left;
+}
+.evaluation th { font-weight: 500; }
+.evaluation td {
+  font: .92rem/1.5 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.evaluation :is(th, td) { padding: 13px 24px; }
+.evaluation tbody tr { border-top: 1px solid var(--border-subtle); }
+.evaluation tbody th { color: var(--text-secondary); }
+.evaluation tr > :first-child { width: 26%; }
+.evaluation tr > :nth-child(2) { --series: var(--nc-accent); }
+.evaluation tr > :nth-child(3) { --series: var(--opencode); }
+.scoreboard thead { background: var(--bg-surface); }
+.evaluation thead th { font-weight: 600; }
+.evaluation thead th:not(:first-child)::before {
+  content: "";
+  display: inline-block;
+  width: .62em;
+  height: .62em;
+  margin-right: .55em;
+  border-radius: 2px;
+  background: var(--series);
+}
+.scoreboard tbody tr:first-child td {
+  font-weight: 600;
+  color: var(--series);
+}
+.bar {
+  display: block;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--series) var(--width), var(--bg-raised) var(--width));
+}
+.evaluation sup { color: var(--opencode); line-height: 0; }
+.evaluation .usage-note {
+  margin-top: 14px;
+  font-size: .86rem;
+  color: var(--nc-muted);
+  max-width: 98ch;
+}
+.round h2 { margin: 56px 0 10px; }
+.evaluation .task-table { margin-top: 18px; }
+.task-table small {
+  display: block;
+  font: .84rem/1.45 var(--font-sans);
+  color: var(--nc-muted);
+  margin-top: 3px;
+}
+.method {
+  border-top: 1px solid var(--border-strong);
+  padding-top: 42px;
+  margin-top: 38px;
+}
+.method p { margin-top: 14px; }
+.method dl {
+  display: grid;
+  grid-template-columns: 26% 1fr;
+  margin: 28px 0;
+  row-gap: 16px;
+}
+.method dt { font-weight: 550; }
+.method dd {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.method code { font-size: .91em; }
+.sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  font-size: .94rem;
+  color: var(--nc-accent);
+}
+.sources a:hover { text-decoration: underline; text-underline-offset: 4px; }
+
+@media (max-width: 820px) {
+  .eval-intro::before { opacity: .55; mask-image: linear-gradient(to right, transparent 58%, black); }
+  .evaluation :is(th, td) { padding: 12px 14px; }
+  .evaluation tr > :first-child { width: 30%; }
+}
+
+@media (max-width: 620px) {
+  .eval-intro { padding: 36px 0 32px; }
+  .eval-intro::before {
+    background-size: 540px auto;
+    background-position: right -40px top -14px;
+    mask-image: linear-gradient(to right, transparent 52%, black), linear-gradient(black 38%, transparent 75%);
+    mask-composite: intersect;
+  }
+  .eval-meta { font-size: .75rem; gap: 10px; }
+  .eval-meta time { padding-right: 10px; }
+  .evaluation h1 { max-width: 8em; }
+  .eval-intro p { max-width: none; font-size: 1rem; }
+  .results { padding-top: 28px; }
+  .evaluation .builds { font-size: .85rem; margin: 12px 0 20px; }
+  .round-picker span { padding: 7px 9px; font-size: .8rem; }
+  .evaluation :is(th, td) { padding: 11px 6px; font-size: clamp(.69rem, 3.2vw, .86rem); }
+  .evaluation tr > :first-child { width: 31%; padding-left: 10px; }
+  .evaluation thead th:not(:first-child)::before { margin-right: .3em; }
+  .task-table small { font-size: .76rem; }
+  .method dl { grid-template-columns: 1fr; gap: 5px; }
+  .method dd { margin-bottom: 12px; }
+  .round h2 { margin-top: 36px; }
+  .evaluation { padding-bottom: 48px; }
+}

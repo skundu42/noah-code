@@ -509,3 +509,13 @@ async def test_conversational_wrapper_preserves_length_for_native_codeact_contin
     assert model.call_count == 2
     feedbacks = [ev for ev in events if isinstance(ev, Feedback)]
     assert any(LENGTH_CONTINUATION_NUDGE in str(ev.content) for ev in feedbacks)
+
+
+def test_web_and_visual_tool_arguments_survive_translation():
+    from noah_code.llm_replies import translate_tool_call_to_python
+
+    code = translate_tool_call_to_python("web_search", {"q": "asyncio", "source": "issues", "limit": 2})
+    assert code and "source=" in code and "issues" in code and "limit=2" in code
+    for group in ("browse", "computer"):
+        code = translate_tool_call_to_python(f"{group}.screenshot", {})
+        assert code == f"show(await self.{group}.screenshot())"

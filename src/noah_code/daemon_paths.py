@@ -45,6 +45,7 @@ TRANSIENT_DAEMON_ENV_KEYS: frozenset[str] = frozenset(
         "NOAH_CODE_YOLO",
         "NOAH_LOCAL",
         "NOAH_CODE_LOCAL",
+        "NOAH_CODE_COMPUTER",
         "NOAH_CODE_UNSAFE_INPROCESS",
     }
 )

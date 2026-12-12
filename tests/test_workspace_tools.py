@@ -1934,3 +1934,93 @@ async def test_post_edit_lsp_prioritizes_new_errors_avoids_stalls_and_stays_clea
         assert "Diagnostics:" not in patch_res
     finally:
         await ws_slow.close()
+
+
+async def test_inspect_treats_a_single_string_as_one_target(tmp_path: Path) -> None:
+    (tmp_path / "parser.py").write_text("needle = 1\n")
+    ws = _make_ws(tmp_path)
+    try:
+        result = await ws.inspect(files="parser.py", searches="needle")
+        assert result.count("## file:") == result.count("## search:") == 1
+        assert "## file: parser.py" in result and "## search: needle" in result
+        assert "error:" not in result
+    finally:
+        await ws.close()
+
+
+async def test_read_fingerprint_uses_the_bytes_returned_to_the_agent(tmp_path: Path, monkeypatch):
+    target = tmp_path / "notes.txt"
+    target.write_bytes(b"one\r\ntwo\r\n")
+    original = Path.read_bytes
+    ws = _make_ws(tmp_path)
+
+    def read_then_change(path):
+        data = original(path)
+        if path == target:
+            target.write_bytes(b"one\r\nchanged\r\n")
+        return data
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", read_then_change)
+            anchor = await ws.read("notes.txt")
+        assert anchor.text == "one\ntwo\n"
+        with pytest.raises(ValueError, match="changed since read"):
+            await ws.replace(anchor, "replacement")
+        assert target.read_bytes() == b"one\r\nchanged\r\n"
+    finally:
+        await ws.close()
+
+
+async def test_list_exact_limit_and_filter_before_resolving_files(tmp_path: Path, monkeypatch):
+    for name in ("first.py", "second.py", "other.txt"):
+        (tmp_path / name).touch()
+    ws = _make_ws(tmp_path)
+    ws._max_file_results = 2
+    original = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        assert path != tmp_path / "other.txt"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    try:
+        assert await ws.list_files("**/*.py") == ["first.py", "second.py"]
+    finally:
+        await ws.close()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_search_distinguishes_numeric_filenames_context_and_final_line(
+    tmp_path: Path, monkeypatch, fallback: bool,
+):
+    if fallback:
+        monkeypatch.setattr("noah_code.tools.workspace_tools._find_rg_executable", lambda: None)
+    path = tmp_path / "file:9:name.txt"
+    path.write_text("context:2:example\nneedle")
+    (tmp_path / "credentials.json").write_text("hidden:2:value\nneedle\n")
+    ws = _make_ws(tmp_path)
+    try:
+        result = await ws.search("needle", context_lines=1)
+        assert "hidden" not in result.stdout and "credentials.json" not in result.stdout
+        assert "context:2:example" in result.stdout
+        assert len(result) == 1
+        assert (result[0].file, result[0].lineno, result[0].text) == (str(path), 2, "needle")
+        await ws.replace(result[0], "updated")
+        assert path.read_text() == "context:2:example\nupdated"
+    finally:
+        await ws.close()
+
+
+async def test_ripgrep_never_turns_an_unseen_change_into_an_edit_anchor(tmp_path: Path):
+    path = tmp_path / "a.txt"
+    path.write_text("user edit\n")
+    ws = _make_ws(tmp_path)
+    try:
+        stdout, anchors = ws._parse_rg_output(
+            tmp_path, b"a.txt\x001:old contents\n", files_only=False, context_lines=0
+        )
+        assert stdout == "a.txt:1:old contents"
+        assert not anchors
+    finally:
+        await ws.close()

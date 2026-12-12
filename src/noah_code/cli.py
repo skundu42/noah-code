@@ -76,7 +76,13 @@ def _env_flag(name: str) -> bool:
 
 
 def _local_mode_requested(local_mode: bool) -> bool:
-    return bool(local_mode) or _env_flag("NOAH_LOCAL") or _env_flag("NOAH_CODE_LOCAL")
+    # Desktop access belongs to this invocation, never a shared daemon.
+    return (
+        bool(local_mode)
+        or _env_flag("NOAH_LOCAL")
+        or _env_flag("NOAH_CODE_LOCAL")
+        or os.environ.get("NOAH_CODE_COMPUTER") == "1"
+    )
 
 
 def _is_agent_host_monkeypatched() -> bool:
@@ -228,6 +234,7 @@ async def _configure_first_run_model_async(model_override: str | None) -> str | 
         "  codex · Connect your Codex account in the browser; no API key needed.",
         err=True,
     )
+    click.echo("  antigravity · Google AI Account via Antigravity CLI (ACP).", err=True)
     click.echo(
         "Enter codex to connect, a LiteLLM model name, or a configured NOOA model alias. "
         "Repository config, environment variables, and --model can override it later.",
@@ -246,6 +253,15 @@ async def _configure_first_run_model_async(model_override: str | None) -> str | 
     while True:
         selected = click.prompt("Default model", default=suggested, show_default=True).strip()
         try:
+            if selected in {"antigravity", "antigravity/auto"}:
+                from noah_code.antigravity import login
+
+                try:
+                    login()
+                except (RuntimeError, OSError) as exc:
+                    click.echo(str(exc), err=True)
+                    continue
+                selected = "antigravity/auto"
             if selected == "codex" or selected.startswith("codex/"):
                 selected = await _select_codex_model(None if selected == "codex" else selected)
             path = _cli_dep("save_user_default_model")(selected)
@@ -1371,18 +1387,27 @@ async def _select_codex_model(model: str | None = None, *, device_code: bool = F
 
 
 @providers_group.command("login")
-@click.argument("provider", type=click.Choice(["codex"]))
+@click.argument("provider", type=click.Choice(["codex", "antigravity"]))
 @click.option("--device-code", is_flag=True, help="Use a one-time code for headless sign-in")
 @click.option("--model", default=None, help="Codex model to save as the default; prompts if omitted")
 def providers_login(provider: str, device_code: bool, model: str | None) -> None:
-    """Connect a Codex account and save an account model as the default."""
+    """Connect a ChatGPT or Google AI account and save the default route."""
     import asyncio
 
     from noah_code.config import ConfigError
     from noah_code.redaction import safe_error_message
 
     try:
-        selected = asyncio.run(_select_codex_model(model, device_code=device_code))
+        if provider == "antigravity":
+            from noah_code.antigravity import login
+            from noah_code.providers import resolve_provider_model
+
+            if device_code:
+                raise ValueError("--device-code is only supported for Codex")
+            selected = resolve_provider_model(provider, model or "auto")
+            login()
+        else:
+            selected = asyncio.run(_select_codex_model(model, device_code=device_code))
         path = _cli_dep("save_user_default_model")(selected)
     except ConfigError as exc:
         click.echo(f"error: {safe_error_message(exc)}", err=True)
@@ -1398,6 +1423,7 @@ def providers_login(provider: str, device_code: bool, model: str | None) -> None
     type=click.Choice(
         [
             "codex",
+            "antigravity",
             "openai",
             "anthropic",
             "openrouter",
@@ -1486,7 +1512,9 @@ def providers_add(
                 asyncio.run(_connect_codex_account())
             click.echo(f"provider: {preset.label}")
             click.echo(f"model: {selected_model}")
-            if provider == "codex":
+            if provider == "antigravity":
+                click.echo("credentials: sign in with agy acp --login")
+            elif provider == "codex":
                 click.echo("credentials: Codex account sign-in; no API key required")
             else:
                 groups = [" + ".join(group) for group in preset.credential_groups]

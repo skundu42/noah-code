@@ -7,7 +7,6 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 
 _OUTPUT_ID = re.compile(r"[0-9a-f]{20}")
@@ -90,20 +89,29 @@ class ToolOutputStore:
         path = self._path(output_id)
         if not path.is_file():
             raise FileNotFoundError(f"managed tool output not found or expired: {output_id}")
+        if max_chars < 0:
+            raise ValueError("max_chars must be non-negative")
         if lines is None:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            return self._cap_slice(text, max_chars=max_chars)
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                return self._cap_slice(stream.read(max_chars + 1), max_chars=max_chars)
         start, end = lines
         if start < 1 or end < start:
             raise ValueError("lines must be a 1-indexed inclusive (start, end) range")
         chunks: list[str] = []
         used = 0
         with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in islice(stream, start - 1, end):
-                chunks.append(line)
-                used += len(line)
-                if used > max_chars:
+            # An entire minified bundle or build log may be one physical line.
+            lineno = 1
+            while lineno <= end and used <= max_chars:
+                size = min(65536, max_chars + 1 - used) if lineno >= start else 65536
+                chunk = stream.readline(size)
+                if not chunk:
                     break
+                if lineno >= start:
+                    chunks.append(chunk)
+                    used += len(chunk)
+                if chunk.endswith("\n"):
+                    lineno += 1
         return self._cap_slice("".join(chunks), max_chars=max_chars)
 
     @staticmethod

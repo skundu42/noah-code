@@ -760,3 +760,26 @@ async def test_terminal_run_routes_overflow_through_tool_output_store(tmp_path: 
     finally:
         await manager.close()
         await ws.close()
+
+
+async def test_summary_prioritizes_live_jobs_without_ticking_in_prompt(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+    active = BackgroundJob("live", "dev server", "serve", process=None)  # type: ignore[arg-type]
+    manager._jobs[active.id] = active
+    for index in range(6):
+        job = BackgroundJob(
+            f"done-{index}", "check", "test", process=None,  # type: ignore[arg-type]
+            state="completed", returncode=0, finished_at=float(index + 1),
+        )
+        manager._jobs[job.id] = job
+
+    summary = manager.summary()
+    assert "live [running]" in summary and "done-5" in summary
+    assert "done-0" not in summary
+    active.started_at -= 60
+    assert manager.summary() == summary
+    assert (await manager.status(active.id)).startswith("live [running] dev server · ")
+    active.state = "failed"
+    active.returncode = 1
+    active.finished_at = active.started_at + 60
+    assert "live [failed] dev server exit=1" in manager.summary()

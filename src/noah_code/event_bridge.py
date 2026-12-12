@@ -89,7 +89,7 @@ _PROCESS_CALL = re.compile(
     re.IGNORECASE,
 )
 _MCP_CALL = re.compile(
-    r"self\.(?!(?:ws|git|git_tools|github|lsp|web|ask|media|task|todos|processes|skills|"
+    r"self\.(?!(?:ws|git|git_tools|github|lsp|web|browse|computer|ask|media|task|todos|processes|skills|"
     r"plan|memory|tools|message|context|engine|v|approvals|journal)\.)(?P<server>[A-Za-z_][\w]*)\."
     r"(?P<tool>[A-Za-z_]\w*)\s*\(",
 )
@@ -115,6 +115,8 @@ _KNOWN_ROOTS = frozenset(
         "github",
         "lsp",
         "web",
+        "browse",
+        "computer",
         "ask",
         "media",
         "task",
@@ -213,6 +215,9 @@ def _collect_actions(code: str) -> list[tuple[int, str, str]]:
         add(match.start(), "Fetch", _format_url(match.group("url")))
     for match in _WEB_SEARCH.finditer(code):
         add(match.start(), "Search", _shorten(match.group("query"), 56))
+    for match in re.finditer(r"self\.(browse|computer)\.([a-z_]+)\s*\(", code):
+        label = "Browser" if match[1] == "browse" else "Computer"
+        add(match.start(), label, match[2].replace("_", " "))
     for match in _TASK_CALL.finditer(code):
         method = match.group("method").lower()
         raw_name = (match.group("name") or "").strip()

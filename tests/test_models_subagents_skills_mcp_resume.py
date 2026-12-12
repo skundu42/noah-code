@@ -243,7 +243,7 @@ def test_known_context_window_hydrates_new_models_in_get_llm_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-dummy")
-    assert known_context_window("openrouter/anthropic/claude-sonnet-5.5") == 200_000
+    assert known_context_window("openrouter/anthropic/claude-sonnet-5.5") == 1_000_000
     assert known_context_window("openai/gpt-6.1-terra-pro") == 1_050_000
     assert known_context_window("openrouter/openrouter/auto-code") == 2_000_000
 

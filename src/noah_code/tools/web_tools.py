@@ -761,8 +761,10 @@ class WebTools(Skill):
             for name, env_var in providers:
                 if name == preferred:
                     key = (os.environ.get(env_var) or "").strip()
-                    return (name, key) if key else None
-            return None
+                    if not key:
+                        raise RuntimeError(f"{name} search requires {env_var}")
+                    return name, key
+            raise ValueError("Choose ddg, tavily, brave or exa for NOAH_SEARCH_PROVIDER")
         for name, env_var in providers:
             key = (os.environ.get(env_var) or "").strip()
             if key:
@@ -868,17 +870,51 @@ class WebTools(Skill):
 
         raise ValueError(f"unsupported search provider: {provider}")
 
-    async def search(self, query: str) -> str:
-        """Search the public web and return titles, URLs, and snippets."""
+    def _github_search(self, query: str, source: str, limit: int) -> list[SearchHit]:
+        # Explicit source only. Do not forward API keys or follow redirects.
+        request = getattr(self._transport, "request", None)
+        if request is None:
+            raise RuntimeError("Search transport does not support GitHub")
+        _, raw = request(
+            "GET",
+            f"https://api.github.com/search/{source}?q={quote_plus(query)}&per_page={limit}",
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=self._timeout,
+            max_bytes=self._max_bytes,
+            follow_redirects=False,
+            raise_for_status=True,
+        )
+        return [
+            SearchHit(
+                title=str(item.get("title") or item.get("full_name") or ""),
+                url=str(item["html_url"]),
+                snippet=" ".join(str(item.get("body") or item.get("description") or "").split())[:280],
+            )
+            for item in json.loads(raw).get("items", [])
+            if isinstance(item, dict) and item.get("html_url")
+        ]
 
+    async def search(self, query: str, *, limit: int = 8, source: str = "web") -> str:
+        """Search the public web or GitHub (source="issues" or "repositories"). Return 1–8 hits."""
+
+        if source not in {"web", "issues", "repositories"}:
+            raise ValueError("source must be web, issues or repositories")
+
+        if type(limit) is not int or not 1 <= limit <= 8:
+            raise ValueError("search limit must be an integer from 1 to 8")
         cleaned = query.strip()
         if not cleaned:
             raise ValueError("search query is required")
         await self._approvals.require(
-            self._engine.decide(PermissionCategory.WEBSEARCH, cleaned, tool="web_search")
+            self._engine.decide(
+                PermissionCategory.WEBSEARCH, cleaned,
+                tool="web_search" if source == "web" else f"github_{source}_search",
+            )
         )
-        api_cfg = self._resolve_api_search_provider()
-        if api_cfg is not None:
+        api_cfg = self._resolve_api_search_provider() if source == "web" else None
+        if source != "web":
+            hits = await asyncio.to_thread(self._github_search, cleaned, source, limit)
+        elif api_cfg is not None:
             provider, api_key = api_cfg
             hits = await asyncio.to_thread(self._search_via_api, provider, api_key, cleaned)
         else:
@@ -889,6 +925,11 @@ class WebTools(Skill):
                 timeout=self._timeout,
                 max_bytes=self._max_bytes,
             )
+            if "/anomaly.js" in body or "anomaly-modal" in body:
+                raise RuntimeError(
+                    "DuckDuckGo requested human verification. Use a known URL with web.fetch, "
+                    "select a relevant GitHub source, or configure Tavily, Brave or Exa."
+                )
             parser = _SearchLinks()
             parser.feed(body)
             hits = parser.hits()
@@ -896,21 +937,26 @@ class WebTools(Skill):
         unique: list[SearchHit] = []
         seen: set[str] = set()
         for hit in hits:
-            if not hit.url or hit.url in seen:
+            try:
+                _require_http_url(hit.url)
+            except ValueError:
+                continue
+            if hit.url in seen:
                 continue
             seen.add(hit.url)
             unique.append(hit)
-            if len(unique) >= 8:
+            if len(unique) >= limit:
                 break
         if not unique:
             return f"No search results for {cleaned!r}."
-        lines = [f"Web search: {cleaned}", ""]
+        label = "Web" if source == "web" else f"GitHub {source}"
+        lines = [f"{label} search: {cleaned}", ""]
         for index, hit in enumerate(unique, start=1):
             entry = f"{index}. {hit.title or hit.url}\n   {hit.url}"
             if hit.snippet:
                 entry += f"\n   {hit.snippet}"
             lines.append(entry)
-        return "\n".join(lines)
+        return self._bound_fetch_text("\n".join(lines))
 
 
 def _retry_after_seconds(header: str | None) -> float:

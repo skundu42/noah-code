@@ -1,31 +1,30 @@
-# Noah Code — Official Landing Page (`website/`)
+# Noah Code website
 
-Zero-dependency, static developer landing page and interactive TUI cockpit simulator for **Noah Code v5.0** (`noah-code`).
+Static landing page and interactive terminal demo for Noah Code. The preview uses sample data. It never runs commands, edits a repository, or connects to a model provider.
 
-## Files
+## Local preview
 
-- `index.html` — Semantic HTML5 structure, inline SVG architecture diagrams and Lucide-style icons, ARIA tablists, and interactive Noah Code TUI simulator.
-- `styles.css` — Custom-property design system faithfully mapped from `src/noah_code/themes.py` (**Atom One Dark**, **Noah Ocean**, and WCAG AAA **Daylight**), fluid 12-column Bento layout, intraline diff styling, and `@media (prefers-reduced-motion: reduce)` support.
-- `app.js` — Vanilla JavaScript controller (zero build step, zero runtime dependencies) powering:
-  - Live bidirectional palette switching (`Atom One Dark`, `Noah Ocean`, `Daylight`) persisted in `localStorage`
-  - 1-click install command switcher (`install.sh`, `uv tool install --python 3.12 --no-build 'noah-code[mcp,tracing]'`, `pipx install noah-code`) with clipboard verification feedback
-  - 4-scenario interactive TUI Cockpit (`1`–`4` hotkeys or click):
-    1. **Multi-Agent Swarm (`task.orchestrate`)** with live inspectable subagent pills and context rail
-    2. **Intraline Diff Review (`Ctrl+D`)** with Split/Unified toggle (`S`), Stage Hunk (`G`), and Revert Hunk (`H`)
-    3. **Zero-Typing Model Picker (`Ctrl+L`)** with live search across curated 2025–2026 coding models & OpenRouter routes
-    4. **`/resume`, Claude Skills & 1-Click MCPs** with session previews and toggleable MCP server presets
-  - Filterable Keyboard & Slash Command Explorer
-
-## Local Preview
-
-No bundler or Node.js build step is required. Serve the folder with Python's built-in HTTP server:
+Run the following from the repository root, then open [localhost:8080](http://localhost:8080).
 
 ```bash
-python3 -m http.server 8080 --directory website
+python3 -m http.server 8080 --bind 127.0.0.1 --directory website
 ```
 
-Then open `http://localhost:8080` in any modern browser.
+Deploy the complete `website/` directory as a static root. No build step or external runtime dependencies are required. Keep the `assets/` directory with the page, including the Geist and Geist Mono font licenses.
 
-## Deployment
+## Evaluation results
 
-Deploy `website/` directly as a static root directory to GitHub Pages, Cloudflare Pages, Netlify, or S3/CloudFront with zero build command required.
+[The comparison page](evals.html) shows the two December 4, 2026 rounds from the [recorded evaluation](../docs/evaluation-results.md). It uses the published totals, which can differ slightly from the sum of rounded task times. The JSON file in `docs/` only covers the earlier September runs.
+
+When updating a round, verify the tested builds, task values, totals, missing usage notes, and links to the matching report and task manifest. Bar lengths compare the two agents within each row, with cache hit rates shown on a 0–100% scale.
+
+## Browser checks
+
+- Open **Evals** from both navigation layouts, switch rounds, and use the brand link to return home.
+- Open **Get started**, switch between the shell installer, uv, and pipx, and copy the displayed command. Press Escape to dismiss the dialog.
+- Change the theme from the header and reload to check persistence.
+- Use the demo tabs or number keys 1–4 to switch examples. Expand and close the demo to check that selections persist.
+- Inspect an agent, open a changed file, and try split view, staging, and reverting. The S, G, and H shortcuts work while focus is inside the diff demo.
+- Filter the model list and choose a model. Check the updated name in the agent team example.
+- Select a session, toggle an MCP preset, and search the shortcut reference.
+- Check the mobile navigation and keyboard focus on both narrow and wide screens.

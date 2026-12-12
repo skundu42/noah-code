@@ -57,9 +57,16 @@ provider API key is already exported in your environment (for example `ANTHROPIC
 `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or saved in Noah's private auth file,
 Noah auto-detects a coding model immediately without interrupting you (override anytime with
 `--model`, `/model`, or `Ctrl+L`). Otherwise, Noah opens the 1-step Quick Model Picker directly with
-**Codex / ChatGPT account**, local **Ollama**, popular coding models, and the on-demand provider
+**Codex / ChatGPT account**, **Google AI Account**, local **Ollama**, popular coding models, and the on-demand provider
 wizard. Keys are stored in Noah's private auth file with owner-only permissions (`0600`); they are
 never written to project configuration or session history.
+
+To use [Google AI Account](docs/configuration.md#google-ai-account), install Antigravity CLI and
+run `noah providers login antigravity`. Google’s agent handles these turns with its own tools
+and permissions. The separate `gemini/` route uses an API key and Noah’s native tools.
+
+Use `/model` to choose [current OpenAI, Anthropic and Google models](docs/configuration.md#current-coding-models),
+including GPT-6.3 Astra, Claude Sonnet 5.5 and Gemini 4 Neon.
 
 ## Why Noah
 
@@ -73,7 +80,10 @@ never written to project configuration or session history.
   monorepo-aware language servers (`definition`, `type_definition`, `references`, `call_hierarchy`,
   `incoming_calls`, `outgoing_calls`, `code_actions`, `rename_preview`, atomic `rename_apply`,
   `status`) with project-local and toolchain binary discovery, use an mtime-cached repository map,
-  and search the web via DuckDuckGo or optional Tavily/Brave/Exa APIs.
+  and search the web, public GitHub repositories, issues, and pull requests.
+- **Visual verification.** Exercise local apps with an isolated Playwright browser, inspect
+  accessible controls, and show screenshots to a vision model. [Desktop tools](docs/browser.md#desktop-control)
+  are opt-in and require approval for each action.
 - **Controlled, resilient edits.** Apply anchored edits backed by a 5-stage fuzzy recovery cascade
   (exact, line-ending normalized, line-trimmed, indentation-flexible, and block-anchor) with strict
   uniqueness guards, or apply atomic multi-hunk unified diffs and Codex (`*** Begin Patch`)
@@ -303,12 +313,14 @@ Type `/` to search the full command and configuration reference. The most common
 | `/detach` | Detach the TUI from the background daemon while leaving active turns running |
 | `/update` (`/upgrade`) | Check for updates and open the Update Available dialog |
 
-On wide terminals, the side rail prioritizes the active operation, delegated agents, named
-terminals, Git branch and change counts, session, model usage, update state, and plan. Git status is refreshed in the background at turn
-boundaries, so the animated working state stays responsive. The main pane remains centered on the
-large Noah wordmark until the first prompt, then becomes the conversation and execution timeline.
-The composer footer keeps contextual keys and compact token, cache, and cost telemetry visible at
-every terminal width where they fit.
+Start typing immediately, or use the welcome shortcuts to resume work, review changes, or
+start a team. On wide terminals, the sidebar appears when a conversation starts or the workspace
+already has a plan, tasks, or agent activity. Press `F8` to toggle it. The header keeps Git
+status and the current mode in view.
+
+While a command runs, the status line shows progress and the drawer previews the latest output.
+Press `Ctrl+T` to expand it or `F2` to inspect a finished command. The footer shows shortcuts
+for the focused pane, plus token usage and estimated cost when space permits.
 
 <details>
 <summary>See the command menu and compact approval dialog</summary>
@@ -400,9 +412,9 @@ cooldowns, and ordered fallback models are configured under `[reliability.retrie
 `noah acp` exposes the same agent host through ACP v1 for compatible editors. See
 [service and ACP](docs/service.md) for endpoints and supported capabilities.
 
-`noah browser setup` configures the pinned Playwright MCP browser preset. It uses an isolated
-browser profile and Noah's tool permissions; Node.js and a supported browser are required.
-See [browser tools](docs/browser.md). Trusted user configuration can also run
+Use `noah browser setup` to enable the isolated Playwright preset. The agent connects on
+first use. See [browser and desktop setup](docs/browser.md) for requirements and
+[web search settings](docs/configuration.md#web-search-providers) for provider selection. Trusted user configuration can also run
 [lifecycle hooks](docs/lifecycle-hooks.md) for session, turn, and worktree events.
 
 ## Updates

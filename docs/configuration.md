@@ -37,7 +37,7 @@ exported in the environment (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 `OPENROUTER_API_KEY`, or `GEMINI_API_KEY`) or stored in `~/.local/share/noah-code/auth.json`. When a
 ready provider is found, Noah auto-selects a sensible coding default for that launch without opening
 a setup modal (override anytime with `--model`, `/model`, or `Ctrl+L`). Otherwise, the TUI opens the
-1-step Quick Model Picker directly with **Codex / ChatGPT account**, local **Ollama**, popular
+1-step Quick Model Picker directly with **Codex / ChatGPT account**, **Google AI Account**, local **Ollama**, popular
 coding models, and **+ Configure provider / API key wizard…**. Selecting a model saves it as the
 top-level `model` in `~/.config/noah-code/config.toml` and stores provider credentials separately in
 Noah's private auth file. The classic `--console` frontend retains a line-oriented model prompt for
@@ -66,6 +66,34 @@ never written to Noah configuration or session metadata. `XDG_DATA_HOME` relocat
 Model switches take effect between turns and are stored in the current session metadata, so a
 resumed session continues with its most recently selected model. A session-only `/model MODEL`
 does not change the user configuration or affect new sessions.
+
+### Google AI Account
+
+Install [Antigravity CLI](https://antigravity.google/docs/cli/installation/) on the machine
+running Noah. Check that `agy acp --help` lists `--login`. Run `agy update` if needed.
+For a personal Google account, sign in and set the default with
+
+```bash
+noah providers login antigravity
+```
+
+This runs Google's interactive `agy acp --login` and saves `antigravity/auto` after success.
+If already signed in, select **Google AI Account (Antigravity)** under `/model`.
+The picker detects the CLI on PATH. Google verifies access when the session starts.
+Choose the model in Antigravity. Google controls the available models, limits and billing.
+
+Noah launches [Antigravity over ACP](https://antigravity.google/docs/cli/acp/) with
+`--sandbox` in the current workspace. It sends the current prompt with expanded text
+references. Antigravity runs its own tools under its own settings. Noah shows tool progress
+and asks for one-time approval for requests Antigravity sends to the client. A headless
+run rejects those requests. Actions allowed internally by Antigravity can happen without
+a Noah prompt. Review Antigravity permissions before using this route in a repository.
+
+Use build mode. Follow-ups share the live agent session. Cancellation, switching agents
+or restarting Noah starts a fresh conversation on the next turn. Noah does not replay
+previous prompts, forward image attachments or apply its native CodeAct verification,
+file journal or token budgets to Antigravity. Use `gemini/MODEL_NAME` with a Gemini API
+key for the native Noah harness.
 
 ### Codex / ChatGPT account
 
@@ -367,6 +395,29 @@ with `--model PROVIDER/MODEL`. Noah's capability registry automatically routes R
 OpenAI/Azure models (such as `gpt-5.3-codex`, `gpt-5.4-pro`, and `o3-pro`) to the OpenAI Responses
 API and enables incremental streaming on both Chat Completions and Responses transports.
 
+### Current coding models
+
+Choose a route in `/model` or start with `noah --model openai/gpt-6.3-astra`.
+The bundled picker includes these routes even when live discovery is unavailable.
+Access depends on the provider account. Codex sign-in uses its own account model list.
+
+| Provider | Direct route IDs | Input budget | Output limit |
+| --- | --- | ---: | ---: |
+| [OpenAI](https://developers.openai.com/api/docs/models/gpt-6.3-astra) | `openai/gpt-6.3-astra`, `openai/gpt-6.2-astra`, `openai/gpt-6.2-sol` | 922,000 | 128,000 |
+| [Anthropic](https://platform.claude.com/docs/en/about-claude/models/overview) | `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5`, `anthropic/claude-fable-5-2` | 1,000,000 | 128,000 |
+| [Google](https://ai.google.dev/gemini-api/docs/models) | `gemini/gemini-4-neon`, `gemini/gemini-4-carbon`, `gemini/gemini-4-hydrogen` | 1,048,576 | 65,536 |
+
+OpenAI reserves output space within a 1,050,000-token window. Gemini shares its
+window between input and output. Noah uses the synchronous Gemini output limit.
+Use direct API credentials for these routes. OpenRouter uses its own identifiers,
+such as `openrouter/anthropic/claude-sonnet-5.5` and `openrouter/google/gemini-4-neon`.
+
+These direct routes accept screenshots. Noah omits sampling controls for them and
+uses provider reasoning settings. Gemini 4 Carbon caps `xhigh` at `high`. Explicit
+media restrictions on custom aliases still apply.
+
+### Reasoning effort
+
 Reasoning effort is passed through NOOA to LiteLLM only when it is not `default` and the active
 model/provider supports it. Supported values are `none`, `minimal`, `low`, `medium`, `high`, and
 `xhigh`; unsupported values are safely clamped or omitted per model, and output-token floors are
@@ -422,8 +473,14 @@ Set `ui.theme` to any of the **13 built-in themes** (`atom-one-dark`, `noah-ocea
 
 ### Web search providers
 
-`self.web.search(query)` works out of the box with DuckDuckGo HTML (no API key required). To use
-a structured search API instead, export one of these keys in your environment:
+Use `await self.web.search(query, limit=4)` for ranked public sources and
+`await self.web.fetch(url)` to check a page. Search accepts 1–8 results and defaults to eight.
+Large outputs use the same `self.ws.read_output` store as workspace tools. Search queries
+leave the workspace. Keep private code, identifiers and credentials out of them.
+
+Without an API key Noah uses DuckDuckGo HTML. If DuckDuckGo requests human verification,
+Noah reports the block. To use a structured search API, export one of these keys before
+starting Noah:
 
 - `TAVILY_API_KEY` — Tavily Search API (`tavily`)
 - `BRAVE_API_KEY` — Brave Web Search API (`brave`)
@@ -431,6 +488,21 @@ a structured search API instead, export one of these keys in your environment:
 
 When multiple keys are set, Noah picks in the order `tavily` → `brave` → `exa`. Set
 `NOAH_SEARCH_PROVIDER` to `tavily`, `brave`, `exa`, or `ddg`/`duckduckgo` to choose explicitly.
+
+An explicit provider with a missing key raises a configuration error. Noah keeps the query
+with the selected provider. If you changed environment variables while a daemon was
+running, start a local session with `noah --local`.
+
+Use `source="issues"` for public GitHub issues and pull requests or `source="repositories"`
+for repository discovery. Both use the [GitHub search API](https://docs.github.com/en/rest/search/search)
+without credentials and are subject to its public rate limits.
+
+```python
+print(await self.web.search("repo:python/cpython asyncio is:issue", source="issues", limit=3))
+print(await self.web.search("playwright language:typescript", source="repositories"))
+```
+
+For interactive pages or native apps, see [browser and desktop tools](browser.md).
 
 ### Efficiency and model routing
 
@@ -449,7 +521,15 @@ efficiency-profile cap. Switch without restarting:
 /efficiency deep
 ```
 
-Oversized results are not discarded. During a durable session Noah writes the exact output to a
+For independent reads and searches, `await self.ws.inspect(files="src/app.py", searches="parse")`
+accepts a string or a list for each argument. A batch supports up to eight distinct files and
+eight distinct searches. It returns a combined preview. Use `self.ws.read` or `self.ws.search`
+when you need an edit anchor.
+
+Git, todos, and managed jobs share a 2,000-character workspace status budget. Short sections
+leave room for longer ones, so a large Git status still leaves space for tasks and jobs.
+
+During a durable session Noah writes oversized output to a
 private, content-addressed artifact store, returns a bounded head/tail preview, and gives the agent
 an output ID for focused line-range retrieval. Artifacts remain available when the session is
 resumed and count toward `reliability.artifact_max_bytes` and `session_max_bytes`. A truncated file

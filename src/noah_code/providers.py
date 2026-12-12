@@ -53,6 +53,14 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         "codex/MODEL_NAME",
     ),
     ProviderPreset(
+        "antigravity",
+        "Google AI Account",
+        "antigravity",
+        (),
+        "Antigravity agent via ACP · sign in with agy acp --login",
+        "antigravity/auto",
+    ),
+    ProviderPreset(
         "openai",
         "OpenAI",
         "openai",
@@ -209,6 +217,8 @@ def resolve_provider_model(provider: str, model: str) -> str:
     if not selected or any(character.isspace() for character in selected):
         raise ValueError("model must be a non-empty name without whitespace")
     prefix = f"{preset.prefix}/"
+    if provider == "antigravity" and selected not in {"auto", "antigravity/auto"}:
+        raise ValueError("Use antigravity/auto and choose your model in Antigravity CLI")
     if selected == prefix:
         raise ValueError("model must include a name after the provider prefix")
     if preset.key == "openrouter" and selected in OPENROUTER_NATIVE_ROUTERS:
@@ -244,6 +254,8 @@ def _credentials_ready(
     *,
     stored_providers: set[str] | frozenset[str] | None = None,
 ) -> bool:
+    if preset.key == "antigravity":
+        return shutil.which("agy") is not None
     if preset.key == "codex":
         from noah_code.codex_account import codex_account_ready
 
@@ -268,6 +280,8 @@ def _credentials_ready(
 def _credential_hint(preset: ProviderPreset) -> str:
     if preset.key == "codex":
         return "ChatGPT account sign-in managed by Codex · noah providers login codex"
+    if preset.key == "antigravity":
+        return "CLI detected separately from Google sign-in · noah providers login antigravity"
     if not preset.credential_groups:
         return "No API key required"
     alternatives = [" + ".join(group) for group in preset.credential_groups]
@@ -385,6 +399,18 @@ def detect_ready_provider_default(
     return None
 
 
+def provider_status(info: ProviderInfo) -> str:
+    """Describe local readiness without claiming a verified Google login."""
+
+    if info.active:
+        return "active"
+    if info.key == "antigravity":
+        return "CLI detected" if info.configured else "agy needed"
+    if info.configured:
+        return "ready"
+    return {"codex": "sign-in needed", "ollama": "not detected"}.get(info.key, "key missing")
+
+
 def format_providers(active_model: str = "") -> str:
     lines = [
         "Model providers",
@@ -392,13 +418,7 @@ def format_providers(active_model: str = "") -> str:
         "are never saved in Noah config or session files.",
     ]
     for info in list_providers(active_model):
-        if info.key == "codex":
-            missing = "sign-in needed"
-        elif info.key == "ollama":
-            missing = "not detected"
-        else:
-            missing = "key missing"
-        state = "active" if info.active else "ready" if info.configured else missing
+        state = provider_status(info)
         lines.extend(
             [
                 "",

@@ -193,7 +193,9 @@ def build_quick_model_entries(
 
         is_fav = key in favorites or spec.model_id in favorites or full_route in favorites
         is_recent = key in recent_set or spec.model_id in recent_set or full_route in recent_set
-        is_active = active_norm in {full_route, spec.model_id, key}
+        is_active = active_norm in {full_route, key} or (
+            "/" not in active_norm and active_norm == spec.model_id
+        )
         is_configured = (
             spec.provider.lower() in configured if configured is not None else True
         )
@@ -533,7 +535,8 @@ class QuickModelPickerModal(ModalScreen[ModelPickerEntry | None]):
             badges.append("reasoning", style=Style(color=pal.success, bold=False))
         if not entry.configured:
             badges.append(" ")
-            badges.append("key needed", style=Style(color=pal.warning, bold=False))
+            missing = {"antigravity": "agy needed", "codex": "sign in", "ollama": "offline"}
+            badges.append(missing.get(entry.provider, "key needed"), style=Style(color=pal.warning, bold=False))
 
         badges_len = badges.cell_len
         label_budget = max(14, width - line.cell_len - (badges_len + 2 if badges_len else 0))

@@ -1077,3 +1077,53 @@ def test_patched_worker_main_preserves_explicit_return_result() -> None:
         child_conn.close()
         nooa_compat._worker_allowed_type_keys = prev_allowed
     assert not thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_web_browser_and_desktop_cross_the_real_broker(tmp_path, monkeypatch):
+    from noah_code.approvals import ApprovalChoice
+
+    monkeypatch.setenv("NOAH_CODE_COMPUTER", "1")
+    config = NoahCodeConfig(session_dir=tmp_path / "sessions", auto_approve=True)
+    agent = CodingAgent(Workspace(root=tmp_path.resolve()), config, llm=FakeLLMClient())
+    approvals = []
+
+    async def approve(request):
+        approvals.append(request.decision.tool)
+        return ApprovalChoice.ONCE
+
+    async def call(action, arguments):
+        if action == "browser_take_screenshot":
+            return [SimpleNamespace(type="image", data="YWJj", mimeType="image/jpeg")]
+        return "button [ref=e1]"
+
+    async def connect():
+        return SimpleNamespace(_call_tool=call)
+
+    agent.approvals.set_handler(approve)
+    agent.browse.bind(connect)
+    monkeypatch.setattr(agent.computer._desktop, "run", lambda action: Image.from_bytes(
+        b"abc", media_type="image/jpeg"
+    ))
+    agent.web._transport = SimpleNamespace(
+        fetch=lambda url, **kw: ("text/html", '<a href="https://example.org/">Docs</a>')
+    )
+    executor = _make_real_executor(agent, restrictions=_codeact_config(config).restrictions)
+    try:
+        result = await executor.run_cell(
+            "hits = await self.web.search('docs', limit=1)\n"
+            "page = await self.browse.open('http://localhost:1234/')\n"
+            "show(await self.browse.screenshot())\n"
+            "show(await self.computer.screenshot())\n"
+            "(hits, page, self.tools.list('computer'))"
+        )
+        assert result.error is None, result.error
+        hits, page, tools = result.returned_value
+        assert "Docs" in hits and "button" in page and "screenshot" in tools
+        assert len(result.images) == 2
+        assert approvals == ["computer.screenshot"]
+        for private in ("self.browse.bind(None)", "self.computer._desktop.run('click')"):
+            assert (await executor.run_cell(private)).error
+    finally:
+        await executor.aclose()
+        await agent.close_tools()

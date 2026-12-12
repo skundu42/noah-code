@@ -493,11 +493,11 @@ async def test_split_header_welcome_composer_footer_and_rail_polish(
         }
         assert {"app.toggle_mode", "app.model_setup", "app.reasoning_setup"} <= header_clicks
 
-        # Welcome drops "NOAH  /  C  O  D  E", adds workspace+model context & horizontal pills.
+        # The welcome shortcuts leave workspace and model metadata to the header.
         welcome_plain = _rendered_text(app.query_one("#welcome", Static).content)
         assert "C  O  D  E" not in welcome_plain
-        assert "feat/auth-refresh" in welcome_plain
-        assert "anthropic/claude-sonnet-4-5" in welcome_plain
+        assert "feat/auth-refresh" not in welcome_plain
+        assert "anthropic/claude-sonnet-4-5" not in welcome_plain
         pill_line = next(line for line in welcome_plain.splitlines() if "Resume work" in line)
         assert "Ctrl+O" in pill_line and "Ctrl+D" in pill_line and "F9" in pill_line
 
@@ -538,7 +538,7 @@ async def test_split_header_welcome_composer_footer_and_rail_polish(
         assert "anthropic/claude-sonnet-4-5" not in narrow_header
         compact_welcome = _rendered_text(app.query_one("#welcome", Static).content)
         assert "◆ NOAH" in compact_welcome
-        assert "agent at work" in compact_welcome
+        assert "Resume work" in compact_welcome
         assert "███" not in compact_welcome
 
 

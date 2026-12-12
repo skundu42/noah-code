@@ -5,12 +5,6 @@
 (function () {
   "use strict";
 
-  const THEME_META_COLORS = {
-    "atom-one-dark": "#0b0d12",
-    "noah-ocean": "#07151d",
-    "daylight": "#f7f7f9",
-  };
-
   /* ------------------------------------------------------------------------
      1. Authentic Data Catalogs (from src/noah_code/)
      ------------------------------------------------------------------------ */
@@ -417,92 +411,17 @@
   ];
 
   /* ------------------------------------------------------------------------
-     2. Theme Switching (Atom One Dark, Noah Ocean, Daylight)
-     ------------------------------------------------------------------------ */
-
-  function applyTheme(themeName, persist) {
-    if (!THEME_META_COLORS[themeName]) return;
-    document.documentElement.setAttribute("data-theme", themeName);
-    const metaTheme = document.getElementById("meta-theme-color");
-    if (metaTheme) {
-      metaTheme.setAttribute("content", THEME_META_COLORS[themeName]);
-    }
-    document.querySelectorAll("[data-theme-target]").forEach(function (btn) {
-      const active = btn.getAttribute("data-theme-target") === themeName;
-      btn.classList.toggle("is-active", active);
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
-    });
-    if (persist) {
-      try {
-        localStorage.setItem("noah-code-theme", themeName);
-      } catch (_err) {
-        /* ignore storage restrictions */
-      }
-    }
-  }
-
-  function initTheme() {
-    let saved = null;
-    try {
-      saved = localStorage.getItem("noah-code-theme");
-    } catch (_err) {
-      saved = null;
-    }
-    if (saved && THEME_META_COLORS[saved]) {
-      applyTheme(saved, false);
-    }
-    document.querySelectorAll("[data-theme-target]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        const target = btn.getAttribute("data-theme-target");
-        if (target) applyTheme(target, true);
-      });
-    });
-  }
-
-  /* ------------------------------------------------------------------------
-     3. Mobile Navigation Drawer
-     ------------------------------------------------------------------------ */
-
-  function initMobileNav() {
-    const btn = document.getElementById("mobile-menu-btn");
-    const drawer = document.getElementById("mobile-drawer");
-    if (!btn || !drawer) return;
-
-    function closeDrawer() {
-      drawer.hidden = true;
-      btn.setAttribute("aria-expanded", "false");
-    }
-
-    btn.addEventListener("click", function () {
-      const willOpen = drawer.hidden;
-      drawer.hidden = !willOpen;
-      btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-    });
-
-    drawer.querySelectorAll("a").forEach(function (link) {
-      link.addEventListener("click", closeDrawer);
-    });
-
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && !drawer.hidden) {
-        closeDrawer();
-        btn.focus();
-      }
-    });
-  }
-
-  /* ------------------------------------------------------------------------
      4. Install Switcher & Clipboard Copy Feedback
      ------------------------------------------------------------------------ */
 
   function copyToClipboard(text, buttonEl) {
-    const announcer = document.getElementById("clipboard-announcer");
+    const announcer = document.getElementById(buttonEl.closest("dialog") ? "clipboard-announcer" : "footer-announcer");
     const labelEl = buttonEl.querySelector(".copy-btn-label");
 
-    function showSuccess() {
-      buttonEl.classList.add("is-copied");
-      if (labelEl) labelEl.textContent = "Copied";
-      if (announcer) announcer.textContent = "Copied command to clipboard";
+    function showResult(copied) {
+      buttonEl.classList.toggle("is-copied", copied);
+      if (labelEl) labelEl.textContent = copied ? "Copied" : "Copy manually";
+      if (announcer) announcer.textContent = copied ? "Copied command to clipboard" : "Select and copy the command manually";
       clearTimeout(buttonEl._copyTimer);
       buttonEl._copyTimer = setTimeout(function () {
         buttonEl.classList.remove("is-copied");
@@ -511,7 +430,7 @@
     }
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(showSuccess).catch(fallbackCopy);
+      navigator.clipboard.writeText(text).then(() => showResult(true)).catch(fallbackCopy);
     } else {
       fallbackCopy();
     }
@@ -522,19 +441,25 @@
       area.setAttribute("readonly", "");
       area.style.position = "fixed";
       area.style.opacity = "0";
-      document.body.appendChild(area);
+      (buttonEl.closest("dialog") || document.body).appendChild(area);
       area.select();
       try {
-        document.execCommand("copy");
-        showSuccess();
+        showResult(document.execCommand("copy"));
       } catch (_err) {
-        /* ignore */
+        showResult(false);
+      } finally {
+        area.remove();
+        buttonEl.focus({ preventScroll: true });
       }
-      document.body.removeChild(area);
     }
   }
 
   function initInstallBar() {
+    const dialog = document.getElementById("install-dialog");
+    document.querySelector("[data-install]").addEventListener("click", function () {
+      dialog.showModal();
+      dialog.querySelector('[aria-selected="true"]').focus();
+    });
     const tabs = Array.from(document.querySelectorAll(".install-tab"));
     const cmdText = document.getElementById("install-cmd-text");
     const noteText = document.getElementById("install-meta-note");
@@ -600,7 +525,7 @@
       tab.classList.toggle("is-active", match);
       tab.setAttribute("aria-selected", match ? "true" : "false");
       tab.tabIndex = match ? 0 : -1;
-      if (match && focusTab) tab.focus();
+      if (match && focusTab === true) tab.focus();
     });
 
     for (let i = 1; i <= 4; i++) {
@@ -612,13 +537,8 @@
       }
     }
 
-    if (activeScenario === "3") {
-      const searchInput = document.getElementById("model-search-input");
-      if (searchInput && focusTab === "input") {
-        setTimeout(function () {
-          searchInput.focus();
-        }, 30);
-      }
+    if (activeScenario === "3" && focusTab === "input") {
+      document.getElementById("model-search-input").focus();
     }
   }
 
@@ -635,7 +555,7 @@
     if (fileHeader) fileHeader.textContent = currentDiffFile;
 
     const stateLabel = fileData.reverted
-      ? "Reverted (Press H to restore)"
+      ? "Reverted"
       : fileData.staged
       ? "Staged (index)"
       : "Unstaged (worktree)";
@@ -665,11 +585,7 @@
     });
 
     if (fileData.reverted) {
-      target.innerHTML =
-        '<div class="diff-unified-row">' +
-        '<span class="ln">44</span><span class="ln">44</span>' +
-        '<span class="code">Hunk cleanly reverted in worktree · Checkpoint ◆ cp_94e1f0a intact (click H Undo Revert to restore).</span>' +
-        "</div>";
+      target.textContent = "Hunk reverted. Choose Undo Revert to restore it.";
       return;
     }
 
@@ -747,11 +663,34 @@
   }
 
   function initCockpitSimulator() {
+    const demo = document.querySelector(".cockpit-wrapper");
+    const container = document.getElementById("cockpit");
+    const dialog = document.getElementById("demo-dialog");
+    const expand = document.getElementById("expand-demo");
+
+    // Move the existing demo so selections and in-progress reviews survive expansion.
+    expand.addEventListener("click", function () {
+      container.style.height = container.offsetHeight + "px";
+      dialog.appendChild(demo);
+      dialog.showModal();
+    });
+    dialog.addEventListener("close", function () {
+      container.appendChild(demo);
+      container.style.height = "";
+      expand.focus({ preventScroll: true });
+    });
+
     const tabs = Array.from(document.querySelectorAll(".scenario-tab"));
     tabs.forEach(function (tab, idx) {
       tab.tabIndex = idx === 0 ? 0 : -1;
       tab.addEventListener("click", function () {
         switchScenario(tab.getAttribute("data-scenario") || "1", false);
+        // On short screens the selected example may be above the visible tabs.
+        if (dialog.open) {
+          dialog.scrollTop = 0;
+        } else if (demo.getBoundingClientRect().top < document.querySelector(".site-header").offsetHeight) {
+          demo.scrollIntoView({ block: "start" });
+        }
       });
       tab.addEventListener("keydown", function (e) {
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
@@ -765,13 +704,18 @@
 
     // Global 1-4 shortcut keys when not typing in an input/textarea
     document.addEventListener("keydown", function (e) {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || document.getElementById("install-dialog").open) return;
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
       if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) {
         return;
       }
       if (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4") {
         switchScenario(e.key, false);
+      }
+      if (activeScenario === "2" && demo.contains(e.target)) {
+        const actions = { s: "diff-split-btn", g: "diff-stage-btn", h: "diff-revert-btn" };
+        const action = actions[e.key.toLowerCase()];
+        if (action) document.getElementById(action).click();
       }
     });
 
@@ -804,11 +748,14 @@
         if (!key || !SUBAGENT_TRACES[key]) return;
         subChips.forEach(function (c) {
           c.classList.toggle("is-selected", c === chip);
+          c.setAttribute("aria-pressed", c === chip ? "true" : "false");
         });
         if (drawerTitle) drawerTitle.textContent = SUBAGENT_TRACES[key].title;
         if (drawerOutput) drawerOutput.textContent = SUBAGENT_TRACES[key].output;
       });
     });
+    drawerTitle.textContent = SUBAGENT_TRACES.explore.title;
+    drawerOutput.textContent = SUBAGENT_TRACES.explore.output;
 
     // Panel 1 Context Rail file click -> jump to Panel 2 Diff Review
     document.querySelectorAll("[data-jump-diff]").forEach(function (btn) {
@@ -818,6 +765,7 @@
           currentDiffFile = file;
           renderDiffPane();
           switchScenario("2", false);
+          demo.querySelector(".diff-file-item.is-selected").focus();
         }
       });
     });
@@ -954,7 +902,7 @@
 
       if (currentFiltered.length === 0) {
         listEl.innerHTML =
-          '<div class="picker-empty">No curated routes match — Noah also supports manual entry &amp; live OpenAI-compatible `/v1/models` discovery.</div>';
+          '<div class="picker-empty">No matching models. Try another name or provider.</div>';
         return;
       }
 
@@ -1078,7 +1026,7 @@
 
       if (matches.length === 0) {
         grid.innerHTML =
-          '<div class="picker-empty">No matching controls — inside Noah Code, press `?` or `Ctrl+P` to search every setting and command.</div>';
+          '<div class="picker-empty">No matching shortcuts. Try another search or category.</div>';
         return;
       }
 
@@ -1137,8 +1085,6 @@
      Boot
      ------------------------------------------------------------------------ */
   document.addEventListener("DOMContentLoaded", function () {
-    initTheme();
-    initMobileNav();
     initInstallBar();
     initCockpitSimulator();
     initModelPicker();

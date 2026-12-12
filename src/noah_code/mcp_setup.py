@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from noah_code.browser import PLAYWRIGHT_MCP_PACKAGE, is_browser_preset
+
 if TYPE_CHECKING:
     import asyncio
 
@@ -26,6 +28,8 @@ _RESERVED_AGENT_ATTRS = frozenset(
         "agent_id",
         "approvals",
         "ask",
+        "browse",
+        "computer",
         "context",
         "engine",
         "event_manager",
@@ -619,7 +623,7 @@ MCP_PRESETS: tuple[MCPPreset, ...] = (
         "playwright",
         "Playwright Browser",
         "stdio",
-        "npx -y @playwright/mcp@latest",
+        f"npx -y {PLAYWRIGHT_MCP_PACKAGE} --isolated --browser chrome --headless",
         "Browser automation & inspection",
         None,
     ),
@@ -1119,11 +1123,16 @@ async def attach_mcp_server(
         raise RuntimeError("MCP support is not installed; run: uv sync --extra mcp") from exc
 
     normalized_spec = _normalized_spec(spec)
+    isolated = trusted and is_browser_preset(normalized_spec)
+    if isolated and hasattr(agent, "browse"):
+        normalized_spec["args"] = [*normalized_spec["args"], *agent.browse.launch_args()]
     tool = await asyncio.to_thread(
         MCPManager.create_from_server,
         name,
         **normalized_spec,
     )
+    if isolated:
+        tool._noah_isolated_browser = True
     stdio_pool = _install_persistent_stdio_pool(tool)
     transport = str(
         normalized_spec.get("transport")
@@ -1155,7 +1164,10 @@ async def attach_mcp_server(
                 health.pool_connected = stdio_pool.is_connected
 
         def _record_success(tool_name: str, value: Any) -> Any:
-            preview = format_mcp_result_preview(value)
+            preview = (
+                "Viewport screenshot" if tool_name == "browser_take_screenshot"
+                else format_mcp_result_preview(value)
+            )
             health.last_tool = tool_name
             health.last_result_preview = preview
             if isinstance(value, dict) and value.get("error"):
@@ -1206,6 +1218,8 @@ async def attach_mcp_server(
                 if (
                     stdio_pool is not None
                     and was_connected
+                    # A lost reply does not mean a click or form submission failed.
+                    and not browser_tool_mutates(tool_name, clean)
                     and _is_stdio_transport_error(exc)
                 ):
                     _record_failure(tool_name, exc)
@@ -1277,7 +1291,9 @@ async def attach_mcp_server(
                         },
                     )
                 raise
-            runtime.complete_effect(effect_key, value)
+            # Base64 image data belongs in the vision response, not the journal.
+            recorded = "Viewport screenshot" if tool_name == "browser_take_screenshot" else value
+            runtime.complete_effect(effect_key, recorded)
             with suppress(Exception):
                 runtime.event(
                     "mcp.effect.completed",
@@ -1285,7 +1301,7 @@ async def attach_mcp_server(
                         "server": name,
                         "tool": tool_name,
                         "result_type": type(value).__name__,
-                        "preview": format_mcp_result_preview(value),
+                        "preview": format_mcp_result_preview(recorded),
                         "has_result_error": bool(isinstance(value, dict) and value.get("error")),
                     },
                 )

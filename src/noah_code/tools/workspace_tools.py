@@ -8,11 +8,13 @@ import difflib
 import fnmatch
 import gc
 import hashlib
+import io
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -968,11 +970,13 @@ class WorkspaceTools(Skill):
     ) -> WorkspaceMatch | WorkspaceText:
         """Read a file range; oversized reads return a managed preview, not an edit anchor."""
         resolved = await self._authorize_path(path, PermissionCategory.READ, tool="ws_read")
-        stat = resolved.stat()
-        if lines is None and stat.st_size > self._max_file_bytes:
+        info = resolved.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"not a regular file: {self._workspace.relpath(resolved)}")
+        if lines is None and info.st_size > self._max_file_bytes:
             display = self._workspace.relpath(resolved)
             raise ValueError(
-                f"{display} is {stat.st_size} bytes, above the {self._max_file_bytes}-byte "
+                f"{display} is {info.st_size} bytes, above the {self._max_file_bytes}-byte "
                 "whole-file read limit; re-read a range with lines=(start, end)"
             )
         if isinstance(lines, int):
@@ -982,18 +986,23 @@ class WorkspaceTools(Skill):
         # Reads run natively on the authorized absolute path: no shell pinning,
         # no whole-file load for ranged reads, and a clean binary-file error.
         try:
-            match = (
-                self._read_whole_file(resolved)
-                if lines is None
-                else self._read_line_range(resolved, lines)
-            )
+            if lines is None:
+                data = await asyncio.to_thread(resolved.read_bytes)
+                content = _normalize_newlines(data.decode("utf-8"))
+                match = WorkspaceMatch(
+                    str(resolved), 1, len(content.splitlines()), content, resolved_path=resolved
+                )
+                self._refresh_read_fingerprint(resolved, data)
+            else:
+                match, digest = await asyncio.to_thread(
+                    self._read_line_range, resolved, lines, info.st_size <= self._journal.blob_limit
+                )
+                self._remember_fingerprint(resolved, digest)
         except UnicodeDecodeError as exc:
             raise ValueError(
                 f"binary or non-UTF-8 file is not readable: "
                 f"{self._workspace.relpath(resolved)}"
             ) from exc
-        if stat.st_size <= self._journal.blob_limit:
-            self._record_read_fingerprint(resolved)
         self._surface_scoped_instructions(resolved.parent)
         bounded = self._bound(match.text)
         if bounded != match.text:
@@ -1002,31 +1011,30 @@ class WorkspaceTools(Skill):
             return WorkspaceText(f"{match.path}:{match.start}-{match.end}\n{bounded}")
         return match
 
-    def _read_whole_file(self, resolved: Path) -> WorkspaceMatch:
-        with resolved.open(encoding="utf-8") as stream:
-            content = stream.read()
-        total = len(content.splitlines(keepends=True))
-        return WorkspaceMatch(str(resolved), 1, total, content, resolved_path=resolved)
-
     @staticmethod
-    def _read_line_range(resolved: Path, lines: tuple[int, int]) -> WorkspaceMatch:
-        """Stream only the requested 1-indexed inclusive range from disk."""
+    def _read_line_range(
+        resolved: Path, lines: tuple[int, int], fingerprint: bool
+    ) -> tuple[WorkspaceMatch, str | None]:
+        """Stream the requested range. Hash small files using the same open descriptor."""
         start, end = lines
         if start < 1 or end < start:
             raise ValueError("lines must be a 1-indexed inclusive (start, end) range")
         collected: list[str] = []
         last = 0
-        with resolved.open(encoding="utf-8") as stream:
+        digest = None
+        with resolved.open("rb") as raw, io.TextIOWrapper(raw, encoding="utf-8") as stream:
             for lineno, line in enumerate(stream, 1):
-                if lineno > end:
-                    break
                 last = lineno
                 if lineno >= start:
                     collected.append(line)
-            else:
-                # The file ended before the range did; clamp like a full read.
-                end = min(end, last)
-        return WorkspaceMatch(str(resolved), start, end, "".join(collected), resolved_path=resolved)
+                if lineno == end:
+                    break
+            if fingerprint:
+                stream.seek(0)
+                digest = hashlib.file_digest(raw, "sha256").hexdigest()
+        return WorkspaceMatch(
+            str(resolved), start, min(end, last), "".join(collected), resolved_path=resolved
+        ), digest
 
     async def search(
         self,
@@ -1112,9 +1120,8 @@ class WorkspaceTools(Skill):
                 case_sensitive=case_sensitive,
                 files_only=files_only,
             )
-        bounded = self._cap_shell_result(
-            self._redact_secret_search(result, files_only=files_only)
-        )
+        # Both backends filter paths before rendering any matched or context lines.
+        bounded = self._cap_shell_result(result)
         return SearchResult(
             stdout=bounded.stdout,
             stderr=bounded.stderr,
@@ -1140,13 +1147,13 @@ class WorkspaceTools(Skill):
             item.relative_to(workspace_root).as_posix() if item != workspace_root else "."
             for item in resolved_paths
         ]
-        args = [rg_bin, "--no-heading", "--color=never"]
+        args = [rg_bin, "--no-config", "--null", "--no-heading", "--color=never"]
         if files_only:
             args.append("-l")
         else:
             args.extend(["-n", "-H"])
             if context_lines > 0:
-                args.extend(["-C", str(context_lines)])
+                args.extend(["--no-context-separator", "-C", str(context_lines)])
         if case_sensitive is True:
             args.append("-s")
         elif case_sensitive is False or not any(character.isupper() for character in pattern):
@@ -1167,92 +1174,87 @@ class WorkspaceTools(Skill):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        timed_out = False
         try:
             raw_out, raw_err = await asyncio.wait_for(
                 process.communicate(), timeout=self._default_timeout
             )
-        except TimeoutError:
-            timed_out = True
-            with contextlib.suppress(ProcessLookupError, OSError):
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            with contextlib.suppress(ProcessLookupError):
                 process.kill()
-            with contextlib.suppress(Exception):
-                raw_out, raw_err = await asyncio.wait_for(process.communicate(), timeout=2.0)
-            raw_out = b""
-            raw_err = b"search timed out"
-        finally:
-            transport = getattr(process, "_transport", None)
-            if transport is not None:
-                with contextlib.suppress(Exception):
-                    transport.close()
+            await process.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return ShellResult(
+                stdout="", stderr="search timed out", returncode=124, matches=[], timed_out=True
+            )
 
-        stdout = raw_out.decode("utf-8", errors="replace").strip()
-        stderr = raw_err.decode("utf-8", errors="replace").strip()
-        returncode = 124 if timed_out else int(process.returncode or 0)
-        matches = (
-            []
-            if files_only or timed_out
-            else self._harvest_rg_matches(workspace_root, stdout)
+        stdout, matches = await asyncio.to_thread(
+            self._parse_rg_output, workspace_root, raw_out,
+            files_only=files_only, context_lines=context_lines,
         )
         return ShellResult(
             stdout=stdout,
-            stderr=stderr,
-            returncode=returncode,
+            stderr=raw_err.decode("utf-8", errors="replace").strip(),
+            returncode=process.returncode or (0 if stdout else 1),
             matches=matches,
-            timed_out=timed_out,
+            timed_out=False,
         )
 
-    def _harvest_rg_matches(self, workspace_root: Path, stdout: str) -> list[Match]:
-        if not stdout:
-            return []
-        raw_hits: list[tuple[Path, int, str]] = []
-        file_lines_needed: dict[Path, set[int]] = {}
-        for line in stdout.splitlines():
-            match = re.match(r"^(.+?):(\d+):(.*)$", line)
-            if match is None:
+    def _parse_rg_output(
+        self, root: Path, raw: bytes, *, files_only: bool, context_lines: int
+    ) -> tuple[str, list[Match]]:
+        """Parse NUL-separated paths before formatting display text or harvesting anchors."""
+        if files_only:
+            paths = (path.decode("utf-8", errors="replace") for path in raw.split(b"\0") if path)
+            return "\n".join(path for path in paths if not is_secret_path(path)), []
+
+        # A colon, a dash or even a newline can be part of a filename. Only
+        # the separator after the line number distinguishes a hit from context.
+        record = re.compile(rb"([^\0]+)\0([0-9]+)([:-])([^\n]*)\n")
+        lines: list[str] = []
+        hits: dict[str, dict[int, str]] = {}
+        positions: list[tuple[str, int]] = []
+        previous = ("", 0)
+        offset = 0
+        while (row := record.match(raw, offset)) is not None:
+            offset = row.end()
+            path = row[1].decode("utf-8", errors="replace")
+            if is_secret_path(path):
                 continue
-            rel_raw, lineno_raw, text_part = match.group(1), match.group(2), match.group(3)
-            rel_clean = rel_raw.removeprefix("./")
-            if is_secret_path(rel_clean):
-                continue
+            number = int(row[2])
+            sep = row[3].decode("ascii")
+            body = row[4].decode("utf-8", errors="replace").removesuffix("\r")
+            if context_lines and lines and previous != (path, number - 1):
+                lines.append("--")
+            previous = (path, number)
+            lines.append(f"{path}{sep}{number}{sep}{body}")
+            if sep == ":" and len(positions) < self._max_search_results and path.encode() == row[1]:
+                hits.setdefault(path, {})[number] = body
+                positions.append((path, number))
+
+        # rg adds a newline even for an unterminated final line. Read each
+        # matching file once and reject anchors changed since the search.
+        anchors: dict[tuple[str, int], Match] = {}
+        for path, needed in hits.items():
             try:
-                candidate = (workspace_root / rel_clean).resolve()
-                if not candidate.is_relative_to(workspace_root) or not candidate.is_file():
+                candidate = (root / path).resolve()
+                if not candidate.is_relative_to(root) or not candidate.is_file():
                     continue
-                lineno = int(lineno_raw)
-            except (OSError, ValueError):
-                continue
-            raw_hits.append((candidate, lineno, text_part))
-            file_lines_needed.setdefault(candidate, set()).add(lineno)
-            if len(raw_hits) >= self._max_search_results:
-                break
-
-        exact_line_cache: dict[tuple[Path, int], str] = {}
-        for candidate, needed in file_lines_needed.items():
-            max_needed = max(needed)
-            try:
-                with candidate.open(encoding="utf-8", errors="replace") as stream:
-                    for lineno, disk_line in enumerate(stream, 1):
-                        if lineno in needed:
-                            exact_line_cache[(candidate, lineno)] = disk_line
-                        if lineno >= max_needed:
+                if is_secret_path(candidate.relative_to(root)):
+                    continue
+                with candidate.open(encoding="utf-8") as stream:
+                    for number, line in enumerate(stream, 1):
+                        if number not in needed:
+                            continue
+                        if line.removesuffix("\n") == needed.pop(number):
+                            anchors[path, number] = WorkspaceMatch(
+                                str(candidate), number, number, line, resolved_path=candidate
+                            )
+                        if not needed:
                             break
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
-
-        harvested: list[Match] = []
-        for candidate, lineno, fallback_text in raw_hits:
-            disk_line = exact_line_cache.get((candidate, lineno), fallback_text + "\n")
-            harvested.append(
-                WorkspaceMatch(
-                    str(candidate),
-                    lineno,
-                    lineno,
-                    disk_line,
-                    resolved_path=candidate,
-                )
-            )
-        return harvested
+        return "\n".join(lines), [anchors[key] for key in positions if key in anchors]
 
     def _python_search(
         self,
@@ -1326,6 +1328,9 @@ class WorkspaceTools(Skill):
                 directory = Path(dirpath)
                 for name in sorted(filenames):
                     item = directory / name
+                    rel_posix = item.relative_to(workspace_root).as_posix()
+                    if not _matches_search_glob(rel_posix):
+                        continue
                     try:
                         if item.is_symlink() or not item.is_file():
                             continue
@@ -1335,7 +1340,7 @@ class WorkspaceTools(Skill):
                         rel_posix = resolved.relative_to(workspace_root).as_posix()
                     except (OSError, ValueError):
                         continue
-                    if is_secret_path(rel_posix) or not _matches_search_glob(rel_posix):
+                    if is_secret_path(rel_posix):
                         continue
                     seen_paths.add(resolved)
                     candidate_files.append((rel_posix, resolved))
@@ -1355,15 +1360,17 @@ class WorkspaceTools(Skill):
                 continue
             text = raw.decode("utf-8", errors="replace")
             file_lines = text.splitlines(keepends=True)
-            hit_indices = [
+            hits = (
                 idx
                 for idx, line in enumerate(file_lines)
                 if compiled.search(line.rstrip("\r\n")) is not None
-            ]
-            if not hit_indices:
-                continue
+            )
             if files_only:
-                out_lines.append(rel_posix)
+                if next(hits, None) is not None:
+                    out_lines.append(rel_posix)
+                continue
+            hit_indices = list(hits)
+            if not hit_indices:
                 continue
 
             if context_lines > 0:
@@ -1418,10 +1425,10 @@ class WorkspaceTools(Skill):
         self._assert_internal_glob(pattern)
         root = await self._authorize_path(path, PermissionCategory.READ, tool="ws_list")
         self._surface_scoped_instructions(root if root.is_dir() else root.parent)
-        workspace_root = self._workspace.root.resolve()
-        matches: list[str] = []
-        truncated = False
+        return await asyncio.to_thread(self._list_files, root, pattern)
 
+    def _list_files(self, root: Path, pattern: str) -> list[str]:
+        matches: list[str] = []
         for dirpath, dirnames, filenames in os.walk(
             root,
             onerror=lambda _error: None,
@@ -1433,32 +1440,24 @@ class WorkspaceTools(Skill):
                 if _pattern_keeps_dir(pattern, name) or name not in _IGNORED_LIST_DIRS
             )
             directory = Path(dirpath)
+            prefix = directory.relative_to(root).as_posix()
             for name in sorted(filenames):
+                relative = name if prefix == "." else f"{prefix}/{name}"
+                if not _matches_glob(relative, pattern):
+                    continue
                 candidate = directory / name
                 try:
                     if candidate.is_symlink() or not candidate.is_file():
                         continue
-                    resolved = candidate.resolve()
-                    glob_rel = candidate.relative_to(root).as_posix()
-                    workspace_rel = resolved.relative_to(workspace_root).as_posix()
+                    workspace_rel = candidate.resolve().relative_to(self._workspace.root).as_posix()
                 except (OSError, ValueError):
                     continue
                 if is_secret_path(workspace_rel):
                     continue
-                if not _matches_glob(glob_rel, pattern):
-                    continue
+                if len(matches) == self._max_file_results:
+                    return [*sorted(matches), f"...[truncated at {self._max_file_results}]"]
                 matches.append(workspace_rel)
-                if len(matches) >= self._max_file_results:
-                    truncated = True
-                    dirnames.clear()
-                    break
-            if truncated:
-                break
-
-        matches.sort()
-        if truncated:
-            matches.append(f"...[truncated at {self._max_file_results}]")
-        return matches
+        return sorted(matches)
 
     async def list(
         self,
@@ -1479,17 +1478,17 @@ class WorkspaceTools(Skill):
     ) -> WorkspaceText:
         """Read a focused slice of a previously truncated full tool result."""
 
-        text = self._output_store.read(output_id, lines)
+        text = await asyncio.to_thread(self._output_store.read, output_id, lines)
         return WorkspaceText(self._bound(text))
 
     async def inspect(
         self,
         searches: Annotated[
-            InspectTargets | None,
+            str | InspectTargets | None,
             spec(description="Regex/fixed searches to run concurrently"),
         ] = None,
         files: Annotated[
-            InspectTargets | None,
+            str | InspectTargets | None,
             spec(description="Workspace files to read concurrently"),
         ] = None,
         symbols: Annotated[
@@ -1499,14 +1498,12 @@ class WorkspaceTools(Skill):
     ) -> WorkspaceText:
         """Batch focused repository searches and reads into one compact result."""
 
-        queries: list[str] = list(dict.fromkeys(searches or []))
-        paths: list[str] = list(dict.fromkeys(files or []))
+        queries = [searches] if isinstance(searches, str) else list(dict.fromkeys(searches or []))
+        paths = [files] if isinstance(files, str) else list(dict.fromkeys(files or []))
         if len(queries) > 8 or len(paths) > 8:
             raise ValueError("inspect accepts at most 8 searches and 8 files")
         if not queries and not paths and not symbols:
             raise ValueError("inspect requires searches, files, or symbols=True")
-
-        import asyncio
 
         labels: list[tuple[str, str]] = []
         operations = []
@@ -1561,14 +1558,6 @@ class WorkspaceTools(Skill):
             resolved = await self._authorize_path(
                 match.path, PermissionCategory.EDIT, tool="ws_edit"
             )
-            expected = self._read_fingerprints.get(str(resolved))
-            if expected is not None:
-                actual = self._hash_path(resolved)
-                if actual != expected:
-                    raise ValueError(
-                        f"stale edit anchor: {self._workspace.relpath(resolved)} changed "
-                        "since read(); call read() again to refresh the Match"
-                    )
             result = self._native_replace_match(resolved, match, new_text)
             self._surface_scoped_instructions(resolved.parent)
             await self._sync_and_attach_diagnostics(resolved, result)
@@ -1686,7 +1675,7 @@ class WorkspaceTools(Skill):
             self._journal.discard_mutation(mut)
             self._rollback_durable_file_operation(durable)
             raise
-        self._refresh_read_fingerprint(resolved)
+        self._refresh_read_fingerprint(resolved, data)
         result = result or written
         if (not mut.existed_before) or (mut.pre_bytes is not None):
             compact_diff = self._record_edit_diff(
@@ -1945,7 +1934,7 @@ class WorkspaceTools(Skill):
                 if item["after_bytes"] is None:
                     self._read_fingerprints.pop(str(target), None)
                 else:
-                    self._refresh_read_fingerprint(target)
+                    self._refresh_read_fingerprint(target, item["after_bytes"])
                 self._record_edit_diff(
                     target,
                     item["before_bytes"],
@@ -2877,8 +2866,11 @@ class WorkspaceTools(Skill):
                             raise RuntimeError(message) from restore_error
 
     def _record_read_fingerprint(self, resolved: Path) -> None:
-        digest = self._hash_path(resolved)
+        self._remember_fingerprint(resolved, self._hash_path(resolved))
+
+    def _remember_fingerprint(self, resolved: Path, digest: str | None) -> None:
         if digest is None:
+            self._read_fingerprints.pop(str(resolved), None)
             return
         while len(self._read_fingerprints) > 512:
             # Bound the table by evicting the oldest entry, not by clearing
@@ -2887,7 +2879,11 @@ class WorkspaceTools(Skill):
             del self._read_fingerprints[oldest]
         self._read_fingerprints[str(resolved)] = digest
 
-    def _refresh_read_fingerprint(self, resolved: Path) -> None:
+    def _refresh_read_fingerprint(self, resolved: Path, data: bytes | None = None) -> None:
+        if data is not None:
+            digest = hashlib.sha256(data).hexdigest() if len(data) <= self._journal.blob_limit else None
+            self._remember_fingerprint(resolved, digest)
+            return
         try:
             size = resolved.stat().st_size
         except OSError:
@@ -2967,7 +2963,16 @@ class WorkspaceTools(Skill):
         anchor lines change, and the result lands via temp+fsync+rename.
         """
 
-        data = resolved.read_bytes()
+        expected = self._read_fingerprints.get(str(resolved))
+        try:
+            data = resolved.read_bytes()
+        except FileNotFoundError as exc:
+            raise ValueError(f"stale edit anchor: {match.path} no longer exists") from exc
+        if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError(
+                f"stale edit anchor: {self._workspace.relpath(resolved)} changed "
+                "since read(); call read() again to refresh the Match"
+            )
         if b"\0" in data:
             raise ValueError("binary files are not editable via replace()")
         codec = "utf-8"
@@ -3155,39 +3160,6 @@ class WorkspaceTools(Skill):
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ValueError("glob pattern must stay inside the workspace")
 
-    def _redact_secret_search(
-        self, result: ShellResult, *, files_only: bool = False
-    ) -> ShellResult:
-        filtered_lines: list[str] = []
-        for line in (result.stdout or "").splitlines(keepends=True):
-            stripped = line.strip()
-            if files_only:
-                if stripped and is_secret_path(stripped.removeprefix("./")):
-                    continue
-                filtered_lines.append(line)
-                continue
-            hit_path = _rg_hit_path(line)
-            if hit_path and is_secret_path(hit_path.removeprefix("./")):
-                continue
-            filtered_lines.append(line)
-        stdout = "".join(filtered_lines)
-        matches = result.matches
-        if matches:
-            matches = [
-                match
-                for match in matches
-                if not is_secret_path(str(getattr(match, "path", "") or ""))
-            ]
-        if stdout == (result.stdout or "") and matches is result.matches:
-            return result
-        return ShellResult(
-            stdout=stdout,
-            stderr=result.stderr,
-            returncode=result.returncode,
-            matches=matches,
-            timed_out=result.timed_out,
-        )
-
     async def _authorize_path(self, path: str, category: str, *, tool: str = "") -> Path:
         resolved = self._workspace.resolve(path)
         rel = str(resolved.relative_to(self._workspace.root))
@@ -3231,22 +3203,6 @@ class WorkspaceTools(Skill):
             if sys.platform.startswith("linux") and sys.version_info < (3, 13):
                 gc.collect()
             await asyncio.sleep(0)
-
-
-def _rg_hit_path(line: str) -> str | None:
-    stripped = line.strip()
-    if not stripped or stripped == "--":
-        return None
-    colon_match = re.match(r"^(.+?):(\d+):", stripped)
-    if colon_match is not None:
-        return colon_match.group(1)
-    context_match = re.match(r"^(.+?)-(\d+)-", stripped)
-    if context_match is not None:
-        return context_match.group(1)
-    parts = stripped.split(":", 2)
-    if len(parts) < 2:
-        return None
-    return parts[0]
 
 
 _DETACHED_BG_COMMAND_RE = re.compile(

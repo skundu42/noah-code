@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rich.cells import cell_len, set_cell_size
 from rich.console import Group
 from rich.markup import escape as escape_markup
 from rich.padding import Padding
@@ -500,6 +501,12 @@ def _role_renderable(entry: TranscriptEntry, palette: ThemePalette | None = None
         "STATUS": "  ·",
         "RECEIPT": "  ✓",
     }
+    if entry.role == "YOU" and not entry.markdown:
+        prompt = Text()
+        prompt.append("▌ You  ", style=f"bold {palette.accent}")
+        prompt.append(entry.text, style=palette.text)
+        row = Padding(prompt, (0, 1, 0, 0), style=Style(bgcolor=palette.surface))
+        return Group(Padding(row, (1, 0, 0, 0)))
     if entry.role == "REASONING":
         from noah_code.ui.transcript import render_reasoning_panel
 
@@ -695,11 +702,18 @@ def _truncate_middle(value: str, limit: int) -> str:
     """Keep both the meaningful prefix and filename-like suffix in narrow UI areas."""
 
     value = " ".join(value.split())
-    if len(value) <= limit:
+    if cell_len(value) <= limit:
         return value
-    left = max((limit - 1) // 2, 1)
-    right = max(limit - left - 1, 1)
-    return f"{value[:left]}…{value[-right:]}"
+    if limit < 3:
+        return set_cell_size(value, max(limit, 0))
+    left = (limit - 1) // 2
+    right = limit - left - 1
+    # File names and branches may contain characters wider than one terminal cell.
+    prefix = set_cell_size(value, left).rstrip()
+    suffix = value[-right:]
+    while cell_len(suffix) > right:
+        suffix = suffix[1:]
+    return f"{prefix}…{suffix}"
 
 
 def _record_to_entries(record: SessionEventRecord) -> list[TranscriptEntry]:
@@ -843,6 +857,7 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
         decision = self.request.decision
         category = decision.category.replace("_", " ")
         title = {
+            "computer": "Allow access to your desktop?",
             "bash": "Allow shell command?",
             "edit": "Allow file changes?",
             "read": "Allow file access?",
@@ -874,18 +889,23 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
             with VerticalScroll(id="approval-scope-scroll"):
                 yield Static(
                     Text.assemble(
-                        (f"Session pattern · {category}\n", palette.muted),
+                        (
+                            f"Session pattern · {category}\n"
+                            if decision.remember_pattern else "One action only",
+                            palette.muted,
+                        ),
                         (decision.remember_pattern, palette.text),
                     ),
                     id="approval-scope",
                 )
             with VerticalScroll(id="approval-details-scroll"):
                 details = Text(decision.reason, style=palette.text)
-                details.append(
-                    "\nAllow once permits this request. Session allows future matches "
-                    "of the pattern without asking again.",
-                    style=palette.muted,
-                )
+                if decision.remember_pattern:
+                    details.append(
+                        "\nAllow once permits this request. Session allows future matches "
+                        "of the pattern without asking again.",
+                        style=palette.muted,
+                    )
                 if decision.tool:
                     details.append(f"\nTool: {decision.tool}", style=palette.muted)
                 if decision.matching_rule is not None:
@@ -898,7 +918,8 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
             yield Button("D Show details", id="approval-toggle")
             with Horizontal(id="approval-buttons"):
                 yield Button("1 Allow once", id="once", variant="primary")
-                yield Button("2 Session", id="session")
+                if decision.remember_pattern:
+                    yield Button("2 Session", id="session")
                 yield Button("3/Esc Reject", id="reject", variant="error")
 
     def on_mount(self) -> None:
@@ -940,7 +961,8 @@ class ApprovalModal(ModalScreen[ApprovalChoice]):
         self.dismiss(ApprovalChoice.ONCE)
 
     def action_session(self) -> None:
-        self.dismiss(ApprovalChoice.SESSION)
+        if self.request.decision.remember_pattern:
+            self.dismiss(ApprovalChoice.SESSION)
 
     def action_reject(self) -> None:
         self.dismiss(ApprovalChoice.REJECT)

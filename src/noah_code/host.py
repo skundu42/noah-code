@@ -844,6 +844,8 @@ class AgentHost(HostCommandsMixin):
         agent.v.model = _clean_control_chars(meta.model)
 
         agent._approvals.set_handler(self.ui.ask_approval)
+        if hasattr(agent, "browse"):
+            agent.browse.bind(self._browser_session)
         agent.ask.set_handler(self.ui.ask_questions)
         agent.ws.set_shell_chunk_handler(self._on_shell_chunk)
         set_handover = getattr(agent.ws, "set_deadline_handover_handler", None)
@@ -2232,12 +2234,35 @@ class AgentHost(HostCommandsMixin):
             f"Credentials: {credential_hint}{suffix}"
         )
 
+    async def _browser_session(self) -> Any:
+        """Only start an explicitly configured, user-owned isolated preset on demand."""
+        from noah_code.browser import is_browser_preset
+        from noah_code.mcp_setup import load_mcp_servers, mcp_source_is_trusted
+
+        for name in ("browser", "playwright"):
+            server = getattr(self.agent, name, None)
+            if name in self._mcp_attached and getattr(server, "_noah_isolated_browser", False):
+                return server
+        servers, sources = await asyncio.to_thread(
+            load_mcp_servers, self.workspace.root, self.config,
+            extra_servers=self._client_mcp_servers or None,
+        )
+        for name in ("browser", "playwright"):
+            if name in self._mcp_attached or not mcp_source_is_trusted(sources.get(name, "")):
+                continue
+            if is_browser_preset(servers.get(name, {})):
+                await self._attach_server(name, servers[name], trusted=True, startup=True)
+                return getattr(self.agent, name)
+        raise RuntimeError(
+            "No trusted Playwright preset. Run noah browser setup with the mcp extra installed."
+        )
+
     async def connect_mcp_server(self, name: str) -> str:
         """Attach one configured MCP server to the live agent."""
 
         if name in self._mcp_attached:
             return f"MCP server {name} is already connected"
-        from noah_code.mcp_setup import attach_mcp_server, load_mcp_servers, mcp_source_is_trusted
+        from noah_code.mcp_setup import load_mcp_servers, mcp_source_is_trusted
 
         servers, sources = await asyncio.to_thread(
             load_mcp_servers,
@@ -2247,13 +2272,23 @@ class AgentHost(HostCommandsMixin):
         )
         if name not in servers:
             raise KeyError(f"unknown MCP server: {name}")
+        return await self._attach_server(
+            name, servers[name], trusted=mcp_source_is_trusted(sources.get(name, ""))
+        )
+
+    async def _attach_server(
+        self, name: str, spec: dict[str, Any], *, trusted: bool, startup: bool = False
+    ) -> str:
+        from noah_code.mcp_setup import attach_mcp_server
+
         attr = await attach_mcp_server(
             self.agent,
             name,
-            servers[name],
+            spec,
             engine=self.agent.engine,
             approvals=self.agent.approvals,
-            trusted=mcp_source_is_trusted(sources.get(name, "")),
+            trusted=trusted,
+            startup=startup,
         )
         self._mcp_attached.add(name)
         self._mcp_errors.pop(name, None)
@@ -2678,10 +2713,12 @@ class AgentHost(HostCommandsMixin):
 
         from noah_code.llm import reasoning_overrides
 
+        if model.startswith("antigravity/"):
+            return []
         names = [
             name
             for name in self.config.reliability.retries.fallback_models
-            if name and name != model
+            if name and name != model and not name.startswith("antigravity/")
         ]
         return list(
             await asyncio.gather(
@@ -2766,6 +2803,8 @@ class AgentHost(HostCommandsMixin):
     def _deliver_expanded(self, agent: Any, expanded: Any) -> None:
         self._active_context_paths.update(Path(path).resolve() for path in expanded.paths)
         if expanded.images:
+            if self.meta and self.meta.model == "antigravity/auto":
+                raise ValueError("Antigravity currently accepts text and file references only")
             agent.media.queue(expanded.images)
             self.ui.render(
                 HostEvent(
@@ -2898,8 +2937,9 @@ class AgentHost(HostCommandsMixin):
                     f"{self.config.reliability.session_max_bytes:,} bytes); "
                     "archive or delete old sessions before continuing"
                 )
-        await asyncio.to_thread(agent.refresh_context_sources)
-        agent.inject_status_snapshot()
+        external = bool(self.meta and self.meta.model == "antigravity/auto")
+        if not external:
+            await agent.refresh_turn_context()
         background_origin = self._background_task_origin(agent)
         if runtime is not None:
             if run_id is None:
@@ -2947,13 +2987,14 @@ class AgentHost(HostCommandsMixin):
                 self._deliver_expanded(agent, expanded)
 
             if not recovery and self.meta and self.meta.title == "untitled":
-                if self.config.efficiency.deterministic_titles:
+                if external or self.config.efficiency.deterministic_titles:
                     self._set_session_title(_deterministic_title(text))
                 else:
                     self._start_title_task(text, background_origin)
 
             # Overlap standby sandbox worker boot with Turn 1's LLM request.
-            self._maybe_prewarm_sandbox(agent)
+            if not external:
+                self._maybe_prewarm_sandbox(agent)
 
             while True:
                 try:
@@ -2966,11 +3007,23 @@ class AgentHost(HostCommandsMixin):
                     from noah_code.model_streaming import model_stream
 
                     self._last_agent_message = ""
-                    with model_stream(self._on_model_stream):
-                        result = await _handle_with_overflow_recovery(
-                            agent, notification, render=self.ui.render
+                    if external:
+                        if agent.mode != "build":
+                            raise PermissionError("Antigravity requires build mode. Switch with /build.")
+                        messages = notification.get("user_messages")
+                        if recovery or not messages:
+                            raise RuntimeError("Resend your prompt to start a new Antigravity turn.")
+                        reply_text = await agent._llm.run_antigravity_turn(
+                            "\n\n".join(messages), self.workspace.root, agent.engine,
+                            agent.approvals, self._on_model_stream,
                         )
-                    stop_kind, explanation, reply_text = _turn_outcome(result)
+                        stop_kind, explanation = "DONE", ""
+                    else:
+                        with model_stream(self._on_model_stream):
+                            result = await _handle_with_overflow_recovery(
+                                agent, notification, render=self.ui.render
+                            )
+                        stop_kind, explanation, reply_text = _turn_outcome(result)
                     if (
                         reply_text
                         and reply_text != self._last_agent_message
@@ -3026,7 +3079,7 @@ class AgentHost(HostCommandsMixin):
                             await asyncio.to_thread(runtime.transition_run, run_id, "running")
                         if await self._apply_next_steer_async(agent):
                             continue
-                        agent.inject_status_snapshot(force=True)
+                        await agent.refresh_turn_context()
                         nooa_compat.queue_system_message(
                             agent,
                             "Background work changed state. Inspect self.processes.status() "
@@ -3100,7 +3153,7 @@ class AgentHost(HostCommandsMixin):
                 else:
                     await self._persist_async()
                     label = " ".join(text.split())[:80] or "turn"
-                    turn_mutated = bool(latest and (latest.mutations or latest.shell_may_bypass))
+                    turn_mutated = external or bool(latest and (latest.mutations or latest.shell_may_bypass))
                     self._skip_unchanged_checkpoint = (
                         not turn_mutated and self.last_checkpoint is not None
                     )
@@ -3108,7 +3161,7 @@ class AgentHost(HostCommandsMixin):
                         await self._capture_checkpoint(label)
                     finally:
                         self._skip_unchanged_checkpoint = False
-                    if exit_code == 0 and run_state == "completed":
+                    if not external and exit_code == 0 and run_state == "completed":
                         self._track_background_task(
                             self._maybe_remember(text, background_origin),
                             name="noah-memory",
@@ -3134,6 +3187,7 @@ class AgentHost(HostCommandsMixin):
             finally:
                 self._budget_guard.pause()
                 agent._current_run_id = None
+                agent._pending_verification = None
                 outcome = str(run_state)
                 if outcome == "running":
                     outcome = "failed"
@@ -3418,7 +3472,7 @@ class AgentHost(HostCommandsMixin):
                 if self.config.auto_approve:
 
                     async def _auto(req):  # noqa: ANN001
-                        if req.decision.action == "deny":
+                        if req.decision.action == "deny" or req.decision.category in {"computer", "antigravity"}:
                             return ApprovalChoice.REJECT
                         if req.decision.elevated_floor and not self.config.yolo:
                             return ApprovalChoice.REJECT

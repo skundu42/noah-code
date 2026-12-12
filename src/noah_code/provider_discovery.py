@@ -716,6 +716,12 @@ async def discover_models(
 
     if not 0 < timeout <= 30:
         raise ValueError("discovery timeout must be greater than zero and at most 30 seconds")
+    if provider == "antigravity":
+        return ModelDiscoveryResult(
+            (ModelInfo("auto", "Use the model selected in Antigravity CLI"),),
+            "antigravity",
+            "Google AI Account · agy acp --login · Antigravity manages tools and usage",
+        )
     if provider == "codex":
         from noah_code.codex_account import codex_models
         from noah_code.codex_rpc import CodexError

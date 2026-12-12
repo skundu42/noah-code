@@ -221,3 +221,81 @@ async def test_browser_mutation_denied_without_runtime_store(monkeypatch):
     with pytest.raises(PermissionError, match="plan mode"):
         await agent.browser._call_tool("browser_evaluate", {})
     assert executed == []
+
+
+@pytest.mark.asyncio
+async def test_browser_lazy_preset_connects_once_and_uses_gated_methods(tmp_path, monkeypatch):
+    from nooa.unifiedllm import FakeLLMClient
+
+    from noah_code.config import load_config
+    from noah_code.host import AgentHost
+    from noah_code.sessions import SessionStore
+    from noah_code.workspace import Workspace
+
+    workspace = Workspace(root=tmp_path.resolve())
+    cfg = load_config(
+        workspace.root,
+        cli_overrides={"session_dir": str(tmp_path / "sessions"), "auto_approve": False, "yolo": False},
+    )
+    connections = []
+    calls = []
+    prompts = []
+
+    async def call(name, arguments):
+        calls.append((name, arguments))
+        if name == "browser_take_screenshot":
+            return [SimpleNamespace(type="image", mimeType="image/jpeg", data="YWJj")]
+        return "textbox [ref=e2]" if name == "browser_snapshot" else "done"
+
+    def connect(name, **spec):
+        connections.append((name, spec))
+        return SimpleNamespace(_call_tool=call)
+
+    async def approve(request):
+        prompts.append(request.decision.target)
+        return ApprovalChoice.ONCE
+
+    home = tmp_path / "home"
+    monkeypatch.setattr("noah_code.mcp_setup._resolve_user_home", lambda *_: home)
+    fake = ModuleType("nooa.mcp")
+    fake.MCPManager = SimpleNamespace(create_from_server=connect)
+    monkeypatch.setitem(sys.modules, "nooa.mcp", fake)
+    monkeypatch.delenv("NOAH_CODE_COMPUTER", raising=False)
+    host = AgentHost(workspace, cfg, llm=FakeLLMClient(), store=SessionStore(cfg.session_dir))
+    try:
+        await host.start()
+        host.agent.approvals.set_handler(approve)
+        browser = host.agent.browse
+        assert "browse" in host.agent.tools.list()
+        assert not hasattr(host.agent, "computer")
+        with pytest.raises(RuntimeError, match="noah browser setup"):
+            await browser.snapshot()
+        configure_browser(home=home)
+        project = tmp_path / ".mcp.json"
+        project.write_text(json.dumps({"mcpServers": {"browser": browser_server_spec()}}))
+        with pytest.raises(RuntimeError, match="trusted Playwright"):
+            await browser.open("http://localhost/")
+        project.unlink()
+        with pytest.raises(ValueError, match="http"):
+            await browser.open("file:///tmp/private")
+        host.agent.set_mode("plan")
+        with pytest.raises(PermissionError):
+            await browser.click("e1")
+        assert not connections
+        host.agent.set_mode("build")
+        assert "ref=e2" in await browser.open("http://localhost:3000/")
+        await browser.fill("e2", "test")
+        await browser.click("e3")
+        assert (await browser.screenshot()).media_type == "image/jpeg"
+        assert len(connections) == 1
+        args = connections[0][1]["args"]
+        out = Path(args[args.index("--output-dir") + 1])
+        assert out.is_dir() and "--isolated" in args
+        assert calls[2] == ("browser_type", {"target": "e2", "text": "test", "submit": False})
+        assert prompts == [
+            "browser.browser_navigate", "browser.browser_type",
+            "browser.browser_click", "browser.browser_take_screenshot",
+        ]
+    finally:
+        await host.close()
+    assert not out.exists()

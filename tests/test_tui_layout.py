@@ -103,3 +103,66 @@ async def test_narrow_review_keeps_patch_visible_and_can_expand_diagnostics(tmp_
         await pilot.press("v")
         assert not app.screen.query_one("#diff-validation").display
         assert app.screen.query_one("#diff-hint").region.bottom < app.size.height
+
+
+async def test_sidebar_auto_resets_and_manual_choice_survives_narrow_window(tmp_path: Path) -> None:
+    host = _fake_host(tmp_path)
+    app = tui.NoahCodeApp(host, tui.TextualUI())
+    async with app.run_test(size=(132, 30)) as pilot:
+        rail = app.query_one("#context-rail")
+        assert not rail.display
+        app._append_entry(tui.TranscriptEntry("YOU", "Check the tests"))
+        await pilot.pause()
+        assert rail.display
+        host.meta.session_id = "new"
+        app._session_changed()
+        await pilot.pause()
+        assert not rail.display
+        await pilot.press("f8")
+        assert rail.display
+        await pilot.resize_terminal(80, 24)
+        await pilot.press("f8")
+        assert not rail.display
+        await pilot.resize_terminal(108, 24)
+        await pilot.pause()
+        assert rail.display
+
+
+async def test_small_window_preserves_draft_and_completion_help(tmp_path: Path) -> None:
+    host = _fake_host(tmp_path / ("项目" * 12))
+    app = tui.NoahCodeApp(host, tui.TextualUI())
+    async with app.run_test(size=(56, 18)) as pilot:
+        composer = app.query_one("#composer")
+        assert composer.content_size.height == 1
+        header = app.query_one("#header", Static)
+        assert header.content.cell_len <= header.content_size.width
+        assert "BUILD" in header.content.plain
+        composer.text = "/"
+        await pilot.pause()
+        app.update_chrome(force=True)
+        menu = app.query_one("#command-suggestions")
+        assert menu.region.height == 4
+        hint = app.query_one("#context-hint", Static)
+        assert "Enter run" in hint.content.plain and "choose" in hint.content.plain
+        offset = hint.content_region.offset - hint.region.offset
+        await pilot.click(hint, offset=(offset.x + hint.content.plain.index("Esc"), offset.y))
+        await pilot.pause()
+        assert not menu.display and composer.text == "/"
+
+
+async def test_resize_keeps_latest_reply_and_draft_visible(tmp_path: Path) -> None:
+    app = tui.NoahCodeApp(_fake_host(tmp_path), tui.TextualUI())
+    async with app.run_test(size=(80, 24)) as pilot:
+        app._append_entry(tui.TranscriptEntry("YOU", "Review the changes"))
+        app._append_entry(tui.TranscriptEntry("NOAH", "Review output\n" * 24 + "Done"))
+        composer = app.query_one("#composer")
+        composer.text = "Run the tests"
+        await pilot.pause()
+        await pilot.resize_terminal(48, 16)
+        await pilot.pause(tui.RESIZE_DEBOUNCE_SECONDS * 3)
+        assert composer.text == "Run the tests"
+        assert composer.region.bottom == 15
+        assert composer.region.right <= 48
+        assert app.query_one("#conversation").is_vertical_scroll_end
+        hint = app.query_one("#context-hint", Static)
+        assert hint.content.cell_len <= hint.content_size.width

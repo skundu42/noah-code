@@ -221,3 +221,30 @@ async def test_suite_wide_or_post_typo_pass_supersedes_same_label_cwd_only(tmp_p
     assert [(b["label"], b["command"], b["state"]) for b in remaining] == [
         ("ruff", "ruff check .", "failed")
     ]
+
+
+async def test_completion_uses_one_fresh_scan_and_keeps_unknown_evidence(tmp_path, monkeypatch):
+    ledger = CheckLedger(tmp_path)
+    record = await ledger.begin("pytest")
+    await ledger.finish(record, 1)
+    initial = await ledger.revision()
+    scans = []
+
+    def fingerprint():
+        scans.append(True)
+        return "changed" if len(scans) == 1 else None
+
+    monkeypatch.setattr(ledger, "_fingerprint", fingerprint)
+    assert (await ledger.completion_blockers(initial_revision=initial))[0]["state"] == "stale"
+    assert len(scans) == 1
+    assert (await ledger.completion_blockers(initial_revision=initial))[0]["state"] == "unknown"
+    assert len(scans) == 2
+
+
+async def test_validation_keeps_hidden_paths_distinct_and_rejects_parent_paths(tmp_path):
+    ledger = CheckLedger(tmp_path)
+    for path in (".config/app.py", "config/app.py", "../config/outside.py"):
+        ledger.record_validation_error_sync(path, language="Python", message="invalid")
+    assert {row["path"] for row in await ledger.snapshot()} == {".config/app.py", "config/app.py"}
+    assert ledger.clear_validation_error_sync(tmp_path / ".config/app.py")
+    assert [row["path"] for row in await ledger.snapshot()] == ["config/app.py"]

@@ -105,3 +105,21 @@ async def test_permission_details_can_be_opened_with_mouse(tmp_path: Path):
         await pilot.click("#approval-toggle")
         await pilot.pause()
         assert not app.screen.query_one("#approval-details-scroll").display
+
+
+async def test_computer_modal_only_allows_once_or_reject(tmp_path: Path):
+    from noah_code.permissions import PermissionEngine
+
+    request = _request()
+    request.decision = PermissionEngine(auto_approve=True).decide("computer", "Screenshot")
+    app = tui.NoahCodeApp(_fake_host(tmp_path), tui.TextualUI())
+    choices = []
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.push_screen(tui.ApprovalModal(request), choices.append)
+        await pilot.pause()
+        assert not app.screen.query("#session")
+        await pilot.press("2")
+        assert not choices
+        await pilot.press("1")
+        await pilot.pause()
+        assert choices == [ApprovalChoice.ONCE]
