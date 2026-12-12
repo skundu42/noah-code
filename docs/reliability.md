@@ -55,8 +55,73 @@ new one. Completed, failed, cancelled, and explicitly rejected work is never aut
 When an agent returns `WAIT`, Noah requires at least one live managed job. The host sleeps without
 spending model calls and wakes when a job reaches a terminal state or steering arrives. On a
 job wakeup, Noah refreshes workspace context and sends changed status to the model. Running
-jobs take priority over older finished jobs. Use `self.processes.status()` for durations and
+jobs take priority over older finished jobs. Use `await self.processes.status()` for durations and
 the complete list.
+
+## Tool execution and discovery
+
+Noah's native coding loop offers a small set of typed tools alongside `execute_python`
+and `return_result`. A plain user message enters the conversation directly. A provider
+can then request a single operation without asking Python to parse or execute a cell.
+
+| Direct tool | Example arguments | Purpose |
+| --- | --- | --- |
+| `ws_list` | `{"pattern":"*.py"}` | List matching paths |
+| `ws_read` | `{"path":"app.py","lines":[1,40]}` | Read text with inclusive line numbers |
+| `ws_search` | `{"pattern":"parse(","regex":false}` | Search for a literal string |
+| `ws_edit` | `{"path":"app.py","old":"x = 1","new":"x = 2"}` | Replace a unique match |
+| `ws_checks` | `{}` | Inspect recorded checks against the current workspace |
+| `tool_search` | `{"query":"diagnostics"}` | Find available tools by topic |
+
+These calls use the same workspace permissions, journal and verification checks as
+Python. A failed direct call stops the remaining calls in its response. Earlier successful
+calls stay applied. Use `await self.ws.apply_patch(changes)` for an atomic batch.
+
+Repeated `ws_read` requests for the same path and range recheck permissions and
+read the current file. Noah returns an unchanged marker or a unified diff when
+that saves space. Diff line numbers are relative to the requested range. Pass
+`{"path":"app.py","full":true}` to refresh the baseline. The in-memory cache holds
+up to 16 reads of at most 32,000 characters each. Oversized previews stay bounded.
+Compaction, pruning and a fresh session discard baselines. Python reads retain
+their usual text and edit anchors.
+
+For plain text requests, a source outline can supply declaration names, line
+numbers and imports from named files or cached symbol and module matches. Noah
+only uses already permitted sources, skips files over 128,000 bytes, and caps each
+outline at 400 characters. Import detection uses the Python syntax tree and
+best-effort patterns for other languages. An outline does not count as reading
+the file for editing.
+
+Discovery returns up to six short matches. Search again with an exact name such as
+`lsp.diagnostics` for its signature, return type and any examples. In Python, call
+`print(self.tools.search("diagnostics"))` or `print(self.tools.help("lsp.diagnostics"))`.
+Python also supports retained variables, edit anchors, parallel reads and local filtering.
+
+Before running a generated cell, Noah checks recognizable `self` calls against the
+available signatures. It reports the line number for missing or unexpected arguments,
+clear literal type mismatches and common `await` mistakes. An error anywhere in that
+preflight prevents the whole cell from starting. Dynamic calls, unpacked arguments
+and computed values still depend on runtime checks. This check does not roll back
+code that fails after execution begins.
+
+## Coding checkpoints
+
+Once the prompt reaches 70% of the compaction budget, Noah projects the last
+increase over the next two requests. If that would reach the budget, or usage
+already reaches 90%, it checks for stale output. This early pass runs locally
+and leaves the LLM summary threshold unchanged.
+
+Noah keeps recent events intact and replaces large or duplicate
+older outputs with recall links. The original text stays available through
+`await self.ws.read_output(output_id)` within the output store's retention window.
+The pruning pass preserves user input, direct edits, check results and scoped instructions.
+
+When a narrative summary is needed, Noah adds a bounded snapshot of the current plan,
+recent journaled file changes, explicit decisions and check statuses. Decision lines
+begin with `Decision:` in user or assistant messages. The snapshot gives unresolved
+checks priority over passing ones. It describes the workspace at compaction time.
+Use `ws_checks` to refresh the evidence after another change. File mutations made
+outside the workspace tools may be absent from the journal.
 
 ## File and external-effect safety
 
@@ -228,7 +293,7 @@ CodeAct sandbox isolation & `env_allowlist` scrubbing posture, and NOOA `0.0.13`
 MCP `tool_errors` vs. `transport_errors`, and resolved OTLP endpoint with HTTPS-upgrade status).
 Use `/status` for workspace/session state plus compact sandbox & harness posture, `/tokens` for
 model, cache usage, and harness telemetry counters, `F2` for activity (including cancelled partial
-output, MCP error classification, and captured-media badges), `self.processes.status()`/`logs()`
+output, MCP error classification, and captured-media badges), `await self.processes.status()` and `await self.processes.logs(job_id)`
 for managed jobs, and `/trace` for the resolved tracing destination (including automatic HTTP-to-HTTPS
 fallback probing via `nooa.tracing.resolve_otlp_endpoint`) and harness counters.
 

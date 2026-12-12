@@ -384,3 +384,26 @@ async def test_event_bridge_attaches_compact_edit_diff_metadata_on_tool_finish(t
 def test_visual_action_labels_omit_typed_values():
     assert _describe_code_activity('await self.computer.type_text("sample")') == "Computer type text"
     assert _describe_code_activity('await self.browse.fill("e2", "sample")') == "Browser fill"
+
+
+def test_python_error_shows_exception_after_long_traceback_and_before_hint() -> None:
+    manager = FakeEventManager()
+    emitted: list[HostEvent] = []
+    install_event_bridge(SimpleNamespace(event_manager=manager), emitted.append)
+    failure = "TypeError: WorkspaceTools.list() got an unexpected keyword argument 'pat'"
+    traceback = "Traceback (most recent call last):\n" + ("  frame\n" * 750)
+    manager.handlers["PythonOutput"](
+        SimpleNamespace(
+            tool_call_id="failed-cell",
+            execution_status=SimpleNamespace(value="error"),
+            error=traceback + "api_key=hidden-value\n" + failure + "\nHint: use pattern=",
+        )
+    )
+    finish = emitted[-1]
+    assert finish.kind == HostEventKind.TOOL_FINISH
+    assert finish.text == f"error · {failure}"
+    detail = finish.meta["error_detail"]
+    assert len(detail) <= 4010
+    assert failure in detail and "Hint: use pattern=" in detail
+    assert "hidden-value" not in detail
+    assert _describe_code_activity('files = await self.ws.list(pat="*")') == "Glob *"

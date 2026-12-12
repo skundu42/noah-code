@@ -66,6 +66,7 @@ _KNOWN_NESTED_SKILL_PATHS: frozenset[tuple[str, ...]] = frozenset(
         ("message",),
         ("tools", "list"),
         ("tools", "help"),
+        ("tools", "search"),
         ("ws", "edit"),
         ("ws", "inspect"),
         ("ws", "checks"),
@@ -166,6 +167,7 @@ _SYNC_SKILL_PATHS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("message",),
         ("task", "list"),
+        ("task", "status"),
     }
 )
 
@@ -228,6 +230,8 @@ _DIRECT_XML_TOOL_NAMES: tuple[str, ...] = (
     "ws_run",
     "ws_search",
     "ws_list",
+    "ws_checks",
+    "tool_search",
     "git.status",
     "git.diff",
     "git.log",
@@ -336,7 +340,10 @@ def _render_result_printer(path: tuple[str, ...], call_expr: str) -> str:
     if path == ("ws", "read"):
         return f"result = {call_expr}\nprint(getattr(result, 'text', result))"
     if path == ("ws", "search"):
-        return f"result = {call_expr}\nprint(getattr(result, 'stdout', result))"
+        return (
+            f"result = {call_expr}\nprint(result.stdout)\n"
+            "if result.stderr: print(result.stderr)"
+        )
     if path in {("ws", "list"), ("ws", "list_files")}:
         return f"result = {call_expr}\nprint('\\n'.join(result) if isinstance(result, list) else result)"
     if path == ("ws", "run"):
@@ -431,7 +438,7 @@ def _normalize_nested_args(path: tuple[str, ...], args: Mapping[str, Any]) -> di
             "body",
         ):
             normalized.pop(alias, None)
-    elif path == ("ws", "run"):
+    elif path in {("ws", "run"), ("processes", "start"), ("processes", "terminal_run")}:
         if "command" not in normalized and (
             cmd := _first_str(normalized, "cmd", "script", "shell_command")
         ):
@@ -440,7 +447,7 @@ def _normalize_nested_args(path: tuple[str, ...], args: Mapping[str, Any]) -> di
             normalized.pop(alias, None)
     elif path == ("ws", "search"):
         if "pattern" not in normalized and (
-            pat := _first_str(normalized, "query", "text", "search_pattern")
+            pat := _first_str(normalized, "pat", "query", "text", "search_pattern")
         ):
             normalized["pattern"] = pat
         if (
@@ -449,15 +456,24 @@ def _normalize_nested_args(path: tuple[str, ...], args: Mapping[str, Any]) -> di
             and (d := _first_str(normalized, "directory", "dir", "search_path"))
         ):
             normalized["path"] = d
-        for alias in ("query", "text", "search_pattern", "directory", "dir", "search_path"):
+        for alias in ("pat", "query", "text", "search_pattern", "directory", "dir", "search_path"):
             normalized.pop(alias, None)
     elif path in {("ws", "list"), ("ws", "list_files")}:
-        if "pattern" not in normalized and (glob_pat := _first_str(normalized, "glob")):
+        if "pattern" not in normalized and (glob_pat := _first_str(normalized, "pat", "glob")):
             normalized["pattern"] = glob_pat
         if "path" not in normalized and (d := _first_str(normalized, "directory", "dir")):
             normalized["path"] = d
-        for alias in ("glob", "directory", "dir"):
+        for alias in ("pat", "glob", "directory", "dir"):
             normalized.pop(alias, None)
+    elif path == ("ws", "apply_unified_diff"):
+        if "diff_text" not in normalized:
+            diff = _first_str(normalized, "diff", "patch", "unified_diff")
+            if diff is not None:
+                normalized["diff_text"] = diff
+        for alias in ("diff", "patch", "unified_diff"):
+            normalized.pop(alias, None)
+    elif path == ("skills", "activate") and "names" in normalized:
+        normalized.setdefault("patterns", normalized.pop("names"))
     elif path == ("web", "fetch"):
         if "url" not in normalized and (u := _first_str(normalized, "uri")):
             normalized["url"] = u
@@ -559,6 +575,9 @@ def translate_tool_call_to_python(
             raw = raw[len(prefix) :]
     lowered = raw.lower()
 
+    if lowered == "tool_search":
+        raw = lowered = "tools_search"
+
     # 1. Direct Python execution aliases
     if lowered in {"execute_python", "python", "run_python", "python_repl", "code_execution"}:
         code = _first_str(args, "code", "script", "source", "python_code")
@@ -569,8 +588,9 @@ def translate_tool_call_to_python(
         explanation = _first_str(args, "explanation", "summary", "reason")
         message = _first_str(args, "message", "answer", "response", "text")
         result_val = args.get("result")
-        if explanation is None and isinstance(result_val, Mapping):
-            explanation = _first_str(result_val, "explanation", "summary", "reason")
+        if isinstance(result_val, Mapping):
+            explanation = explanation or _first_str(result_val, "explanation", "summary", "reason")
+            message = message or _first_str(result_val, "message", "answer", "response", "text")
         if explanation is None and isinstance(result_val, str) and result_val.strip():
             message = message or result_val.strip()
             explanation = " ".join(result_val.split())[:80]
@@ -658,7 +678,7 @@ def translate_tool_call_to_python(
         return _render_result_printer(("ws", "run"), f"await self.ws.run({kw})") if kw else None
 
     if lowered in {"grep", "ripgrep", "rg", "search_files", "grep_search", "search", "find_in_files"}:
-        pattern = _first_str(args, "pattern", "query", "text", "search_pattern")
+        pattern = _first_str(args, "pattern", "pat", "query", "text", "search_pattern")
         if not pattern:
             return None
         search_kwargs: dict[str, Any] = {"pattern": pattern}
@@ -666,14 +686,15 @@ def translate_tool_call_to_python(
             search_kwargs["path"] = p
         if isinstance(args.get("paths"), str | list):
             search_kwargs["paths"] = args["paths"]
-        if isinstance(args.get("regex"), bool):
-            search_kwargs["regex"] = args["regex"]
+        for option in ("regex", "glob", "context_lines", "case_sensitive", "files_only"):
+            if option in args:
+                search_kwargs[option] = args[option]
         kw = _format_kwargs(search_kwargs)
         return _render_result_printer(("ws", "search"), f"await self.ws.search({kw})") if kw else None
 
     if lowered in {"glob", "find_files", "list_files", "ls", "list_dir"}:
         list_kwargs: dict[str, Any] = {}
-        if pat := _first_str(args, "pattern", "glob"):
+        if pat := _first_str(args, "pattern", "pat", "glob"):
             list_kwargs["pattern"] = pat
         if p := _first_str(args, "path", "directory", "dir"):
             list_kwargs["path"] = p
@@ -748,6 +769,12 @@ def translate_tool_call_to_python(
     if resolved_path is None:
         return None
 
+    # The path form of replace() uses positional names match/new_text/new.
+    # Route named path/old/new calls through the equivalent edit() contract.
+    if resolved_path == ("ws", "replace") and set(args) == {"path", "old", "new"}:
+        if ("ws", "edit") not in effective_allowed:
+            return None
+        resolved_path = ("ws", "edit")
     normalized_args = _normalize_nested_args(resolved_path, args)
     kw = _format_kwargs(normalized_args)
     if kw is None:

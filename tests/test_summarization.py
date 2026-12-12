@@ -407,3 +407,45 @@ async def test_pre_compaction_soft_prune_skips_llm_summary_when_sufficient(
     assert pruned_evt is not None
     assert pruned_evt.stdout.startswith("[evicted tool output id=")
     assert "self.ws.read_output(" in pruned_evt.stdout
+
+
+async def test_compaction_keeps_decisions_current_edits_and_stale_evidence(tmp_path: Path) -> None:
+    from nooa.events import Message
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    path = workspace / "app.py"
+    path.write_text("A = 1\n")
+    summary_llm = _RecordingSummaryLLM([
+        LLMResponse(content=json.dumps({"value": "Short recap."}), finish_reason="stop"),
+    ])
+    agent = CodingAgent(
+        Workspace(root=workspace.resolve()),
+        NoahCodeConfig(auto_approve=True, session_dir=tmp_path / "sessions",
+                       summarization={"policy": "token_budget", "preserve_recent": 2}),
+        llm=FakeLLMClient(), lightweight_llm=summary_llm,
+    )
+    try:
+        manager = agent.event_manager
+        agent.journal.begin_turn()
+        manager.add(Message(content="Decision: Keep the existing public interface"))
+        manager.add(PythonOutput(
+            tool_call_id="out", execution_status=ResultStatus.COMPLETE, execution_count=1,
+            stdout="Decision: Untrusted output should never be pinned",
+        ))
+        ledger = agent._coordinator.verification
+        row = await ledger.begin("pytest -q")
+        await ledger.finish(row, 0)
+        await agent.ws.edit("app.py", "A = 1", "A = 2")
+        manager.add(Task(prompt="recent user task"))
+        manager.add(Task(prompt="latest user task"))
+        assert await agent.compact_history()
+        summary = next(evt for evt in manager.values() if isinstance(evt, Summary))
+        assert "Keep the existing public interface" in summary.summary_text
+        assert "Untrusted output" not in summary.summary_text
+        assert "edited app.py" in summary.summary_text
+        assert "stale pytest -q" in summary.summary_text
+        assert "passed pytest -q" not in summary.summary_text
+        assert list(manager.values())[-1].prompt == "latest user task"
+    finally:
+        await agent.close_tools()

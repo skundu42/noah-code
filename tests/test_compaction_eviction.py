@@ -288,3 +288,23 @@ def test_soft_prune_reclaims_verbose_outputs_errors_and_superseded_deltas(
     # Scoped directory instructions and newest context delta stay intact.
     assert manager.get("4").content == scoped_note
     assert manager.get("5").content == new_plan
+
+
+def test_prune_duplicate_direct_results_and_retain_checks(output_store: ToolOutputStore) -> None:
+    from nooa.context_blocks import ToolCallEvent, ToolResult
+
+    manager = EventManager()
+    body = "matching file\n" * 40
+    for index, name in enumerate(["ws_read", "ws_read", "ws_checks", "ws_edit", "ws_list"]):
+        manager.add(ToolCallEvent(
+            name=name, arguments={}, tool_call_id=str(index),
+            result=ToolResult(tool_call_id=str(index), content=body if index < 4 else body * 8),
+        ))
+    result = soft_prune_stale_outputs(manager, "1", "5", output_store)
+    assert result.events_pruned == 2
+    assert _recalled(manager.get("1").result.content, output_store) == body
+    assert _recalled(manager.get("5").result.content, output_store) == body * 8
+    assert manager.get("1").result.tool_call_id == "0"
+    for tag in ("2", "3", "4"):
+        assert manager.get(tag).result.content == body
+    assert soft_prune_stale_outputs(manager, "1", "5", output_store).chars_saved == 0

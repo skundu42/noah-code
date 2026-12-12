@@ -179,6 +179,26 @@ class SnapshotJournal:
 
         return self._turns[-1] if self._turns else None
 
+    def recent_edits(self, limit: int = 8) -> list[str]:
+        """Latest journaled change per path, including an in-progress turn."""
+        changes: dict[str, str] = {}
+        for turn in [self._current, *reversed(self._turns)]:
+            if turn is None:
+                continue
+            for mutation in reversed(turn.mutations):
+                if len(changes) >= limit:
+                    return list(changes.values())
+                if mutation.pre_hash == mutation.post_hash:
+                    continue
+                path = Path(mutation.path)
+                if self._root and path.is_relative_to(self._root):
+                    path = path.relative_to(self._root)
+                action = "deleted" if mutation.post_hash is None else (
+                    "edited" if mutation.existed_before else "created"
+                )
+                changes.setdefault(mutation.path, f"{action} {path}")
+        return list(changes.values())
+
     def last_turn_reversible(self) -> bool:
         if not self._turns:
             return False

@@ -237,3 +237,101 @@ def test_lsp_contracts_and_polyglot_workspace_docs_are_bounded_and_complete() ->
     run_help = catalog.help("ws.run")
     assert "git status --short" in run_help
     assert "python -m unittest" not in run_help
+
+
+def _assert_tool_calls_bind(source: str, methods: dict[str, Any]) -> None:
+    """Validate example syntax and binding without running model-provided code."""
+    tree = ast.parse(source)
+    awaited = {node.value for node in ast.walk(tree) if isinstance(node, ast.Await)}
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        name = ast.unparse(call.func)
+        if not name.startswith("self."):
+            continue
+        method = methods[name.removeprefix("self.")]
+        assert (call in awaited) == inspect.iscoroutinefunction(method), source
+        try:
+            inspect.signature(method).bind(
+                *call.args, **{kw.arg: kw.value for kw in call.keywords}
+            )
+        except TypeError as exc:
+            pytest.fail(f"{source}: {exc}")
+
+
+async def test_model_examples_and_translations_match_live_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    from nooa.unifiedllm import FakeLLMClient
+
+    from noah_code.agent import (
+        _NOAH_CODEACT_INSTRUCTIONS,
+        _NOAH_CODEACT_INSTRUCTIONS_COMPACT,
+        CodingAgent,
+    )
+    from noah_code.config import NoahCodeConfig
+    from noah_code.llm_replies import translate_tool_call_to_python
+    from noah_code.workspace import Workspace
+
+    # Include optional tools in the reference without accessing a real desktop or network.
+    monkeypatch.setenv("NOAH_CODE_COMPUTER", "1")
+    agent = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(session_dir=tmp_path / "sessions"),
+        llm=FakeLLMClient(),
+    )
+    try:
+        broker = _PermissionSandboxedExecutor
+        methods = {}
+        for path in broker._EXACT_PATHS - broker._VALUE_PATHS:
+            target = agent
+            for part in path:
+                target = getattr(target, part)
+            assert callable(target), path
+            methods[".".join(path)] = target
+        assert methods.keys() == agent.tools._contracts.keys()
+        assert _DETAILS.keys() <= methods.keys()
+        for details in _DETAILS.values():
+            for example in details.examples:
+                _assert_tool_calls_bind(example, methods)
+        for prompt in (_NOAH_CODEACT_INSTRUCTIONS, _NOAH_CODEACT_INSTRUCTIONS_COMPACT):
+            for snippet in re.findall(r"`([^`]+)`", prompt):
+                if "self." in snippet and "(" in snippet:
+                    _assert_tool_calls_bind(snippet, methods)
+        # Replies parsed before a live agent is available use the static async flags.
+        for name, method in methods.items():
+            args = {
+                p.name: "example" for p in inspect.signature(method).parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+            }
+            for alias in (name, name.replace(".", "_")):
+                code = translate_tool_call_to_python(alias, args)
+                assert code and f"self.{name}(" in code, (alias, code)
+                _assert_tool_calls_bind(code, methods)
+    finally:
+        await agent.close_tools()
+
+
+async def test_readonly_child_help_omits_blocked_broker_calls(tmp_path: Path) -> None:
+    from nooa.unifiedllm import FakeLLMClient
+
+    from noah_code.agent import CodingAgent
+    from noah_code.config import NoahCodeConfig
+    from noah_code.workspace import Workspace
+
+    agent = CodingAgent(
+        Workspace(root=tmp_path.resolve()),
+        NoahCodeConfig(mode="plan", session_dir=tmp_path / "sessions"),
+        llm=FakeLLMClient(),
+        nested=True,
+    )
+    try:
+        assert "self.lsp.diagnostics(" in agent.tools.help("lsp.diagnostics")
+        assert "rename_apply" not in agent.tools.list("lsp")
+        for path in _PermissionSandboxedExecutor._READONLY_BLOCKED_PATHS:
+            assert agent.tools.help(".".join(path)).startswith("Unknown tool")
+    finally:
+        await agent.close_tools()

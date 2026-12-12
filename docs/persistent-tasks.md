@@ -14,7 +14,9 @@ report = await self.task.follow_up(child_id, "Now inspect the refresh-token path
 
 `start`, `status`, `wait`, and `cancel` return JSON containing the child ID,
 workspace directory, state, and bounded last result. `status()` lists recent
-children. `wait` accepts 0–60 seconds and does not cancel a child on timeout.
+children with result previews of up to 240 characters. Pass a child ID for its
+bounded report, directory and any warnings. Status responses omit the original
+assignment and private patch baselines. `wait` accepts 0–60 seconds and does not cancel a child on timeout.
 `follow_up` returns the report by default; use `background=True` to return the
 queued child's JSON immediately. A running child must finish or be cancelled
 before it receives a follow-up. Use `await self.task.cancel(child_id)` to stop
@@ -41,6 +43,9 @@ or `noah worktree list`, then remove it with `noah worktree remove NAME` when
 finished. Plan mode cannot create worktrees. Use foreground `self.task.run` for
 intentional edits in the shared parent workspace.
 
+The parent receives a bounded report with final findings, relevant evidence and
+blocking questions. Repeated progress messages are collapsed. Set
+`efficiency.subagent_result_max_chars` to adjust the report limit (default 4,000).
 Each child saves its NOOA conversation and variables in a private SQLite file
 under the parent's session directory. Reopening the parent retains child status
 and permits follow-ups using that context. Previously queued/running children

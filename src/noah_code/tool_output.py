@@ -132,7 +132,7 @@ class ToolOutputStore:
         omitted_lines = max(len(lines) - head_lines - tail_lines, 0)
         notice = (
             f"\n...[{omitted_lines} lines omitted; full output id={output_id}; "
-            f"read with self.ws.read_output('{output_id}', lines=(START, END))]...\n"
+            f"read with await self.ws.read_output('{output_id}', lines=(1, 100))]...\n"
         )
         available = max(max_chars - len(notice), 2)
         head_chars = max(available * 2 // 3, 1)

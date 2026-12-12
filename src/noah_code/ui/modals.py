@@ -3261,12 +3261,14 @@ class ActivityHistoryScreen(ModalScreen[None]):
         self._selected = record
         detail = self.query_one("#activity-detail", RichLog)
         detail.clear()
-        meta_parts = [
-            record.tool,
-            record.state,
-            f"{record.duration:.2f}s",
-            f"{record.line_count} lines",
-        ]
+        output_body = record.output
+        if record.state == "error" and record.result and record.result not in output_body:
+            output_body = "\n".join(filter(None, (output_body.rstrip(), record.result)))
+        output_body = output_body or record.result
+        lines = max(record.line_count, len(output_body.splitlines()))
+        meta_parts = [record.tool, record.state, f"{record.duration:.2f}s"]
+        if lines:
+            meta_parts.append("1 line" if lines == 1 else f"{lines} lines")
         if record.partial_output:
             meta_parts.append("partial output preserved")
         if record.mcp_error_kind == "tool_error":
@@ -3298,7 +3300,6 @@ class ActivityHistoryScreen(ModalScreen[None]):
             else:
                 for block in self._collapsed_block("ACTION", record.detail):
                     detail.write(block)
-        output_body = record.output or record.result or ""
         if "output" in sections or not output_body:
             detail.write(Text("▼ OUTPUT", style=f"bold {palette.warning}"))
             for line in output_body.splitlines() or ["(no captured output)"]:

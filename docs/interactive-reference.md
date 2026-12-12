@@ -468,14 +468,14 @@ noise on non-LSP files.
 
 Long-running commands use `self.processes.start`, `logs`, `status`, `input`, and `stop`. Jobs are
 owned by the current session, run in separate process groups, have bounded runtime and durable
-JSONL output, and are terminated when Noah closes. After an abnormal exit, startup verifies the
+JSONL output, and stop when Noah closes unless started with `detach=True`. After an abnormal exit, startup verifies the
 recorded process identity before cleaning an orphan. `logs` accepts a cursor and returns only new
 output, including output from jobs recovered after restart. Lifecycle updates appear in the TUI
 without copying continuous logs into model context. An agent waiting for a job wakes and continues
 the same turn when the job finishes.
 
 For command sequences that benefit from retained shell state, the agent can open multiple named
-sessions with `self.processes.open_terminal(name)`, run commands with `terminal_run`, inspect them
+sessions with `await self.processes.open_terminal(name)`, run commands with `terminal_run`, inspect them
 with `terminal_status`, and close them with `close_terminal`. Each command passes through the same
 permission and checkpoint policy as an ordinary shell command; raw `input` is blocked for managed
 terminals so an approved shell cannot become a permission bypass. Terminal stderr is merged into
@@ -483,14 +483,14 @@ its ordered output stream, and session state such as the current directory persi
 
 ### Subagents, web, questions, and attachments
 
-The parent agent can run isolated NOOA subagents with `self.task.run("explore", ...)` or
-`self.task.run("general", ...)`. Explore is read-only. General can edit but does not own todos.
+The parent agent can run isolated NOOA subagents with `await self.task.run("explore", prompt)` or
+`await self.task.run("general", prompt)`. Explore is read-only. General can edit but does not own todos.
 Custom agents are markdown files in `.noah-code/agents/` or `~/.config/noah-code/agents/`. List
 them with `/agents`. Repository files cannot replace the built-in `explore` or `general` agents,
 and unsafe linked or oversized repository definitions are ignored. Plan mode can run read-only
 agents only. Read-only agents may run concurrently; mutating agents share one serialized mutation
 lane so parallel delegation cannot corrupt the checkout.
-For coordinated work, `self.task.collaborate(objective, assignments, lead="general")` fans out
+For coordinated work, `await self.task.collaborate(objective, assignments, lead="general")` fans out
 bounded assignments and then hands all reports to one lead agent for conflict resolution and a
 single synthesis. Agent lifecycle records and terminal/job state appear in the context rail and
 the live `F4` work ledger. `/work` opens that panel in the TUI and provides text in the console.
@@ -515,7 +515,7 @@ workflow="review")`. Teams use the session's shared budget, permissions, cancell
 checkpoint lifecycle. Their reports include blockers and observed validation; a team finishing
 does not itself mean tests passed. `/team build` never switches out of plan mode automatically.
 
-`self.web.fetch(url)` and `self.web.search(query)` are read-only and allowed by default. Fetch
+`await self.web.fetch(url)` and `await self.web.search(query)` are read-only and allowed by default. Fetch
 follows a bounded number of redirects and accepts only public HTTP(S) destinations; private,
 loopback, link-local, and mixed public/private DNS results are rejected at every hop. Search uses
 Tavily, Brave, or Exa automatically when `TAVILY_API_KEY`, `BRAVE_API_KEY`, or `EXA_API_KEY` is
@@ -524,7 +524,7 @@ Use `source="issues"` or `source="repositories"` to search public GitHub content
 After `noah browser setup`, `await self.browse.open(url)` returns the page tree.
 Use `print(self.tools.help("browse"))` to inspect actions. [Desktop access](browser.md#desktop-control)
 requires a separate opt-in and one-time approvals.
-`self.ask.question(header, prompt, options)` pauses the turn for a structured choice.
+`await self.ask.question(header, prompt, options)` pauses the turn for a structured choice.
 
 ### Fuzzy `@` mentions (`@file`, `@agent`, `@sym:`)
 

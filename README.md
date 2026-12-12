@@ -70,6 +70,10 @@ including GPT-6.3 Astra, Claude Sonnet 5.5 and Gemini 4 Neon.
 
 ## Why Noah
 
+- **Direct tools and Python working together.** Noah can list, read, search, edit and inspect
+  check results without generating a Python cell. For multi-step work it can combine tools in
+  Python. [Tool discovery and preflight](docs/reliability.md#tool-execution-and-discovery)
+  help it find the right method and catch invalid calls before a cell changes files.
 - **Universal model adaptation.** A structured model capability registry automatically selects Chat
   Completions vs. OpenAI Responses API transport (with incremental streaming on both), clamps
   unsupported reasoning parameters per model, discovers live models across cloud APIs and local
@@ -103,8 +107,9 @@ including GPT-6.3 Astra, Claude Sonnet 5.5 and Gemini 4 Neon.
   history with `/undo --conversation`, and save prompt drafts across restarts with `/stash`.
 - **Token-efficient by construction.** Lean tool-output bounds with disk-backed recall, lazy MCP
   loading by default (`efficiency.lazy_mcp = true`), cache-stable static-first request prefixes,
-  zero-LLM-cost soft pruning of stale outputs and superseded deltas, adaptive context-window
-  compaction, selective memory distillation, and route-aware cache telemetry via `/tokens`.
+  removal of repeated output and superseded updates, [coding checkpoints](docs/reliability.md#coding-checkpoints)
+  with recent edits and verification evidence, selective memory distillation, and cache telemetry
+  via `/tokens`.
 - **OpenCode-grade TUI craft.** Signal-only chrome with a unified live turn bar (concrete
   file/shell/LSP action, elapsed time, and active todo), coalesced exploration rows, deduplicated
   inline edit diff cards, 13 built-in semantic themes + `auto` terminal detection + custom JSON
@@ -443,6 +448,7 @@ noah update       # alias: noah upgrade
 - [HTTP service and ACP](docs/service.md)
 - [Browser tools](docs/browser.md)
 - [Lifecycle hooks](docs/lifecycle-hooks.md)
+- [Noah Code, Pi and OpenCode feature comparison](docs/agent-comparison.md)
 - [Matched agent evaluation](docs/evaluation.md)
 - [Recorded comparison results](docs/evaluation-results.md)
 - [OpenCode v2 comparison and remaining gaps](docs/opencode-v2-comparison.md)

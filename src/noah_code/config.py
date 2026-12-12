@@ -97,6 +97,11 @@ class EfficiencyConfig(BaseModel):
     deterministic_titles: bool = True
     memory_distillation: Literal["off", "heuristic", "always"] = "heuristic"
     lazy_mcp: bool = True
+    incremental_reads: bool = True
+    semantic_context: bool = True
+    adaptive_routing: bool = True
+    adaptive_reasoning: bool = True
+    predictive_pruning: bool = True
     context_token_budget: int = Field(default=64_000, ge=4000, le=1_000_000)
     max_output_lines: int = Field(default=250, ge=20, le=5000)
     max_search_results: int = Field(default=100, ge=10, le=1000)

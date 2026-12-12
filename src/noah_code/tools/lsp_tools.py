@@ -39,6 +39,7 @@ from noah_code.lsp_catalog import (
     server_candidates_for_language,
 )
 from noah_code.permissions import PermissionCategory, PermissionEngine, is_secret_path
+from noah_code.secure_files import read_text_bounded
 from noah_code.workspace import Workspace, parse_porcelain_z
 
 _LANGUAGES: dict[str, str] = LANGUAGE_EXTENSIONS
@@ -1180,6 +1181,53 @@ def _walk_python_stmts(
                 _walk_python_stmts(case.body, rel, class_stack, found)
 
 
+_SOURCE_PATH = re.compile(r"(?<![\w./-])(?:\./)?(?:[\w.-]+/)*[\w-]+\.[a-zA-Z0-9]+\b")
+_IMPORT = re.compile(
+    r"""(?:\b(?:from|import)\s+["']|\b(?:require|import)\(\s*["']|"""
+    r"""^[ \t]*(?:use\s+|#include\s*["'<]|import\s+(?=[\w.]+;)))"""
+    r"""([@\w./:-]+)""", re.MULTILINE
+)
+
+
+def _outline(repository: RepositoryMap, path: Path, terms: set[str]) -> str:
+    """Extract names only. Never start a language server or import project code."""
+    cap = min(repository.max_file_bytes, 128_000)
+    if not path.is_file() or path.stat().st_size > cap:
+        return ""
+    rel = path.relative_to(repository.root)
+    source = read_text_bounded(repository.root, rel, max_bytes=cap)
+    if source.truncated or "\0" in source.text or "\ufffd" in source.text:
+        return ""
+    text = source.text
+    if path.suffix.lower() in {".py", ".pyi"}:
+        tree = ast.parse(text)
+        symbols: list[RepositorySymbol] = []
+        _walk_python_stmts(tree.body, str(rel), (), symbols)
+        imports: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imports.append("." * node.level + node.module)
+                else:
+                    imports.extend("." * node.level + alias.name for alias in node.names)
+    else:
+        symbols = repository._extract(path, text)
+        imports = _IMPORT.findall(text)
+    symbols.sort(key=lambda item: (
+        item.name.rsplit(".", 1)[-1].casefold() not in terms, item.line
+    ))
+    names = [f"{sym.name[:70]}:{sym.line}" for sym in symbols[:6]]
+    dependencies = list(dict.fromkeys(name[:70] for name in imports if name))[:5]
+    if not names and not dependencies:
+        return ""
+    row = f"{rel} — " + ", ".join(names)
+    if dependencies:
+        row += " | imports " + ", ".join(dependencies)
+    return row[:400]
+
+
 class RepositoryMap:
     """Lazy, mtime-keyed declaration map with cross-file reference ranking."""
 
@@ -1211,6 +1259,16 @@ class RepositoryMap:
         self._cache[path] = (*key, symbols)
         self._token_cache[path] = (*key, tokens)
         return symbols, tokens
+
+    def cached_paths_for(self, identifiers: set[str]) -> list[str]:
+        """Use cached names only to select candidates, then authorize and parse fresh."""
+        matches: list[str] = []
+        for path, (_, _, symbols) in self._cache.copy().items():
+            if any(sym.name.rsplit(".", 1)[-1] in identifiers for sym in symbols):
+                matches.append(str(path.relative_to(self.root)))
+                if len(matches) == 3:
+                    break
+        return matches
 
     def symbols_for(self, path: Path) -> list[RepositorySymbol]:
         symbols, _tokens = self._load_file(path)
@@ -1887,6 +1945,59 @@ class LSPTools(Skill):
             tuple[str, str, int, tuple[int, int], str], Any
         ] = OrderedDict()
         self._map = RepositoryMap(workspace.root, max_file_bytes=max_file_bytes)
+
+    @hidden
+    async def context_for_prompt(self, prompt: str) -> str:
+        """Suggest small outlines for named sources or matching indexed modules."""
+        if not self._enabled:
+            return ""
+        from noah_code.composer import get_cached_workspace_index
+
+        prompt = prompt[:6000]
+        words = set(_IDENT_RE.findall(prompt))
+        terms = {word.casefold() for word in words}
+        candidates = list(dict.fromkeys(
+            name for name in _SOURCE_PATH.findall(prompt) if language_for_path(Path(name))
+        ))[:8]
+        identifiers = {word for word in words if "_" in word or re.search(r"[a-z][A-Z]", word)}
+        if not candidates and identifiers:
+            candidates = self._map.cached_paths_for(identifiers)
+            index = get_cached_workspace_index(self._workspace.root)
+            if not candidates and index is not None:
+                stems = {word.replace("_", "").lower() for word in identifiers}
+                for name in index.files[:2500]:
+                    if Path(name).stem.replace("_", "").lower() in stems:
+                        candidates.append(name)
+                        if len(candidates) >= 3:
+                            break
+        rows: list[str] = []
+        for name in candidates:
+            if is_secret_path(name) or ".." in Path(name).parts:
+                continue
+            try:
+                path = self._workspace.resolve(name)
+                if path != self._workspace.root / name or is_secret_path(path):
+                    continue
+                language = language_for_path(path)
+                if not language or language in self._disabled_languages:
+                    continue
+                rel = self._workspace.relpath(path)
+                decisions = [
+                    self._engine.decide(category, rel, tool="lsp")
+                    for category in (PermissionCategory.READ, PermissionCategory.LSP)
+                ]
+                if not all(decision.allowed for decision in decisions):
+                    continue
+                for decision in decisions:
+                    await self._approvals.require(decision)
+                row = await asyncio.to_thread(_outline, self._map, path, terms)
+            except (OSError, ValueError, SyntaxError, RecursionError):
+                continue
+            if row and row not in rows:
+                rows.append(row)
+            if len(rows) == 3:
+                break
+        return "\n".join(rows)
 
     @hidden
     def set_workspace_tools(self, workspace_tools: Any) -> None:

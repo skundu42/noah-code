@@ -4503,7 +4503,9 @@ class NoahCodeApp(App[None]):
             if result_status in {"error", "failed", "fail"}
             else "complete"
         )
-        record.result = event.text
+        record.result = str(
+            event.meta.get("error_detail") or event.meta.get("result_preview") or event.text
+        )
         record.media_count = int(event.meta.get("media_count", 0) or 0)
         record.media_summary = str(event.meta.get("media_summary", "") or "")
         record.mcp_error_kind = str(event.meta.get("mcp_error_kind", "") or "").lower().strip()

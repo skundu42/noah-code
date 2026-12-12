@@ -26,9 +26,9 @@ session out of plan mode or onto another model without confirmation.
 
 ## Subagents
 
-The parent agent invokes nested NOOA agents with `self.task.run("explore", prompt)` or
-`self.task.run("general", prompt)`, and fans out independent units concurrently with
-`self.task.run_many([("explore", "..."), ("general", "...")])`. Each child gets isolated
+The parent agent invokes nested NOOA agents with `await self.task.run("explore", prompt)` or
+`await self.task.run("general", prompt)`, and fans out independent units concurrently with
+`await self.task.run_many([("explore", "..."), ("general", "...")])`. Each child gets isolated
 in-memory session storage, its own permission-engine clone (so concurrent children never race
 on mode), and the same approval broker. Read-only agents can fan out concurrently; agents that can
 mutate the checkout share one mutation lane and cannot write over each other. Results are bounded:
@@ -36,7 +36,7 @@ oversized transcripts are condensed by the lightweight model (fallback: truncati
 pointer) before they enter the parent's context. Tune with `subagent_result_max_chars` and
 `max_concurrent_subagents` under `[efficiency]`.
 
-Use `self.task.collaborate(objective, assignments, lead="general")` when parallel findings need a
+Use `await self.task.collaborate(objective, assignments, lead="general")` when parallel findings need a
 deliberate handoff. Contributors run under the same concurrency and mutation-lane rules, then the
 lead receives their bounded reports and returns one synthesized result. Live queued, running,
 completed, failed, and cancelled states are visible in the TUI work ledger (`F4`) and `/work`.

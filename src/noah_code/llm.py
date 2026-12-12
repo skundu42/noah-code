@@ -29,6 +29,26 @@ _REPLY_CAP_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _DEFAULT_MEDIA_RECOVERY_ATTEMPTS = 3
 _MEDIA_KINDS: tuple[str, ...] = ("image", "audio", "video", "pdf")
 _attempt_client: ContextVar[Any] = ContextVar("noah_resilient_attempt_client", default=None)
+# Scoped by the active CodeAct turn. Retry candidates may have different capabilities.
+simple_lookup: ContextVar[bool] = ContextVar("noah_simple_lookup", default=False)
+
+
+def _request_options(client: Any, options: dict[str, Any], tools: Any) -> dict[str, Any]:
+    """Lower reasoning only for supported, otherwise unconfigured lookup calls."""
+    if not simple_lookup.get() or not tools or "reasoning_effort" in options:
+        return options
+    config = getattr(client, "config", None)
+    if isinstance(config, Mapping) and config.get("reasoning_effort"):
+        return options
+    caps = getattr(client, "_model_capabilities", None) or getattr(client, "capabilities", None)
+    if caps is None or not getattr(caps, "supports_reasoning", False):
+        return options
+    for effort in ("minimal", "low"):
+        if effort in (getattr(caps, "supported_reasoning_efforts", None) or ()):
+            return {**options, "reasoning_effort": effort}
+    return options
+
+
 _RESILIENT_CLASS_LOCK = threading.Lock()
 
 
@@ -614,7 +634,7 @@ class _ResilientLLMImpl(_UnifiedLLMBase):
                         messages,
                         tools=tools,
                         output_model=output_model,
-                        **call_kwargs,
+                        **_request_options(client, call_kwargs, tools),
                     )
                     response = await asyncio.wait_for(
                         call,
@@ -679,7 +699,7 @@ class _ResilientLLMImpl(_UnifiedLLMBase):
                         messages,
                         tools=tools,
                         output_model=output_model,
-                        **call_kwargs,
+                        **_request_options(client, call_kwargs, tools),
                     )
                     _attempt_client.set(None)
                     self._mark_success(client_index)

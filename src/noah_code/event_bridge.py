@@ -11,19 +11,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from noah_code.direct_tools import DIRECT_TOOLS
 from noah_code.events import HostEvent, HostEventKind, StatusNoticeKind
 from noah_code.permissions import is_secret_path
+from noah_code.redaction import redact_secrets
 
 Unsubscribe = Callable[[], None]
 EmitFn = Callable[[HostEvent], None]
 
 _STRING = r"(?P<q>['\"])(?P<val>(?:(?!(?P=q)).){0,240})(?P=q)"
-_KW_TARGET = r"(?:(?:path|file_path|pattern|query)\s*=\s*)?"
+_KW_TARGET = r"(?:(?:path|file_path|pattern|pat|query)\s*=\s*)?"
 _PATH_CALL = re.compile(
     rf"self\.ws\.(?P<method>read|inspect|write(?:_file)?|edit|replace|apply_unified_diff|"
     rf"list(?:_files)?|search)\s*\(\s*"
     rf"(?:{_KW_TARGET}{_STRING}"
-    rf"|[^()\n]{{0,120}}?\b(?:path|file_path|pattern|query)\s*=\s*"
+    rf"|[^()\n]{{0,120}}?\b(?:path|file_path|pattern|pat|query)\s*=\s*"
     rf"(?P<q2>['\"])(?P<val2>(?:(?!(?P=q2)).){{0,240}})(?P=q2))",
     re.IGNORECASE,
 )
@@ -890,13 +892,15 @@ def install_event_bridge(
                 status_raw = (
                     result.get("result_status") or result.get("status")
                     if isinstance(result, dict)
-                    else getattr(result, "status", None)
+                    else getattr(result, "result_status", None) or getattr(result, "status", None)
                 )
                 error = (
                     result.get("error")
                     if isinstance(result, dict)
                     else getattr(result, "error", None)
                 )
+                if status_raw == "error" and not error:
+                    error = getattr(result, "content", None)
                 if error is None and isinstance(result, BaseException):
                     error = result
                 status = str(status_raw or ("failed" if error else "success")).lower()
@@ -914,6 +918,15 @@ def install_event_bridge(
                     server=mcp_server,
                 )
                 finish_text = status
+                if name in DIRECT_TOOLS:
+                    preview = redact_secrets(str(getattr(result, "content", "") or ""))
+                    if preview and not error:
+                        finish_meta["result_preview"] = _truncate(preview, 4000)
+                        finish_text = f"{status} · {_shorten(preview, 140)}"
+                if error:
+                    detail = redact_secrets(str(error).strip())
+                    finish_meta["error_detail"] = _truncate(detail, 4000)
+                    finish_text = f"{status} · {_error_summary(detail)}"
                 if mcp_error_kind:
                     finish_meta["mcp_error_kind"] = mcp_error_kind
                     finish_meta["mcp_pool_alive"] = mcp_error_kind == "tool_error"
@@ -924,7 +937,7 @@ def install_event_bridge(
                         if mcp_error_kind == "tool_error"
                         else "MCP transport error"
                     )
-                    err_snippet = _shorten(str(error), 140)
+                    err_snippet = _shorten(redact_secrets(str(error)), 140)
                     finish_text = f"{status} · {err_label}" + (
                         f" · {err_snippet}" if err_snippet else ""
                     )
@@ -980,6 +993,14 @@ def install_event_bridge(
                     del pending_mcp_servers[oldest_mcp]
                 pending_mcp_servers[activity_id] = mcp_actions[0].partition(".")[0]
             text = _describe_code_activity(code)
+        elif name in DIRECT_TOOLS:
+            action, key = {
+                "ws_read": ("Read", "path"), "ws_edit": ("Edit", "path"),
+                "ws_list": ("Glob", "pattern"), "ws_search": ("Search", "pattern"),
+                "ws_checks": ("Check verification", ""), "tool_search": ("Find tool", "query"),
+            }[name]
+            target = args.get(key) or args.get("file_path") or args.get("pat") or ""
+            text = f"{action} {_shorten(redact_secrets(str(target)), 72)}".strip()
         else:
             is_mcp_name, inferred_server = _is_mcp_tool_name(name, agent)
             if is_mcp_name and activity_id:
@@ -1015,7 +1036,7 @@ def install_event_bridge(
             status_value = "cancelled"
             status_lower = "cancelled"
         raw_error = getattr(event, "error", "")
-        err = (str(raw_error) if raw_error else "").strip()
+        err = redact_secrets(str(raw_error).strip()) if raw_error else ""
         stdout = (getattr(event, "stdout", "") or "").strip()
         stderr = (getattr(event, "stderr", "") or "").strip()
         activity_id = str(getattr(event, "tool_call_id", "") or getattr(event, "id", ""))
@@ -1056,7 +1077,7 @@ def install_event_bridge(
                 parts.append("MCP tool error (pool alive)")
             elif mcp_error_kind == "transport_error":
                 parts.append("MCP transport error")
-            parts.append(err[:200])
+            parts.append(_error_summary(err))
         elif stderr:
             parts.append(stderr[:200])
         elif stdout:
@@ -1107,6 +1128,8 @@ def install_event_bridge(
             "state": "finished",
             "result_status": status_lower or "complete",
         }
+        if err and not is_cancelled:
+            finish_meta["error_detail"] = _truncate(err, 4000)
         if is_cancelled:
             finish_meta["cancelled"] = True
             finish_meta["partial_output"] = bool(stdout or stderr)
@@ -1278,6 +1301,15 @@ def _is_protocol_nudge(text: str) -> bool:
 
     lowered = text.lower()
     return "plain text with no tool call" in lowered or "bare message cannot end the turn" in lowered
+
+
+def _error_summary(text: str) -> str:
+    """Keep the exception visible even after a long traceback or before a tool hint."""
+    lines = text.splitlines()
+    for line in reversed(lines):
+        if re.match(r"^[\w.]*(?:Error|Exception):", line):
+            return _shorten(line, 200)
+    return _shorten(text, 200)
 
 
 def _truncate(text: str, limit: int) -> str:

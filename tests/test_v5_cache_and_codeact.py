@@ -244,6 +244,8 @@ def test_static_api_cheat_sheet_and_execution_rules_present() -> None:
         "Isolated sandbox",
         "self.ws.read",
         "WorkspaceMatch",
+        'await self.ws.search(pattern, path=".")',
+        'await self.ws.list(pattern="**/*", path=".")',
         "self.ws.run",
         "self.processes.start",
         "detach=True",

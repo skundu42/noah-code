@@ -3658,3 +3658,27 @@ def test_extracted_ui_modules_reexport_cleanly() -> None:
     assert textual_app_module.FilteredPicker is modals.FilteredPicker
     assert textual_app_module.DiffReviewScreen is diff_screen.DiffReviewScreen
     assert callable(clipboard.read_os_clipboard_image)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdout", ["", "prior output\n"])
+async def test_activity_history_keeps_traceback_with_or_without_stdout(tmp_path: Path, stdout: str) -> None:
+    ui = TextualUI()
+    app = NoahCodeApp(_fake_host(tmp_path), ui)
+    meta = {"activity_id": "inspect", "tool": "execute_python"}
+    async with app.run_test(size=(120, 36)) as pilot:
+        ui.render(HostEvent(HostEventKind.TOOL_START, "Inspect", meta=meta))
+        if stdout:
+            ui.render(HostEvent(HostEventKind.SHELL_CHUNK, stdout, meta=meta))
+        ui.render(HostEvent(
+            HostEventKind.TOOL_FINISH, "error · TypeError",
+            meta={**meta, "result_status": "error", "error_detail": "Traceback\nTypeError: unexpected keyword 'pat'"},
+        ))
+        await pilot.pause()
+        await pilot.press("f2")
+        await pilot.pause()
+        detail = _log_text(app.screen.query_one("#activity-detail"))
+        assert "0 lines" not in detail
+        assert ("3 lines" if stdout else "2 lines") in detail
+        assert stdout.strip() in detail
+        assert "TypeError: unexpected keyword 'pat'" in detail

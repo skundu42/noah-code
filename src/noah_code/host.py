@@ -786,7 +786,9 @@ class AgentHost(HostCommandsMixin):
         if isinstance(budget_state, dict):
             self._budget_guard.load_state(budget_state)
         self._budget_guard.pause()
-        if isinstance(llm, SharedBudgetLLM):
+        if shared_route:
+            lightweight_llm = llm
+        elif isinstance(llm, SharedBudgetLLM):
             lightweight_llm = SharedBudgetLLM(
                 lightweight_llm, self._budget_guard, prefix_observer=self._usage
             )
@@ -819,6 +821,7 @@ class AgentHost(HostCommandsMixin):
         summarizers = nooa_compat.summarizers(agent)
         restored = self._storage.restore_latest_snapshot(agent)
         agent._summarizers = summarizers
+        agent._reasoning_effort = meta.reasoning_effort
         blob_dir = self._session_blob_dir()
         journal_obj: Any = agent.journal
         if blob_dir is not None and hasattr(journal_obj, "_blob_dir"):
@@ -2776,7 +2779,9 @@ class AgentHost(HostCommandsMixin):
             llm,
             lightweight_follows_main=not bool(self.config.lightweight_model),
         )
-        if previous_llm is not llm:
+        self.agent._reasoning_effort = effort
+        # The initial primary may still be the explicitly pinned exploration client.
+        if previous_llm is not llm and previous_llm is not self.agent._lightweight_llm:
             await _aclose_llm_chain(previous_llm)
         self._telemetry.model = model
         if self.meta:
@@ -3069,7 +3074,8 @@ class AgentHost(HostCommandsMixin):
                             run_state = "failed"
                             explanation = (
                                 "Agent returned WAIT without a running background job; "
-                                "start one with self.processes.start() or self.task.start(), "
+                                "start one with await self.processes.start(command) or "
+                                "await self.task.start(name, prompt), "
                                 "or finish with DONE."
                             )
                             self.ui.render(HostEvent(HostEventKind.ERROR, explanation))
@@ -3082,7 +3088,7 @@ class AgentHost(HostCommandsMixin):
                         await agent.refresh_turn_context()
                         nooa_compat.queue_system_message(
                             agent,
-                            "Background work changed state. Inspect self.processes.status() "
+                            "Background work changed state. Inspect await self.processes.status() "
                             "or self.task.status() and consume any relevant logs/results, "
                             "then continue the task.",
                         )

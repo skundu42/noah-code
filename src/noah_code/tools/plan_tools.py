@@ -66,7 +66,7 @@ class PlanTools(Skill):
         ):
             return "staying in build mode"
         self._owner.set_mode("plan")
-        return "switched to plan · write the plan with self.plan.write(...)"
+        return "switched to plan · write the plan with await self.plan.write(markdown)"
 
     async def exit_to_build(self) -> str:
         """Ask to leave plan mode after a plan file exists. Build must follow it."""
@@ -74,7 +74,7 @@ class PlanTools(Skill):
         if self._readonly:
             raise PermissionError("read-only subagents cannot switch to build mode")
         if not self._store.read().strip():
-            raise RuntimeError("write a plan with self.plan.write(...) before switching to build")
+            raise RuntimeError("write a plan with await self.plan.write(markdown) before switching to build")
         if getattr(self._owner, "mode", None) == "build":
             return "already in build mode · follow .noah-code/plan.md"
         if not await self._confirm(

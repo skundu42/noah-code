@@ -20,9 +20,9 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, cast
 
@@ -61,6 +61,19 @@ if TYPE_CHECKING:
 InspectTargets = list[str]
 PatchChanges = list[dict[str, str | None]]
 _MAX_STREAM_CAPTURE_CHARS = 4_000_000
+
+
+def _accept_legacy_pattern[F: Callable[..., Awaitable[Any]]](method: F) -> F:
+    """Accept pat= from older compact prompts without advertising a second API."""
+    @wraps(method)
+    async def invoke(*args: Any, **kwargs: Any) -> Any:
+        if "pat" in kwargs:
+            if "pattern" in kwargs:
+                raise TypeError("Pass only one of pattern= and pat=")
+            kwargs["pattern"] = kwargs.pop("pat")
+        return await method(*args, **kwargs)
+
+    return cast(F, invoke)
 
 
 def _capture_startup_umask() -> int:
@@ -1036,6 +1049,7 @@ class WorkspaceTools(Skill):
             str(resolved), start, min(end, last), "".join(collected), resolved_path=resolved
         ), digest
 
+    @_accept_legacy_pattern
     async def search(
         self,
         pattern: Annotated[str, spec(description="Regex or fixed pattern for ripgrep")],
@@ -1065,7 +1079,7 @@ class WorkspaceTools(Skill):
             bool,
             spec(description="Return only matching file paths"),
         ] = False,
-    ) -> ShellResult:
+    ) -> SearchResult:
         """Return bounded ripgrep text plus ``.matches`` edit anchors.
 
         Runs directly without holding the persistent shell lock so concurrent
@@ -1416,6 +1430,7 @@ class WorkspaceTools(Skill):
             timed_out=False,
         )
 
+    @_accept_legacy_pattern
     async def list_files(
         self,
         pattern: Annotated[str, spec(description="Glob pattern")] = "**/*",
@@ -1459,6 +1474,7 @@ class WorkspaceTools(Skill):
                 matches.append(workspace_rel)
         return sorted(matches)
 
+    @_accept_legacy_pattern
     async def list(
         self,
         pattern: Annotated[str, spec(description="Glob pattern")] = "**/*",
@@ -1506,7 +1522,7 @@ class WorkspaceTools(Skill):
             raise ValueError("inspect requires searches, files, or symbols=True")
 
         labels: list[tuple[str, str]] = []
-        operations = []
+        operations: list[Awaitable[SearchResult | WorkspaceMatch | WorkspaceText]] = []
         for query in queries:
             labels.append(("search", query))
             operations.append(self.search(query))
@@ -1536,14 +1552,14 @@ class WorkspaceTools(Skill):
     async def replace(
         self,
         match: Annotated[Any, spec(description="Match from read()/search() or path string")],
-        new_text: Annotated[str, spec(description="Replacement text for Match form")] = "",
+        new_text: Annotated[str, spec(description="Replacement text for Match form, old text for path form")],
         new: Annotated[str | None, spec(description="Path-form replacement")] = None,
-    ) -> Any:
+    ) -> FileWrite:
         """Edit via Match anchor (preferred) or unique string replacement."""
         async with self._coordinator.lock:
             return await self._replace_locked(match, new_text, new)
 
-    async def _replace_locked(self, match: Any, new_text: str, new: str | None) -> Any:
+    async def _replace_locked(self, match: Any, new_text: str, new: str | None) -> FileWrite:
         if not isinstance(new_text, str) or (new is not None and not isinstance(new, str)):
             raise TypeError(
                 "replacement text must be a string; use replace(match, new_text) "
@@ -1580,7 +1596,7 @@ class WorkspaceTools(Skill):
         path: Annotated[str, spec(description="File path relative to workspace")],
         old: Annotated[str, spec(description="Unique text to replace")],
         new: Annotated[str, spec(description="Replacement text")],
-    ) -> Any:
+    ) -> FileWrite:
         """Replace one unique string in a file; compatibility alias for replace()."""
 
         return await self.replace(path, old, new)
@@ -1589,12 +1605,12 @@ class WorkspaceTools(Skill):
         self,
         path: Annotated[str, spec(description="File path relative to workspace")],
         content: Annotated[str, spec(description="Full file content")],
-    ) -> Any:
+    ) -> FileWrite:
         """Create or overwrite a file with content."""
         async with self._coordinator.lock:
             return await self._write_file_locked(path, content)
 
-    async def _write_file_locked(self, path: str, content: str) -> Any:
+    async def _write_file_locked(self, path: str, content: str) -> FileWrite:
         if not isinstance(content, str):
             raise TypeError("write_file(path, content) requires the full file content as a string")
         resolved = await self._authorize_path(path, PermissionCategory.EDIT, tool="write_file")
@@ -1694,7 +1710,7 @@ class WorkspaceTools(Skill):
         self,
         path: Annotated[str, spec(description="File path relative to workspace")],
         content: Annotated[str, spec(description="Full file content")],
-    ) -> Any:
+    ) -> FileWrite:
         """Create or overwrite a file; compatibility alias for write_file()."""
 
         return await self.write_file(path, content)
@@ -2417,9 +2433,9 @@ class WorkspaceTools(Skill):
 
         note = (
             f"Handed off to background job {job_id} ({job_name}); "
-            f"inspect with self.processes.status({job_id!r}) or "
-            f"self.processes.logs({job_id!r}), or stop with "
-            f"self.processes.stop({job_id!r})."
+            f"inspect with await self.processes.status({job_id!r}) or "
+            f"await self.processes.logs({job_id!r}), or stop with "
+            f"await self.processes.stop({job_id!r})."
         )
         deadline.note(note)
         info: dict[str, Any] = {

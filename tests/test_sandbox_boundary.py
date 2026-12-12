@@ -715,6 +715,10 @@ async def test_real_sandbox_worker_end_to_end_tool_returns_edits_todos_and_fallb
         restrictions=codeact_cfg.restrictions,
     )
     try:
+        legacy = await executor.run_cell('files = await self.ws.list(pat="*")\nprint(files)')
+        assert legacy.error is None, legacy.error
+        assert "app.py" in legacy.stdout
+
         # 1. Bare last-expression returns for every previously broken Noah tool
         r_inspect = await executor.run_cell("await self.ws.inspect(files=['app.py'])")
         assert r_inspect.error is None, r_inspect.error

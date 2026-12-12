@@ -97,6 +97,37 @@ def _truncate_result(text: str, max_chars: int) -> str:
     return text[:head] + marker + text[-(available - head):]
 
 
+def _public_task(record: dict[str, Any], *, brief: bool = False) -> dict[str, Any]:
+    """Never echo the assignment, prior team reports or private patch baselines."""
+    fields = {"id", "agent", "state", "isolated", "applied", "worktree_cleaned",
+              "step_count", "current_action", "title", "updated_at", "include_dirty"}
+    if not brief:
+        fields.update({"directory", "warnings", "base_commit"})
+    public = {key: value for key, value in record.items() if key in fields}
+    result = str(record.get("result", ""))
+    public["result"] = _truncate_result(result, 240) if brief else result
+    return public
+
+
+def _handoff(messages: Sequence[str], reply: str, explanation: str, *, needs_input: bool) -> str:
+    """Keep final findings, distinct evidence and blockers out of the progress stream."""
+    final = list(dict.fromkeys(text for text in (reply, explanation) if text))
+    if needs_input:
+        return "\n\n".join(final)
+    notes = list(dict.fromkeys(
+        text.strip() for text in messages if text.strip() and text.strip() not in final
+    ))
+    if len(notes) > 2 or sum(map(len, notes)) > 800:
+        evidence = [
+            line.strip() for note in notes for line in note.splitlines()
+            if re.search(r"(?i)\b(?:failed|passed|blocked|error|finding|validation|decision|exit=)"
+                         r"|[\w./-]+\.\w+:\d+", line)
+        ]
+        notes = list(dict.fromkeys(evidence))[-4:] or notes[-1:]
+    context = _truncate_result("\n".join(notes), 800) if notes else ""
+    return "\n\n".join(filter(None, [context, *final]))
+
+
 @dataclass
 class TaskActivity:
     """Presentation-safe lifecycle record for one delegated assignment."""
@@ -209,7 +240,7 @@ class TaskTools(Skill):
     ) -> str:
         """Start a background child; writable children require an isolated worktree.
 
-        Returns a session ID for status, wait, cancel, follow_up, diff, apply,
+        Returns JSON with an id for status, wait, cancel, follow_up, diff, apply,
         and cleanup. Worktrees start from committed HEAD unless include_dirty=True
         and are retained for review after completion.
         """
@@ -319,7 +350,7 @@ class TaskTools(Skill):
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(manager.remove, info.name)
             raise
-        return json.dumps(self._records[task_id])
+        return self.status(task_id)
 
     def _launch(
         self,
@@ -378,7 +409,11 @@ class TaskTools(Skill):
 
     def status(self, task_id: str = "") -> str:
         """Read saved child state, workspace, and bounded last result."""
-        return json.dumps(self._record(task_id) if task_id else list(self._records.values())[-50:])
+        if task_id:
+            return json.dumps(_public_task(self._record(task_id)))
+        return json.dumps([
+            _public_task(record, brief=True) for record in list(self._records.values())[-50:]
+        ])
 
     async def wait(self, task_id: str, timeout: float = 30) -> str:
         """Wait up to 60 seconds without cancelling the child on timeout."""
@@ -1118,7 +1153,7 @@ class TaskTools(Skill):
             text = result.text if isinstance(result, TaskResult) else result
             activity.result_preview = " ".join(text.split())[:500]
             record["result"] = _truncate_result(text, _result_budget(self._parent) if self._parent else 4000)
-            return result if isinstance(result, TaskResult) else TaskResult(text)
+            return TaskResult(record["result"], result.status if isinstance(result, TaskResult) else "completed")
         except asyncio.CancelledError:
             activity.state = "cancelled"
             activity.result_preview = "cancelled"
@@ -1703,15 +1738,33 @@ async def _run_subagent_in_context(
 
     parent_cap = getattr(parent._config, "max_iterations", 40)  # noqa: SLF001
     child_cap = None if parent_cap is None else min(int(parent_cap), 16)
-    child_model = spec.model or getattr(parent._config, "model", None)  # noqa: SLF001
+    # Keep custom roles and high-judgment reviews on their selected route.
+    # Reuse the already budgeted client. Never invent a provider or API key.
+    light = getattr(parent, "_lightweight_llm", None)
+    light_model = parent._config.lightweight_model
+    use_light = (
+        spec.model is None
+        and spec.source == "builtin"
+        and spec.name == "explore"
+        and spec.readonly
+        and spec.mode == "plan"
+        and parent._config.efficiency.adaptive_routing
+        and parent._config.efficiency.profile != "deep"
+        and light is not None
+        and bool(light_model)
+        and not light_model.startswith("antigravity/")
+    )
+    primary_model = getattr(parent.v, "model", None) or parent._config.model
+    child_model = spec.model or (light_model if use_light else primary_model)
     config: NoahCodeConfig = parent._config.model_copy(  # noqa: SLF001
         update={
             "mode": spec.mode,
             "max_iterations": child_cap,
             "model": child_model,
+            "reasoning_effort": getattr(parent, "_reasoning_effort", parent._config.reasoning_effort),
         }
     )
-    child_llm = parent._llm  # noqa: SLF001
+    child_llm = light if use_light else parent._llm
     if spec.model:
         from noah_code.budget import SharedBudgetLLM, _PrefixObserverOnly
         from noah_code.llm import ResilientLLM, get_llm_client, reasoning_overrides
@@ -1784,7 +1837,7 @@ async def _run_subagent_in_context(
             if lease is not None:
                 lease.close()
             raise
-    messages: list[str] = []
+    messages: deque[str] = deque(maxlen=12)
     child = None
     child_engine = _child_engine(parent.engine, spec.mode)
     parent_approvals = getattr(parent, "approvals", None)
@@ -1871,8 +1924,8 @@ async def _run_subagent_in_context(
         # instead of calling child._render_message directly.
         def _on_child_agent_message(event: Any) -> None:
             content = str(getattr(event, "content", "") or "")
-            if content:
-                messages.append(content)
+            if content and (not messages or messages[-1] != content):
+                messages.append(_truncate_result(content, _result_budget(parent)))
 
         with contextlib.suppress(Exception):
             message_unsub = child.event_manager.on("AgentMessage", _on_child_agent_message)
@@ -1933,17 +1986,15 @@ async def _run_subagent_in_context(
         else:
             explanation = str(getattr(result, "explanation", "") or "").strip()
             reply_text = str(getattr(result, "message", "") or "").strip()
-        if reply_text and (not messages or messages[-1].strip() != reply_text):
-            messages.append(reply_text)
         prefix = "[NEED_INPUT] " if needs_input else ""
-        parts = [part for part in [*messages, explanation] if part]
-        if len(parts) >= 2 and parts[-1] == parts[-2]:
-            parts.pop()
-        body = "\n\n".join(parts)
+        body = _handoff(messages, reply_text, explanation, needs_input=needs_input)
         raw = body or f"{spec.name} finished with no message."
-        text = prefix + await bound_result(
-            child, spec.name, raw, max_chars=_result_budget(parent) - len(prefix)
-        )
+        budget = _result_budget(parent) - len(prefix)
+        if needs_input:
+            # Never ask a distiller to rewrite a blocking question.
+            text = prefix + _truncate_result(raw, budget)
+        else:
+            text = await bound_result(child, spec.name, raw, max_chars=budget)
         return TaskResult(text, "needs_input" if needs_input else "completed")
     finally:
         if message_unsub is not None:

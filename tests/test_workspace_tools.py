@@ -185,6 +185,7 @@ async def test_compatibility_aliases_are_permission_gated_and_functional(
     ws = _make_ws(tmp_path, auto=True)
 
     assert await ws.list("*.py") == ["a.py"]
+    assert await ws.list(pattern="*", path=".") == ["a.py"]
     await ws.edit("a.py", "value = 1", "value = 2")
     await ws.write("b.py", "result = 3\n")
 
@@ -2022,5 +2023,36 @@ async def test_ripgrep_never_turns_an_unseen_change_into_an_edit_anchor(tmp_path
         )
         assert stdout == "a.txt:1:old contents"
         assert not anchors
+    finally:
+        await ws.close()
+
+
+async def test_legacy_pattern_never_broadens_the_requested_scope(tmp_path: Path) -> None:
+    (tmp_path / "file.txt").write_text("test\n")
+    (tmp_path / "other.py").write_text("other\n")
+    ws = _make_ws(tmp_path)
+    try:
+        for method in (ws.list, ws.list_files):
+            assert await method(pat="*.txt") == ["file.txt"]
+            with pytest.raises(TypeError, match="pattern"):
+                await method(pattern="*", pat="*.txt")
+        result = await ws.search(pat="test", glob="*.txt")
+        assert "file.txt" in result.stdout
+        assert "other.py" not in result.stdout
+    finally:
+        await ws.close()
+
+
+async def test_replace_requires_explicit_replacement_even_for_deletion(tmp_path: Path) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_text("retain this\nremove this\n")
+    ws = _make_ws(tmp_path)
+    try:
+        anchor = await ws.read("notes.txt", lines=(2, 2))
+        with pytest.raises(TypeError, match="new_text"):
+            await ws.replace(anchor)
+        assert path.read_text() == "retain this\nremove this\n"
+        await ws.replace(anchor, "")
+        assert path.read_text() == "retain this\n"
     finally:
         await ws.close()

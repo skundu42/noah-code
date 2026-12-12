@@ -519,3 +519,28 @@ def test_web_and_visual_tool_arguments_survive_translation():
     for group in ("browse", "computer"):
         code = translate_tool_call_to_python(f"{group}.screenshot", {})
         assert code == f"show(await self.{group}.screenshot())"
+
+
+@pytest.mark.parametrize(
+    "tool, arguments, expected",
+    [
+        ("ws.list", {"pat": "*.py"}, "await self.ws.list(pattern='*.py')"),
+        ("glob", {"pat": "*.py"}, "await self.ws.list(pattern='*.py')"),
+        ("ws_search", {"pat": "foo"}, "await self.ws.search(pattern='foo')"),
+        ("proc.start", {"cmd": "pwd"}, "await self.processes.start(command='pwd')"),
+        ("skills.activate", {"names": ["review"]}, "self.skills.activate(patterns=['review'])"),
+        ("ws.apply_unified_diff", {"diff": "abc"}, "self.ws.apply_unified_diff(diff_text='abc')"),
+        ("ws.replace", {"path": "a", "old": "x", "new": ""}, "self.ws.edit(path='a', old='x', new='')"),
+        ("return_result", {"result": {"message": "answer", "explanation": "done"}}, "self.message('answer')"),
+    ],
+)
+def test_translate_tool_aliases(tool, arguments, expected) -> None:
+    assert expected in (translate_tool_call_to_python(tool, arguments) or "")
+
+
+def test_grep_translation_preserves_filters_and_surfaces_errors() -> None:
+    options = dict(glob="*.py", regex=False, context_lines=2, case_sensitive=True, files_only=True)
+    code = translate_tool_call_to_python("grep", {"pattern": "x", **options})
+    assert code and "result.stderr" in code
+    for key, value in options.items():
+        assert f"{key}={value!r}" in code

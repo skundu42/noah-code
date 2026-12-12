@@ -209,6 +209,11 @@ strategy = "lean"         # "standard" is the comparison fallback
 deterministic_titles = true
 memory_distillation = "heuristic" # "off", "heuristic", or "always"
 lazy_mcp = true           # catalog servers without attaching them at start; false attaches eagerly
+incremental_reads = true
+semantic_context = true
+adaptive_routing = true
+adaptive_reasoning = true
+predictive_pruning = true
 context_token_budget = 64000 # optional compaction ceiling when explicitly set
 max_output_lines = 250
 max_search_results = 100
@@ -521,6 +526,28 @@ efficiency-profile cap. Switch without restarting:
 /efficiency deep
 ```
 
+### Reducing context and model work
+
+The five switches below are enabled by default under `[efficiency]`. Set any of them
+to `false` independently in your user configuration.
+
+| Setting | Effect |
+| --- | --- |
+| `incremental_reads` | Repeated direct `ws_read` calls can return a diff or an unchanged marker. Use `full=true` to request the text again. |
+| `semantic_context` | Add up to three source outlines to plain text turns, using named files or identifiers matched in a warm index. Respects read and LSP permissions. |
+| `adaptive_routing` | Route the built-in read-only `explore` child to the configured `lightweight_model`. Keep the main conversation, implementation and review on the primary model. Explicit child model choices take precedence. |
+| `adaptive_reasoning` | With `reasoning_effort = "default"`, request `minimal` or `low` effort for short, single lookup requests on models supporting those settings. Resume normal effort after an error, a Python or edit call, or three tool batches. |
+| `predictive_pruning` | Use recent prompt growth to identify stale output before the compaction threshold. Requires token-budget summarization and provider usage data. |
+
+For separate exploration and implementation models, set `lightweight_model` at the
+top level of your configuration to a lower-cost model that supports tool calls.
+That provider receives the exploration assignment and its tool results, along with
+any existing compaction work. Leaving it unset keeps both roles on the main model.
+The `deep` profile disables automatic model and reasoning changes.
+
+See [direct reads and checkpoints](reliability.md#coding-checkpoints) for cache
+limits, recovery and pruning behavior.
+
 For independent reads and searches, `await self.ws.inspect(files="src/app.py", searches="parse")`
 accepts a string or a list for each argument. A batch supports up to eight distinct files and
 eight distinct searches. It returns a combined preview. Use `self.ws.read` or `self.ws.search`
@@ -548,7 +575,7 @@ explicitly overrides the adaptive threshold.
 `memory_distillation = "heuristic"` avoids an auxiliary model call on ordinary coding prompts and
 runs only when the user states a likely standing convention (for example “remember”, “we always”,
 or “for this project”). Use `"always"` for the earlier every-turn behavior or `"off"` to disable
-automatic memory extraction; explicit `self.memory.save(...)` remains available to the agent.
+automatic memory extraction; explicit `await self.memory.save(...)` remains available to the agent.
 
 Noah orders static system blocks ahead of volatile context, emits mutable state changes as
 appended deltas, and keeps provider `prompt_cache_key` affinity stable for a durable session,
@@ -591,7 +618,7 @@ limits.
 | `plan` | Reads are allowed; file edits and mutating shell commands are denied. `self.plan.write` may pin `.noah-code/plan.md` |
 
 Switch modes with `--mode`, `/mode build`, or `/mode plan`. The agent can propose a switch with
-`self.plan.enter()` / `self.plan.exit_to_build()` after writing a plan; the transition always asks
+`await self.plan.enter()` / `await self.plan.exit_to_build()` after writing a plan; the transition always asks
 for confirmation and is never auto-approved, so in `noah run --auto` it is refused and the session
 stays in plan mode. The active mode is stored with the session.
 

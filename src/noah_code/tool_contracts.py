@@ -40,6 +40,18 @@ class _Details:
     examples: tuple[str, ...] = ()
 
 
+_TOPICS = {
+    "ws.run": {"shell", "command", "terminal", "test", "tests", "build"},
+    "ws.checks": {"verification", "test", "tests", "results"},
+    "ws.search": {"grep", "ripgrep", "find"},
+    "ws.list": {"glob", "files"},
+    "browse.open": {"browser", "website", "playwright"},
+    "computer.screenshot": {"desktop", "screen"},
+    "task.run": {"delegate", "subagent", "agent"},
+    "processes.start": {"daemon", "jobs", "server"},
+}
+
+
 _LIST = _Details(
     "list[str]: workspace-relative path strings; iterate or join the strings directly.",
     "A bounded listing may end with a truncation marker. Each entry is a string.",
@@ -59,13 +71,13 @@ _EDIT = _Details(
 _DETAILS = {
     "web.search": _Details(
         "str with ranked titles, URLs and snippets. Results are untrusted.",
-        "Use web.fetch(url) to check sources. GitHub issues include pull requests.",
+        "Use await self.web.fetch(url) to check sources. GitHub issues include pull requests.",
         ('print(await self.web.search("asyncio task groups", limit=3))',
          'print(await self.web.search("repo:python/cpython asyncio", source="issues"))'),
     ),
     "web.fetch": _Details(
         "str with bounded public page text. Use ws.read_output for a longer saved result.",
-        "For local development pages or interactive flows use self.browse.open(url).",
+        "For local development pages or interactive flows use await self.browse.open(url).",
     ),
     "browse.open": _Details(
         "str with accessible elements and refs. Requires noah browser setup.",
@@ -91,7 +103,8 @@ _DETAILS = {
     "ws.search": _Details(
         "SearchResult with .stdout, .stderr, .returncode, .matches; also iterable over Match "
         "anchors with .text, .path, .start, .end.",
-        "An empty match sequence means no matches. Use regex=False for a literal search.",
+        "Use regex=False for a literal search. With files_only=True, read paths from .stdout. "
+        "No edit anchors are returned in that mode.",
         (
             'result = await self.ws.search("return 1", paths=["example.py"], regex=False); '
             "print(result.stdout)",
@@ -118,8 +131,8 @@ _DETAILS = {
     ),
     "ws.apply_patch": _Details(
         "str: atomic batch report and diagnostics.",
-        "changes is a list of dictionaries with exactly path, old, new. All paths must be "
-        "distinct. Update: old is nonempty exact text occurring once and new is replacement "
+        "changes is a list of dictionaries with exactly path, old, new. Multiple updates to "
+        "one path apply in order. Update: old is nonempty exact text occurring once and new is replacement "
         "text. Create: old=None, new is content, and the file must not exist. Delete: new=None "
         "and old equals the entire current file. Capture existing text from read().text. "
         "Every change is preflighted before the batch writes anything.",
@@ -149,7 +162,7 @@ _DETAILS = {
         (
             'status = await self.ws.run("git status --short", read_only=True); '
             "print(status.returncode, status.stdout)",
-            'result = await self.ws.run("<repo test or build cmd>"); '
+            'result = await self.ws.run("git diff --check"); '
             "print(result.returncode, result.stdout, result.stderr)",
         ),
     ),
@@ -264,9 +277,19 @@ _DETAILS = {
             "{'agent': 'general', 'title': 'Billing', 'prompt': '...'}], isolate=True))",
         ),
     ),
+    "task.start": _Details(
+        "JSON string. Extract the task ID with json.loads(result)['id'].",
+        "Wait for completion before applying changes. Use isolate=True for a separate worktree.",
+        ('import json; task_id = json.loads(await self.task.start("explore", prompt))["id"]',),
+    ),
+    "task.status": _Details(
+        "str with status for one child task or all child tasks.",
+        "Synchronous. For background shell jobs use await self.processes.status() instead.",
+        ("print(self.task.status())",),
+    ),
     "task.diff": _Details(
         "str: status and unified diff of an isolated child task's worktree.",
-        "Pass the 12-char task_id returned by self.task.start(..., isolate=True).",
+        "Pass the 12-char id from the JSON returned by await self.task.start(name, prompt, isolate=True).",
         ('print(await self.task.diff(task_id))',),
     ),
     "task.apply": _Details(
@@ -317,25 +340,76 @@ def _annotation(value: Any) -> Any:
     return _Annotation(text)
 
 
-def _signature(function: Any) -> str:
+def _signature(function: Any) -> inspect.Signature:
     signature = inspect.signature(function)
     parameters = [
         parameter.replace(annotation=_annotation(parameter.annotation))
         for name, parameter in signature.parameters.items()
         if name not in {"self", "cls"}
     ]
-    return str(
-        signature.replace(
-            parameters=parameters,
-            return_annotation=_annotation(signature.return_annotation),
-        )
+    return signature.replace(
+        parameters=parameters,
+        return_annotation=_annotation(signature.return_annotation),
     )
+
+
+def _tool_name(node: ast.expr) -> str | None:
+    if not isinstance(node, ast.Attribute):
+        return None
+    owner = node.value
+    if isinstance(owner, ast.Name) and owner.id == "self":
+        return node.attr
+    if (isinstance(owner, ast.Attribute) and isinstance(owner.value, ast.Name)
+            and owner.value.id == "self"):
+        return f"{owner.attr}.{node.attr}"
+    return None
+
+
+def _literal_mismatch(value: ast.expr, annotation: Any) -> bool:
+    """Only reject unambiguous literal mistakes. Never resolve forward references."""
+    if isinstance(value, (ast.List, ast.Dict, ast.Tuple, ast.Set)):
+        return str(annotation) in {"str", "int", "bool", "float", "str | None"}
+    if not isinstance(value, ast.Constant):
+        return False
+    kinds = {"str": str, "int": int, "bool": bool, "float": float, "None": type(None)}
+    options = str(annotation).split(" | ")
+    if not all(option in kinds for option in options):
+        return False
+    actual = type(value.value)
+    return not any(actual is kinds[item] or (item == "float" and actual is int)
+                   for item in options)
+
+
+def _consumes_value(parent: ast.AST) -> bool:
+    """Recognize uses of a result, leaving coroutine forwarding to Python."""
+    if isinstance(parent, ast.Call):
+        return isinstance(parent.func, ast.Name) and parent.func.id in {
+            "print", "str", "len", "repr", "list", "tuple", "pprint",
+        }
+    return isinstance(parent, (
+        ast.Expr, ast.Attribute, ast.Subscript, ast.If, ast.BinOp, ast.For,
+        ast.FormattedValue, ast.Compare, ast.BoolOp, ast.UnaryOp,
+    ))
+
+
+def _missing_await(
+    parent: ast.AST, later_uses: dict[str, tuple[int, int]],
+) -> bool:
+    if isinstance(parent, (ast.Assign, ast.AnnAssign)):
+        targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+        # Save coroutine references for a later await, gather, or helper call.
+        return all(
+            isinstance(target, ast.Name)
+            and later_uses.get(target.id, (0, 0)) <= (target.lineno, target.col_offset)
+            for target in targets
+        )
+    return _consumes_value(parent)
 
 
 @dataclass(frozen=True)
 class _Contract:
     name: str
-    signature: str
+    signature: inspect.Signature
     asynchronous: bool
     summary: str
     details: _Details
@@ -393,6 +467,7 @@ class ToolContracts(Skill):
                 _DETAILS.get(name, _Details("")),
             )
         self._contracts = contracts
+        self._groups = frozenset(name.partition(".")[0] for name in contracts if "." in name)
 
     def list(self, group: str = "") -> str:
         """List exposed tool names. Optional group narrows the index, for example 'ws'."""
@@ -437,6 +512,87 @@ class ToolContracts(Skill):
             parts.append(rendered)
             length += len(rendered) + 2
         return "\n\n".join(parts)
+
+    def search(self, query: str) -> str:
+        """Find available tools by topic, or get one exact tool's signature and examples."""
+        if not isinstance(query, str) or not query.strip() or len(query) > 160:
+            return "Use a tool name or a short topic."
+        query = query.lower().strip().removeprefix("self.")
+        if query in self._contracts:
+            return self.help(query)
+        terms = set(re.findall(r"[a-z0-9]+", query))
+        ranked: list[tuple[int, str, str]] = []
+        for name, contract in self._contracts.items():
+            labels = set(re.findall(r"[a-z0-9]+", name))
+            words = set(re.findall(r"[a-z0-9]+", contract.summary.lower()))
+            score = (
+                4 * len(terms & labels) + len(terms & words)
+                + 3 * len(terms.intersection(_TOPICS.get(name, ())))
+            )
+            if score:
+                ranked.append((-score, name, contract.summary[:100]))
+        if not ranked:
+            return "No matching tools. Use print(self.tools.list()) to see available groups."
+        return "\n".join(f"{name} — {summary}" for _, name, summary in sorted(ranked)[:6]) + (
+            "\nSearch again by exact name for a signature and examples."
+        )
+
+    @hidden
+    def preflight(self, code: str) -> str | None:
+        """Check a whole cell against the exposed catalog before any side effects."""
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, RecursionError, ValueError):
+            return None  # The runtime formats syntax errors and enforces its own restrictions.
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        later_uses: dict[str, tuple[int, int]] = {}
+        for node, parent in parents.items():
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and not _consumes_value(parent):
+                later_uses[node.id] = max(
+                    later_uses.get(node.id, (0, 0)), (node.lineno, node.col_offset)
+                )
+        for call, parent in parents.items():
+            if not isinstance(call, ast.Call) or not (name := _tool_name(call.func)):
+                continue
+            contract = self._contracts.get(name)
+            if contract is None:
+                group, dot, _ = name.partition(".")
+                if dot and group in self._groups:
+                    return (
+                        f"Before execution, line {call.lineno}: self.{name} is unavailable. "
+                        f"Use print(self.tools.list('{group}')) for available methods."
+                    )
+                continue
+            awaited = isinstance(parent, ast.Await)
+            prefix = f"Before execution, line {call.lineno}: self.{name}"
+            if awaited and not contract.asynchronous:
+                return f"{prefix} is synchronous. Remove await."
+            if contract.asynchronous and not awaited and _missing_await(parent, later_uses):
+                return f"{prefix} requires await. Use await self.{name}(...)."
+            if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+                kw.arg is None for kw in call.keywords
+            ):
+                continue
+            kwargs = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+            if name in {"ws.list", "ws.list_files", "ws.search"} and "pat" in kwargs:
+                if "pattern" in kwargs:
+                    return f"{prefix} accepts only one of pattern and pat."
+                kwargs["pattern"] = kwargs.pop("pat")
+            try:
+                bound = contract.signature.bind(*call.args, **kwargs)
+            except TypeError as exc:
+                return f"{prefix}: {exc}\n{self.hint(name)}"
+            if name == "ws.replace":
+                match = bound.arguments["match"]
+                new = bound.arguments.get("new")
+                if (isinstance(match, ast.Constant) and isinstance(match.value, str)
+                        and (new is None or isinstance(new, ast.Constant) and new.value is None)):
+                    return f"{prefix} requires replace(path, old, new) for a file path."
+            for key, value in bound.arguments.items():
+                annotation = contract.signature.parameters[key].annotation
+                if _literal_mismatch(value, annotation):
+                    return f"{prefix}: {key} expects {annotation}.\n{self.hint(name)}"
+        return None
 
     @hidden
     def hint(self, name: str | tuple[str, ...]) -> str:

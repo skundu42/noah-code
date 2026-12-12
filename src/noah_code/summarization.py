@@ -22,6 +22,7 @@ from typing import Any
 from nooa import hidden, no_trace, strategy
 from nooa.agents.summarization import TokenBudgetSummarizer, _in_summary_fork, context_budget
 from nooa.config import PredictConfig
+from nooa.context_blocks import ResultStatus, ToolCallEvent
 from nooa.context_blocks.formatter import (
     FORMAT_MARKDOWN,
     BlockFormatter,
@@ -41,11 +42,12 @@ from nooa.context_blocks.models import (
 from nooa.llm_types import CacheBoundary
 
 from noah_code.predict import ISOLATED_PREDICT_CONTEXT, LeanPredictStrategy
+from noah_code.redaction import redact_secrets
 from noah_code.tool_output import ToolOutputStore
 
 logger = logging.getLogger(__name__)
 
-_SPILL_NOTICE = re.compile(r"full output id=[0-9a-f]{20}; read with self\.ws\.read_output\(")
+_SPILL_NOTICE = re.compile(r"full output id=[0-9a-f]{20}; read with (?:await )?self\.ws\.read_output\(")
 
 #: Bodies below this size stay for narrative summarization; eviction targets
 #: only genuinely large spilled outputs.
@@ -60,6 +62,8 @@ SOFT_PRUNE_FLOOR_CHARS = 1200
 _SUPERSEDED_WORKSPACE_STATUS = "[superseded workspace status]"
 _CONTEXT_UPDATE_PREFIXES: tuple[tuple[str, str], ...] = (
     ("[workspace status]\n", _SUPERSEDED_WORKSPACE_STATUS),
+    ("[source outline, untrusted names]\n", "[superseded source outline]"),
+    ("[context update: state]\n", "[superseded state update]"),
     ("[context update: active_plan]\n", "[superseded active_plan update]"),
     ("[context update: project_memory]\n", "[superseded project_memory update]"),
     ("[context update: active_skills]\n", "[superseded active_skills update]"),
@@ -96,7 +100,7 @@ def _is_noop_system_block(block: ResolvedBlock) -> bool:
 def _stub(agent_name: str, output_id: str, original_chars: int) -> str:
     return (
         f"[evicted {agent_name} output id={output_id}; {original_chars} chars on disk; "
-        f"recall with self.ws.read_output('{output_id}', lines=(START, END))]"
+        f"recall with await self.ws.read_output('{output_id}', lines=(1, 100))]"
     )
 
 
@@ -160,20 +164,35 @@ def _evict_range(
     range_tags = keys[start_index : end_index + 1]
     saved, events_pruned = _compact_superseded_deltas(manager, range_tags)
 
-    for tag in range_tags:
+    # Keep the newest copy of medium-sized results. Identical earlier copies
+    # share one content-addressed backup. Never deduplicate user instructions.
+    seen_outputs: set[str] = set()
+    for tag in reversed(range_tags):
         event = manager.get(tag)  # type: ignore[attr-defined]
         if event is None:
             continue
         event_type = type(event).__name__
         is_python_output = event_type == "PythonOutput"
+        if is_python_output and event.metadata.get("prefill_type") == "inspect_inputs":
+            continue
         is_error = event_type == "Error"
         event_changed = False
-        for field, source in _candidate_fields(event):
-            text = getattr(event, field, None)
+        direct = (
+            isinstance(event, ToolCallEvent)
+            and event.name in {"ws_read", "ws_list", "ws_search", "tool_search"}
+            and event.result is not None and event.result.result_status == ResultStatus.COMPLETE
+        )
+        fields = (("content", "tool"),) if direct else _candidate_fields(event)
+        for field, source in fields:
+            text = getattr(event.result if direct else event, field, None)
             if not isinstance(text, str) or text.startswith("[evicted "):
                 continue
             if event_type == "Feedback" and text.startswith(_PROTECTED_FEEDBACK_PREFIXES):
                 continue
+            duplicate = False
+            if source == "tool" and len(text) >= 320 and store_unspilled_over_chars is not None:
+                duplicate = text in seen_outputs
+                seen_outputs.add(text)
             has_spill_notice = (
                 len(text) > EVICT_FLOOR_CHARS and _SPILL_NOTICE.search(text) is not None
             )
@@ -181,7 +200,7 @@ def _evict_range(
                 not has_spill_notice
                 and (
                     (
-                        is_python_output
+                        (is_python_output or direct)
                         and store_unspilled_over_chars is not None
                         and len(text) > store_unspilled_over_chars
                     )
@@ -192,13 +211,14 @@ def _evict_range(
                     )
                 )
             )
-            if not has_spill_notice and not should_spill_unspilled:
+            if not duplicate and not has_spill_notice and not should_spill_unspilled:
                 continue
             output_id = output_store.store(text)
             stub = _stub(source, output_id, len(text))
             if len(stub) >= len(text):
                 continue
-            if manager.update(tag, **{field: stub}):  # type: ignore[attr-defined]
+            update = {"result": event.result.model_copy(update={"content": stub})} if direct else {field: stub}
+            if manager.update(tag, **update):  # type: ignore[attr-defined]
                 saved += len(text) - len(stub)
                 event_changed = True
         if event_changed:
@@ -386,11 +406,65 @@ class CachedMarkdownBlockFormatter(BlockFormatter):
         return messages
 
 
+def _brief(text: str, limit: int) -> str:
+    text = " ".join(redact_secrets(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+async def _checkpoint_evidence(agent: Any, events: list[tuple[str, Any]], limit: int) -> str:
+    """Pin bounded facts independently of the narrative summary's accuracy."""
+    from nooa.events import Message, Summary, Task
+    from nooa.interactive import AgentMessage
+
+    decisions: dict[str, None] = {}
+    for _, event in events:
+        if isinstance(event, (Message, AgentMessage)):
+            lines = event.content.splitlines()
+        elif isinstance(event, Task) and event.metadata.get("user_input"):
+            lines = event.prompt.splitlines()
+        elif isinstance(event, Summary):
+            lines = (event.summary_text or "").splitlines()
+        else:
+            continue  # Never promote text from an arbitrary file or command to a decision.
+        for line in lines:
+            if match := re.match(r"^\s*(?:\*\*)?Decisions?(?:\*\*)?\s*[:—-]\s*(.+)", line, re.I):
+                decision = _brief(match[1], 180)
+                decisions.pop(decision, None)
+                decisions[decision] = None
+
+    plan = getattr(agent, "_active_plan_value", "") or ""
+    journal = getattr(agent, "_journal", None)
+    edits = journal.recent_edits() if journal is not None else []
+    ledger = getattr(getattr(agent, "_coordinator", None), "verification", None)
+    checks: dict[tuple[str, str], str] = {}
+    if ledger is not None:
+        for row in reversed(await ledger.snapshot()):
+            command = row["command"]
+            cwd = row.get("cwd") or ""
+            label = command if not cwd or cwd == agent.workspace_root else f"{cwd}: {command}"
+            checks.setdefault((command, cwd), f"{row['state']} {_brief(label, 135)}")
+    sections: list[str] = []
+    if decisions:
+        sections.append("Decision: " + " / ".join(reversed(list(decisions)[-3:])))
+    if edits:
+        sections.append("Journal: " + ", ".join(_brief(path, 100) for path in edits))
+    if checks:
+        ordered = sorted(checks.values(), key=lambda text: text.startswith("passed "))
+        sections.append("Checks at compaction: " + " | ".join(ordered[:5]))
+    if plan and plan != "(no active plan)":
+        sections.append("Plan: " + _brief(plan.removeprefix("## Active plan (.noah-code/plan.md)"), 300))
+    if not sections:
+        return ""
+    share = max(1, (limit - len(sections)) // len(sections))
+    return "\n".join(_brief(section, share) for section in sections)
+
+
 class CodingSessionSummarizer(TokenBudgetSummarizer):
     """Preserve the durable working state needed to resume coding accurately."""
 
     config: Any
     _pending_task: asyncio.Task[Any] | None
+    _pending_summary: str | None
 
     def __init__(self, agent: Any, *args: object, **kwargs: object) -> None:
         explicit_llm = kwargs.pop("llm", None)
@@ -398,6 +472,8 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
         self._output_store: ToolOutputStore | None = None
         self.evicted_output_chars = 0
         self.soft_prune_passes = 0
+        self._last_input_tokens = 0
+        self._last_predictive_scan = 0
         self.soft_pruned_tokens = 0
         self._initial_llm: Any = self._llm
         if explicit_llm is not None:
@@ -445,7 +521,15 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
                     self._output_store,
                     store_unspilled_over_chars=UNSPILLED_EVICT_FLOOR_CHARS,
                 )
+        self._reset_reads()
         super()._schedule_summarization(start_tag, end_tag)
+
+    @hidden
+    @no_trace
+    def _reset_reads(self) -> None:
+        history = getattr(self._target_agent, "_read_history", None)
+        if history is not None:
+            history.clear()
 
     @hidden
     @no_trace
@@ -455,6 +539,18 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
         token = _in_summary_fork.set(True)
         try:
             await super()._run_summarization(history_markdown, start_tag, end_tag)
+            if self._pending_summary is not None:
+                try:
+                    evidence = await _checkpoint_evidence(
+                        self._target_agent, self._get_events_in_range(start_tag, end_tag),
+                        min(1200, self.config.target_chars // 2),
+                    )
+                except Exception:
+                    logger.warning("Could not refresh checkpoint evidence; retaining original events")
+                    self._pending_summary = None
+                else:
+                    if evidence:
+                        self._pending_summary = f"{self._pending_summary.rstrip()}\n\n{evidence}"
         finally:
             _in_summary_fork.reset(token)
 
@@ -508,7 +604,6 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
             or self._pending_task is not None
             or input_tokens is None
             or max_tokens is None
-            or input_tokens <= max_tokens
             or len(tags) <= preserve
         ):
             return ctx
@@ -517,6 +612,24 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
             self._warn_filtered_history()
             return ctx
 
+        previous = self._last_input_tokens
+        self._last_input_tokens = input_tokens
+        if input_tokens < self._last_predictive_scan:
+            self._last_predictive_scan = 0
+        early = input_tokens <= max_tokens
+        if early:
+            efficiency = getattr(getattr(self._target_agent, "_config", None), "efficiency", None)
+            growth = max(0, input_tokens - previous) if previous else 0
+            # Forecast two requests ahead. Never pay for a summary before the
+            # actual threshold, or repeatedly rewrite a stable cached prefix.
+            if (
+                not getattr(efficiency, "predictive_pruning", True)
+                or input_tokens < max_tokens * 0.7
+                or (input_tokens < max_tokens * 0.9 and input_tokens + 2 * growth < max_tokens)
+                or input_tokens - self._last_predictive_scan < max_tokens * 0.05
+            ):
+                return ctx
+            self._last_predictive_scan = input_tokens
         start_tag = tags[0]
         end_tag = tags[-(preserve + 1)] if preserve else tags[-1]
 
@@ -533,6 +646,7 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
                     self._output_store,
                 )
             if prune.chars_saved > 0:
+                self._reset_reads()
                 self.evicted_output_chars += prune.chars_saved
                 self.soft_prune_passes += 1
                 prompt_chars = _rendered_messages_chars(getattr(ctx, "messages", None))
@@ -558,6 +672,8 @@ class CodingSessionSummarizer(TokenBudgetSummarizer):
                     )
                     return ctx
 
+        if early:
+            return ctx
         self._schedule_summarization(start_tag, end_tag)
         if self._pending_task is not None:
             try:
