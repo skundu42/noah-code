@@ -88,9 +88,9 @@
 .round-picker :checked + span { color: var(--nc-accent); background: var(--accent-soft); }
 .round-picker :focus-visible + span { outline: 2px solid var(--nc-accent); }
 
-/* Each report remains readable without scripting. */
-.results:has([value="6"]:checked) #round-5,
-.results:has([value="5"]:checked) #round-6 { display: none; }
+/* Each view remains readable without scripting. */
+.results:has([value="matched"]:checked) #view-clean,
+.results:has([value="clean"]:checked) #view-matched { display: none; }
 
 .evaluation .builds {
   font-size: .92rem;
@@ -159,6 +159,128 @@
   color: var(--nc-muted);
   margin-top: 3px;
 }
+.h2h-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0 18px;
+}
+.h2h-card {
+  background: var(--nc-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+.h2h-card .h2h-value {
+  display: block;
+  font: 600 1.65rem/1.15 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.h2h-card.is-noah .h2h-value { color: var(--nc-accent); }
+.h2h-card.is-opencode .h2h-value { color: var(--opencode); }
+.h2h-card .h2h-label {
+  display: block;
+  margin-top: 6px;
+  font-size: .84rem;
+  color: var(--text-secondary);
+}
+.finding-callout {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--nc-accent);
+  border-radius: 10px;
+  padding: 16px 20px;
+  margin: 18px 0 28px;
+}
+.finding-callout p {
+  max-width: none;
+  font-size: .95rem;
+}
+.finding-callout strong { color: var(--text-primary); }
+.split-wins {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 18px 0 24px;
+}
+.split-card {
+  background: var(--nc-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+.split-card h3 {
+  margin: 0 0 12px;
+  font-size: .96rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.split-card.is-noah h3::before,
+.split-card.is-opencode h3::before {
+  content: "";
+  width: .62em;
+  height: .62em;
+  border-radius: 2px;
+  display: inline-block;
+}
+.split-card.is-noah h3::before { background: var(--nc-accent); }
+.split-card.is-opencode h3::before { background: var(--opencode); }
+.task-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.task-chips li {
+  font: .8rem/1.35 var(--font-mono);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+.task-chips li.is-sleep {
+  border-style: dashed;
+  color: var(--nc-muted);
+}
+.all-tasks-details {
+  margin-top: 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--nc-canvas);
+  overflow: hidden;
+}
+.all-tasks-details summary {
+  padding: 16px 24px;
+  font-weight: 560;
+  font-size: .96rem;
+  cursor: pointer;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.all-tasks-details summary::-webkit-details-marker { display: none; }
+.all-tasks-details summary::after {
+  content: "+";
+  font: 500 1.1rem/1 var(--font-mono);
+  color: var(--nc-accent);
+}
+.all-tasks-details[open] summary::after { content: "−"; }
+.all-tasks-scroll { overflow-x: auto; }
+.all-tasks-table { table-layout: auto; }
+.all-tasks-table tr > :first-child { width: auto; }
+.all-tasks-table :is(th, td) { padding: 10px 16px; white-space: nowrap; }
+.status-pass { color: var(--nc-accent); font-weight: 600; }
+.status-pass-oc { color: var(--opencode); font-weight: 600; }
+.status-fail { color: var(--nc-muted); }
 .method {
   border-top: 1px solid var(--border-strong);
   padding-top: 42px;
@@ -215,5 +337,7 @@
   .method dl { grid-template-columns: 1fr; gap: 5px; }
   .method dd { margin-bottom: 12px; }
   .round h2 { margin-top: 36px; }
+  .h2h-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split-wins { grid-template-columns: 1fr; }
   .evaluation { padding-bottom: 48px; }
 }

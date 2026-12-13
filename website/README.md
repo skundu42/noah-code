@@ -14,9 +14,9 @@ Deploy the complete `website/` directory as a static root. No build step or exte
 
 ## Evaluation results
 
-[The comparison page](evals.html) shows the two December 4, 2026 rounds from the [recorded evaluation](../docs/evaluation-results.md). It uses the published totals, which can differ slightly from the sum of rounded task times. The JSON file in `docs/` only covers the earlier September runs.
+[The comparison page](evals.html) publishes the December 13, 2026 Terminal-Bench 2.0 evaluation comparing Noah Code v6.1.0 (`--yolo`) and OpenCode v2.5.1 (`--auto`) using `deepseek-ai/DeepSeek-V4.1-Flash` via Baseten on Daytona sandboxes via Harbor.
 
-When updating a round, verify the tested builds, task values, totals, missing usage notes, and links to the matching report and task manifest. Bar lengths compare the two agents within each row, with cache hit rates shown on a 0–100% scale.
+When updating evaluation results, verify the tested builds, pass rates, latency, token totals, estimated pricing basis, and any caveat notes. Bar lengths compare the two agents within each row, with pass rates and cache hit rates shown on a 0–100% scale.
 
 ## Browser checks
 
